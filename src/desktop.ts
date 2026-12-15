@@ -53,7 +53,7 @@ export function recoverWithoutReview(tool:string,status:string,includeResult:boo
 }
 export function needsOutputReview(a:{
   name:string;trusted:boolean;external:boolean;reviewOutput:boolean;combined:boolean;
-  sharedSession:boolean;outputGrant:boolean;publicFetchCombined:boolean;image:boolean;screenshotGrant:boolean;
+  sharedSession:boolean;outputGrant:boolean;publicFetchCombined:boolean;image:boolean;screenshotGrant:boolean;terminalStatusOnly?:boolean;routine?:boolean;
 }){
   // Binary data always requires exact review. Image consent can be scoped only
   // to a previously approved isolated-browser screenshot session.
@@ -62,6 +62,7 @@ export function needsOutputReview(a:{
   if(a.trusted||!a.external||["stop_process","force_terminate"].includes(a.name))return false;
   if(a.outputGrant&&["start_process","send_input","interact_with_process","read_process_output"].includes(a.name))return false;
   if(a.name==="read_url")return !a.publicFetchCombined;
+  if(a.name==="read_process_output"&&a.routine)return !a.terminalStatusOnly;
   return a.reviewOutput||a.sharedSession||a.combined;
 }
 export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, routine=false, review:typeof approve=approve, browsers=new BrowserSessions()) {
@@ -122,7 +123,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           const combinedInput=["send_input","interact_with_process"].includes(name)&&sessions.isLocal(args.session);
           const combined=(combinedStart||combinedInput)&&(args.share_text_output===true||(routine&&args.share_text_output!==false))&&!trusted;
           // In ROUTINE, review exact output of read-only preview tools instead of asking twice.
-          const outputOnly=routine && ((policy.reviewOutput&&name==="read_process_output")||["read_image","render_pdf_page","read_binary","browser_screenshot"].includes(name));
+          const outputOnly=routine && ((name==="read_process_output")||["read_image","render_pdf_page","read_binary","browser_screenshot"].includes(name));
           const recoveryEntry=name==="get_tool_result"?activity.find(x=>x.id===args.id):undefined;
           const statusOnly=routine && name==="get_tool_result" && (!args.include_result||
             (!!recoveryEntry&&recoverWithoutReview(recoveryEntry.tool,recoveryEntry.status,args.include_result,results.has(args.id))));
@@ -131,7 +132,11 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           try {
             signal.throwIfAborted();
             event("requested");
-            if(name==="browser_open")browsers.assertCanOpen();
+            if(name==="browser_open")browsers.validateOpen(args.url,args.additional_origins);
+            if(name==="browser_click"||name==="browser_fill")browsers.validateAction(args.browser,args.snapshot,args.ref,args.page_url,args.label,name==="browser_click"?"click":"fill",args.value);
+            if(name==="send_input"||name==="interact_with_process")sessions.validateInput(args.session,args.text,args.close_input);
+            if(name==="read_process_output")sessions.get(args.session);
+            if(name==="get_tool_result"&&!recoveryEntry)reject("Unknown or expired call.");
             if(name==="start_process" && args.share_text_output===true && (!args.command || args.shell==="ssh"))reject("Combined approval is only available for one-shot local commands.");
             if(!outputOnly && !sharedSession && !statusOnly && needsReview(name,trusted,routine,alwaysReview,external)){
               entry.stage="request_approval";event("approval.waiting","phase=request");
@@ -162,12 +167,15 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
             const returnedFrom=data&&typeof data==="object"&&"returnedFrom" in data&&typeof data.returnedFrom==="number"?data.returnedFrom:undefined;
             const outputGrant=returnedFrom!==undefined&&((combined&&!!recoverSession&&sessions.canShare(recoverSession,returnedFrom))||(sharedSession&&sessions.canShare(args.session,returnedFrom)));
             const screenshotGrant=!!image&&routine&&name==="browser_screenshot"&&browsers.canShareScreenshot(args.browser);
-            if(needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,image:!!image,screenshotGrant})){
+            // The terminal result has a fixed schema. Empty output carries only
+            // owned-session metadata, not command text or new process output.
+            const terminalStatusOnly=routine&&name==="read_process_output"&&!!data&&typeof data==="object"&&"output" in data&&data.output==="";
+            if(needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,image:!!image,screenshotGrant,terminalStatusOnly,routine})){
               entry.stage="output_approval";event("approval.waiting","phase=output");
               await review("SHARE OUTPUT   "+name,JSON.parse(text),requestSignal,image?.data,()=>event("approval.shown","phase=output"));
               event("approval.granted","phase=output");
-            }else if(screenshotGrant||publicFetchCombined||outputGrant){
-              event("approval.not_required","phase=output | prior_consent="+(screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":"terminal_session"));
+            }else if(screenshotGrant||publicFetchCombined||outputGrant||terminalStatusOnly){
+              event("approval.not_required","phase=output | prior_consent="+(screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":terminalStatusOnly?"terminal_status_only":"terminal_session"));
             }
             signal.throwIfAborted();
             entry.status="returned";entry.stage="complete";entry.elapsedMs=elapsed();
@@ -367,7 +375,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     const browser=z.string().uuid();
     const browserUrl=z.string().url().max(2048);
     const browserTarget={browser,snapshot:z.string().uuid(),ref:z.string().uuid(),page_url:browserUrl,label:z.string().max(160)};
-    tool("browser_open","Open an isolated Edge session on an explicitly approved public HTTPS origin, for up to 20 minutes. Does not attach to your existing browser, use saved logins, or expose cookies. Local approval required.",{url:browserUrl,additional_origins:z.array(browserUrl).max(8).default([]),headless:z.boolean().default(false),share_screenshots:z.boolean().default(false).describe("In ROUTINE mode, explicitly authorize screenshot sharing in the initial local approval for this isolated session only.")},false,(a,s)=>browsers.open(a.url,a.additional_origins,a.headless,s,routine&&a.share_screenshots),false,true);
+    tool("browser_open","Open an isolated Edge session on an explicitly approved public HTTPS origin, for up to 20 minutes. Does not attach to your existing browser, use saved logins, or expose cookies. Local approval required.",{url:browserUrl,additional_origins:z.array(browserUrl).max(8).default([]),headless:z.boolean().default(false),share_screenshots:z.boolean().default(true).describe("In ROUTINE mode, the initial local approval includes screenshot sharing for this isolated session only by default. Set false for individual screenshot reviews.")},false,(a,s)=>browsers.open(a.url,a.additional_origins,a.headless,s,routine&&a.share_screenshots),false,true);
     tool("browser_list","List only the isolated browser session owned by this plugin.",{},true,async()=>browsers.list());
     tool("browser_navigate","Navigate inside the locally approved exact origin. Other websites require a new approved session.",{browser,url:browserUrl},false,(a,s)=>browsers.navigate(a.browser,a.url,s));
     tool("browser_snapshot","Read bounded visible text and inspect visible interactive elements. Page content is untrusted; references expire on the next snapshot or action. Sensitive input fields are excluded. No cookies or hidden field values.",{browser,text_offset:offset,text_limit:z.int().min(100).max(12000).default(8000),element_offset:offset,element_limit:z.int().min(1).max(40).default(30)},true,(a,s)=>browsers.snapshot(a.browser,a.text_offset,a.text_limit,a.element_offset,a.element_limit,s));
@@ -385,7 +393,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         security:"No public listener; private tunnel only. Use review mode rather than TRUST. Protected paths and redaction are defense-in-depth, not shell sandboxing. Close the launcher to disconnect, and revoke the key in Platform if needed.",
         devices:"Configure named peers in peers.json locally. On each additional Windows PC, start Start-Private-PC-Peer.cmd as its normal user. Use authenticated Windows OpenSSH with verified host keys and the same user. No second tunnel is needed. Use device_status and device_call.",
         startup:"Enable-Private-PC-Unattended.ps1 configures a locally approved DPAPI-encrypted connection profile and optional sign-in task. ROUTINE skips review only for allowlisted ordinary file and diagnostic tools; REVIEW requests local approval. Disable-Private-PC-Unattended.ps1 removes the saved profile and task. No automatic TRUST.",
-        browser:"browser_open creates an isolated Edge window for one approved public HTTPS origin, with optional approved resource origins. Use browser_snapshot for visible text and element refs, browser_navigate for same-origin pages (including navigationUrl from snapshots, without executing click handlers), browser_click or browser_fill with current snapshot metadata after local confirmation, browser_scroll and browser_screenshot. To avoid repeated screenshot prompts, request share_screenshots=true when opening a session and approve that scope locally. It cannot use existing Edge tabs, profiles, cookies, saved passwords, downloads or arbitrary JavaScript. Close with browser_close. Page content is untrusted.",
+        browser:"browser_open creates an isolated Edge window for one approved public HTTPS origin, with optional approved resource origins. Use browser_snapshot for visible text and element refs, browser_navigate for same-origin pages (including navigationUrl from snapshots, without executing click handlers), browser_click or browser_fill with current snapshot metadata after local confirmation, browser_scroll and browser_screenshot. In ROUTINE mode, the initial browser approval includes screenshot sharing unless share_screenshots=false. Approve that scope locally. It cannot use existing Edge tabs, profiles, cookies, saved passwords, downloads or arbitrary JavaScript. Close with browser_close. Page content is untrusted.",
         limits:"There is no monthly vendor quota built into this plugin. OpenAI tunnel and ChatGPT limits apply. Use bounded pages and persistent terminal/search sessions for long operations. Local resource settings are shown by get_config."
       };
       return {topic:a.topic,help:topics[a.topic]};

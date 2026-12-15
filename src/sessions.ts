@@ -150,12 +150,16 @@ export class Sessions {
       note:s.done?(s.launchFailed?"Process launch failed.":s.stopReason?"Process ended after "+s.stopReason+".":s.status===0?"Process exited successfully.":s.status===null?"Process terminated without an exit code.":"Process returned a nonzero exit code."):
         possiblePrompt?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
   }
-  async input(id:string,text:string,end:boolean,wait:number,signal:AbortSignal,share=false,waitFor:WaitFor="output") {
+  validateInput(id:string,text:string,end:boolean){
     const s=this.get(id);
     if(s.done || !s.child.stdin.writable) reject("Session input closed.");
     if(s.native&&end)reject("Native terminals do not support close_input; use exit or stop_process.");
     if(s.inputBusy)reject("Another input operation is pending for this session.");
     permitted(text);
+    return s;
+  }
+  async input(id:string,text:string,end:boolean,wait:number,signal:AbortSignal,share=false,waitFor:WaitFor="output") {
+    const s=this.validateInput(id,text,end);
     signal.throwIfAborted();
     const cursor=s.dropped+s.text.length;
     s.shareOutput=false;

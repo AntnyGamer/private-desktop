@@ -29,7 +29,7 @@ test("request approval precedes browser startup and the session survives success
   const server=app.server(),client=new Client({name:"lifecycle-test",version:"1"});
   t.after(async()=>{release();await client.close();await server.close();await app.close();});
   await server.connect(serverTransport);await client.connect(clientTransport);
-  const pending=client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true,share_screenshots:true}});
+  const pending=client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
   await waiting;
   await pause(120);
   assert.deepEqual(browsers.list(),[]);
@@ -46,6 +46,10 @@ test("request approval precedes browser startup and the session survives success
   assert.equal(approvals,1);
   assert.ok((shot.content as {type:string}[]).some(x=>x.type==="image"));
   const button=snap.elements.find((x:any)=>x.label==="Test button");
+  const stale=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
+  assert.ok(stale.isError);
+  assert.equal(body(stale).operationMayHaveRun,false);
+  assert.equal(approvals,1);
   const clicked=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label}});
   assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals,2);
   assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
@@ -114,4 +118,45 @@ test("shutdown during initialization awaits cancellation and leaves no active se
   await outcome;
   assert.deepEqual(browsers.list(),[]);
   await assert.rejects(()=>browsers.open(origin+"/",[],true,AbortSignal.timeout(1000)),/active, opening or closing/);
+});
+
+test("routine terminal metadata polls and invalid requests need no approval, but new text still does",async t=>{
+  const events:string[]=[];
+  const reviewActions:string[]=[];
+  const review:typeof approve=async(action,_data,signal,_image,onShown)=>{
+    signal.throwIfAborted();reviewActions.push(action);onShown?.();
+  };
+  const app=desktop(e=>events.push(e),false,undefined,true,review);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"terminal-consent",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
+  await server.connect(b);await client.connect(a);
+  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const invalid="00000000-0000-4000-8000-000000000000";
+  for(const [name,args] of [
+    ["send_input",{session:invalid,text:"hello"}],
+    ["read_process_output",{session:invalid}],
+    ["get_tool_result",{id:invalid}],
+    ["browser_open",{url:"http://example.com"}]
+  ] as const){
+    const result=await call(name,args);
+    assert.ok(result.isError);
+    assert.equal(body(result).operationMayHaveRun,false);
+  }
+  assert.equal(reviewActions.length,0);
+  const opened=await call("start_process",{shell:"powershell",command:"Write-Output 'sample output'",wait_for:"exit",wait_ms:5000,share_text_output:false});
+  assert.ok(!opened.isError,JSON.stringify(opened.content));
+  const data=body(opened);
+  assert.equal(data.done,true);
+  assert.match(data.output,/sample output/);
+  const before=reviewActions.length;
+  const empty=await call("read_process_output",{session:data.session,cursor:data.next,wait_ms:0});
+  assert.ok(!empty.isError);
+  assert.equal(body(empty).output,"");
+  assert.equal(reviewActions.length,before);
+  const output=await call("read_process_output",{session:data.session,cursor:0,wait_ms:0});
+  assert.ok(!output.isError);
+  assert.match(body(output).output,/sample output/);
+  assert.equal(reviewActions.length,before+1);
+  assert.match(reviewActions.at(-1)!,/^SHARE OUTPUT/);
 });
