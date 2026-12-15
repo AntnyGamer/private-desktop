@@ -45,7 +45,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     }
     if (Number(req.headers["content-length"]) > maxBody) {audit("request.rejected | reason=body_limit");return deny(res,413); }
     if (active >= 16) {audit("request.rejected | reason=concurrency_limit");return deny(res,429); }
-    res.setTimeout(110_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
+    res.setTimeout(240_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
     active++;
     res.once("close", () => { active--; });
     const chunks: Buffer[] = [];
@@ -80,7 +80,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     void route(req, res).catch(() => { audit("request.failed"); deny(res, 500); });
   });
   http.maxConnections = 32;
-  http.setTimeout(mode === "probe" ? 15_000 : 115_000, socket => socket.destroy());
+  http.setTimeout(mode === "probe" ? 15_000 : 245_000, socket => socket.destroy());
   http.listen({ host: "127.0.0.1", port: 0, exclusive: true });
   try {
     await once(http, "listening");

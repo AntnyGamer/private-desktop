@@ -1,9 +1,11 @@
-import {chromium,type Browser,type BrowserContext,type Page,type ElementHandle} from "playwright-core";
+import {chromium,errors,type Browser,type BrowserContext,type Page,type ElementHandle} from "playwright-core";
 import {randomUUID,randomBytes,timingSafeEqual} from "node:crypto";
 import {lookup} from "node:dns/promises";
 import {isIP,BlockList,connect,type Socket} from "node:net";
 import {createServer} from "node:http";
 import {once} from "node:events";
+import {stat} from "node:fs/promises";
+import {join,parse,isAbsolute} from "node:path";
 import {env,reject,Refusal,redact} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
@@ -23,7 +25,7 @@ function checkedUrl(value:string){
 async function publicAddresses(host:string){
   const timer=new AbortController();
   const rows=await Promise.race([lookup(host,{all:true,verbatim:true}),new Promise<never>((_resolve,fail)=>{
-    const id=setTimeout(()=>fail(new Refusal("Browser DNS lookup timed out.")),8000);
+    const id=setTimeout(()=>fail(new BrowserFailure("dns","timeout","browser_dns_timeout","Browser DNS lookup timed out.")),8000);
     timer.signal.addEventListener("abort",()=>clearTimeout(id),{once:true});
   })]).finally(()=>timer.abort());
   if(!rows.length||!rows.every(v=>v.family===4?!ranges.check(v.address,"ipv4"):v.family===6&&globalV6.check(v.address,"ipv6")&&!ranges.check(v.address,"ipv6")))reject("Host did not resolve exclusively to public addresses.");
@@ -34,6 +36,7 @@ async function publicAddresses(host:string){
 export async function scopedProxy(allowed:Set<string>){
   const sockets=new Set<Socket>();
   let closed=false;
+  let proxyClose:Promise<void>|undefined;
   const username="private-desktop",password=randomBytes(24).toString("base64url");
   const expected=Buffer.from("Basic "+Buffer.from(username+":"+password).toString("base64"));
   const server=createServer((_req,res)=>{res.writeHead(403,{connection:"close"});res.end();});
@@ -85,10 +88,12 @@ export async function scopedProxy(allowed:Set<string>){
   await once(server,"listening");
   const address=server.address();
   if(!address||typeof address==="string"){server.close();reject("Scoped browser proxy unavailable.");}
-  return {url:"http://127.0.0.1:"+address.port,username,password,close:async()=>{
-    if(closed)return;closed=true;
+  return {url:"http://127.0.0.1:"+address.port,username,password,close:()=>{
+    if(proxyClose)return proxyClose;
+    closed=true;
     for(const socket of sockets)socket.destroy();
-    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    proxyClose=new Promise<void>(resolve=>server.close(()=>resolve()));
+    return proxyClose;
   }};
 }
 // Query strings/fragments can contain tokens. Never return them as metadata.
@@ -118,16 +123,54 @@ type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
 type Entry={id:string;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
 type Fixture={origin:string;html:string};
+// Resolve a machine installation explicitly. Playwright's channel lookup uses
+// the host environment, not launch({env}), and the launcher intentionally
+// does not inherit arbitrary environment variables.
+export async function installedEdgeExecutable(environment:NodeJS.ProcessEnv=process.env){
+  const systemRoot=parse(environment.SystemRoot??environment.WINDIR??"C:\\Windows").root;
+  const folders=[environment["ProgramFiles(x86)"],environment.ProgramFiles,environment.ProgramW6432,
+    join(systemRoot,"Program Files (x86)"),join(systemRoot,"Program Files")];
+  const seen=new Set<string>();
+  for(const folder of folders){
+    if(!folder||!isAbsolute(folder)||! /^[a-z]:[\\/]/i.test(folder)||seen.has(folder.toLowerCase()))continue;
+    seen.add(folder.toLowerCase());
+    const candidate=join(folder,"Microsoft","Edge","Application","msedge.exe");
+    if(await stat(candidate).then(s=>s.isFile(),()=>false))return candidate;
+  }
+  throw new BrowserFailure("launch","edge_not_found","browser_launch_failed",
+    "Microsoft Edge was not found in the standard machine installation folders. Install Edge or verify the local installation.");
+}
+export type BrowserStage="dns"|"proxy"|"launch"|"context"|"page"|"routing"|"navigation"|"session";
+export class BrowserFailure extends Error {
+  readonly stage:BrowserStage;
+  readonly detail:string;
+  readonly code:string;
+  constructor(stage:BrowserStage,detail:string,code:string,message:string){super(message);this.stage=stage;this.detail=detail;this.code=code;}
+}
+function browserFailure(stage:BrowserStage,error:unknown){
+  const raw=error instanceof Error?error.message:"";
+  const candidate=(error as {code?:unknown}|null)?.code;
+  // Return only known diagnostic codes, never URLs, proxy credentials,
+  // full Playwright call logs, filesystem paths or arbitrary page content.
+  const net=/\bnet::(ERR_[A-Z0-9_]+)\b/.exec(raw)?.[1];
+  const os=typeof candidate==="string"&&/^(?:EAI_AGAIN|ENOTFOUND|EACCES|EPERM|ENOENT|EADDRINUSE|EADDRNOTAVAIL|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EINVAL|EMFILE|ENOSPC)$/.test(candidate)?candidate:undefined;
+  const timeout=error instanceof errors.TimeoutError||os==="ETIMEDOUT";
+  const detail=timeout?"timeout":net??os??(/executable (?:doesn't exist|not found)|distribution.*not found/i.test(raw)?"edge_not_found":/target.*closed|browser.*closed/i.test(raw)?"browser_closed":/sandbox/i.test(raw)?"sandbox_failure":"unknown");
+  const descriptions:Record<BrowserStage,string>={dns:"Could not resolve the approved browser host.",proxy:"Could not initialize the restricted browser proxy.",launch:"Could not launch Microsoft Edge.",context:"Could not initialize the isolated Edge context.",page:"Could not create the isolated browser page.",routing:"Could not configure the browser network restrictions.",navigation:"Could not navigate to the approved website.",session:"Browser session could not complete the requested operation."};
+  return new BrowserFailure(stage,detail,timeout?"browser_"+stage+"_timeout":"browser_"+stage+"_failed",descriptions[stage]+" ("+detail+").");
+}
 export class BrowserSessions{
   private entry?:Entry;
   private opening=false;
+  private openingAbort?:AbortController;
+  private openingDone?:Promise<void>;
   private closing=false;
   private closeTask?:Promise<{closed:boolean;browser?:string}>;
   private closingId?:string;
   // Test fixture injection is available to local tests only, never to MCP tools.
   constructor(privateFixture?:Fixture){this.fixture=privateFixture;}
   private readonly fixture?:Fixture;
-  list(){const e=this.entry;return e?[{browser:e.id,origin:e.origin,url:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,shareScreenshots:e.shareScreenshots}]:[];}
+  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,shareScreenshots:e.shareScreenshots}]:[];}
   canShareScreenshot(id:string){
     const e=this.entry;
     return !!e&&e.id===id&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
@@ -152,11 +195,14 @@ export class BrowserSessions{
     const abort=()=>{void this.close(id).catch(()=>{});};
     signal.addEventListener("abort",abort,{once:true});
     try{const value=await fn(e);signal.throwIfAborted();if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");return value;}
-    catch(error){signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Browser operation failed or timed out; inspect the current page before retrying.");}
+    catch(error){signal.throwIfAborted();if(error instanceof Refusal||error instanceof BrowserFailure)throw error;throw browserFailure("session",error); }
     finally{signal.removeEventListener("abort",abort);e.busy=false;}
   }
+  assertCanOpen(){
+    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use browser_list and browser_close before opening another.");
+  }
   async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false){
-    if(this.closing||this.opening||this.entry||this.closeTask)reject("Close the existing browser session first.");
+    this.assertCanOpen();
     signal.throwIfAborted();
     const fixture=this.fixture;
     const primary=fixture&&new URL(url).origin===fixture.origin?new URL(url):checkedUrl(url);
@@ -167,30 +213,45 @@ export class BrowserSessions{
       allowed.add(u.origin);
     }
     this.opening=true;
+    const localAbort=new AbortController();
+    this.openingAbort=localAbort;
+    signal=AbortSignal.any([signal,localAbort.signal]);
+    let finished!:()=>void;
+    this.openingDone=new Promise<void>(resolve=>{finished=resolve;});
     let browser:Browser|undefined,proxy:Awaited<ReturnType<typeof scopedProxy>>|undefined;
+    let stage:BrowserStage="dns";
+    let opened:Entry|undefined;
+    const cancelled=()=>{
+      if(opened&&this.entry===opened)void this.close(opened.id).catch(()=>{});
+      else {void proxy?.close().catch(()=>{});void browser?.close().catch(()=>{});}
+    };
+    signal.addEventListener("abort",cancelled,{once:true});
     try{
       if(!fixture)for(const origin of allowed){
         await publicAddresses(new URL(origin).hostname);
       }
       signal.throwIfAborted();
-      proxy=await scopedProxy(allowed);
-      browser=await chromium.launch({channel:"msedge",headless,chromiumSandbox:true,env,timeout:15000,proxy:{server:proxy.url,username:proxy.username,password:proxy.password,bypass:"<-loopback>"},args:["--disable-sync","--disable-background-networking","--no-first-run","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
+      stage="proxy";proxy=await scopedProxy(allowed);
+      signal.throwIfAborted();stage="launch";
+      const executablePath=await installedEdgeExecutable();
+      signal.throwIfAborted();
+      browser=await chromium.launch({channel:"msedge",executablePath,headless,chromiumSandbox:true,env,timeout:15000,proxy:{server:proxy.url,username:proxy.username,password:proxy.password,bypass:"<-loopback>"},args:["--disable-sync","--disable-background-networking","--no-first-run","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
       signal.throwIfAborted();
       if(this.closing)reject("Browser service is closing.");
-      const context=await browser.newContext({viewport:{width:1200,height:800},acceptDownloads:false,serviceWorkers:"block",ignoreHTTPSErrors:false});
+      stage="context";const context=await browser.newContext({viewport:{width:1200,height:800},acceptDownloads:false,serviceWorkers:"block",ignoreHTTPSErrors:false});
       context.setDefaultTimeout(6500);context.setDefaultNavigationTimeout(15000);
-      const page=await context.newPage();
+      signal.throwIfAborted();stage="page";const page=await context.newPage();
       signal.throwIfAborted();if(this.closing)reject("Browser service is closing.");
       const id=randomUUID(),expires=Date.now()+20*60*1000;
       const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
       const e:Entry={id,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
-      this.entry=e;
+      this.entry=e;opened=e;
       browser.on("disconnected",()=>{if(this.entry===e){void this.close(id).catch(()=>{});}});
       page.on("framenavigated",frame=>{if(frame===page.mainFrame())e.generation++;});
       page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
       context.on("page",p=>{if(p!==page)void p.close().catch(()=>{});});
       page.on("download",d=>{void d.cancel().catch(()=>{});});
-      await context.routeWebSocket("**/*",ws=>{void ws.close().catch(()=>{});});
+      stage="routing";await context.routeWebSocket("**/*",ws=>{void ws.close().catch(()=>{});});
       await context.route("**/*",async route=>{
         try{
           const req=route.request(),u=new URL(req.url());
@@ -203,20 +264,25 @@ export class BrowserSessions{
         }catch{await route.abort("blockedbyclient").catch(()=>{});}
       });
       // The proxy limits all TLS destinations; only the primary origin is readable.
-      const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
-      signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
+      signal.throwIfAborted();stage="navigation";const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
+      stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
       return {browser:id,origin:e.origin,url:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,shareScreenshots};
     }catch(error){
       if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
       else {try{await browser?.close().catch(()=>{});}finally{await proxy?.close().catch(()=>{});}}
-      signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Could not start the isolated Edge session or navigate to the authorized site.");
-    }finally{this.opening=false;}
+      if(this.closeTask)await this.closeTask.catch(()=>{});
+      signal.throwIfAborted();if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
+      throw browserFailure(stage,error);
+    }finally{
+      signal.removeEventListener("abort",cancelled);
+      this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
+    }
   }
   async navigate(id:string,url:string,signal:AbortSignal){
     return this.use(id,signal,async e=>{
       const u=this.fixture&&new URL(url).origin===this.fixture.origin?new URL(url):checkedUrl(url);
       if(u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
-      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded"});
+      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded"}).catch(error=>{throw browserFailure("navigation",error);});
       this.ensureScope(e);return {browser:id,url:displayUrl(e.page.url()),status:response?.status()??null};
     });
   }
@@ -318,5 +384,11 @@ export class BrowserSessions{
     this.closeTask=task;this.closingId=id;
     try{return await task;}finally{if(this.closeTask===task){this.closeTask=undefined;this.closingId=undefined;}}
   }
-  async shutdown(){this.closing=true;if(this.entry)await this.close(this.entry.id);if(this.closeTask)await this.closeTask;}
+  async shutdown(){
+    this.closing=true;
+    this.openingAbort?.abort();
+    if(this.entry)await this.close(this.entry.id);
+    if(this.openingDone)await this.openingDone;
+    if(this.closeTask)await this.closeTask;
+  }
 }

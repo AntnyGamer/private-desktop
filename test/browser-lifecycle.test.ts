@@ -1,0 +1,117 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {setTimeout as pause} from "node:timers/promises";
+import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {desktop} from "../src/desktop.ts";
+import {BrowserSessions} from "../src/browser.ts";
+import {ApprovalFailure,type approve} from "../src/local.ts";
+
+const origin="https://fixture.invalid";
+const html='<title>Lifecycle fixture</title><h1>Fixture</h1><button onclick="this.innerText=\'Clicked\'">Test button</button><a href="/next">Next</a>';
+const body=(result:any)=>JSON.parse(result.content[0].text);
+
+test("request approval precedes browser startup and the session survives successive MCP calls",async t=>{
+  const browsers=new BrowserSessions({origin,html});
+  const events:string[]=[];
+  let release:()=>void=()=>{};
+  let entered:()=>void=()=>{};
+  const waiting=new Promise<void>(resolve=>entered=resolve);
+  const decision=new Promise<void>(resolve=>release=resolve);
+  let approvals=0;
+  const review:typeof approve=async(action,_data,signal,_image,onShown)=>{
+    approvals++;signal.throwIfAborted();onShown?.();
+    if(action.includes("browser_open")){entered();await decision;}
+    signal.throwIfAborted();
+  };
+  const app=desktop(e=>events.push(e),false,undefined,true,review,browsers);
+  const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"lifecycle-test",version:"1"});
+  t.after(async()=>{release();await client.close();await server.close();await app.close();});
+  await server.connect(serverTransport);await client.connect(clientTransport);
+  const pending=client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true,share_screenshots:true}});
+  await waiting;
+  await pause(120);
+  assert.deepEqual(browsers.list(),[]);
+  assert.ok(!events.some(e=>e.includes("tool.browser_open.execution.started")));
+  release();
+  const opened=await pending;
+  assert.ok(!opened.isError,JSON.stringify(opened.content));
+  const {browser}=body(opened);
+  assert.equal(body(await client.callTool({name:"browser_list",arguments:{}}))[0].browser,browser);
+  const snap=body(await client.callTool({name:"browser_snapshot",arguments:{browser}}));
+  assert.match(snap.text,/Fixture/);
+  const shot=await client.callTool({name:"browser_screenshot",arguments:{browser}});
+  assert.ok(!shot.isError);
+  assert.equal(approvals,1);
+  assert.ok((shot.content as {type:string}[]).some(x=>x.type==="image"));
+  const button=snap.elements.find((x:any)=>x.label==="Test button");
+  const clicked=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label}});
+  assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals,2);
+  assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
+  const duplicate=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
+  assert.ok(duplicate.isError);
+  assert.equal(approvals,2,"A duplicate browser request must not show another approval.");
+  assert.equal(body(duplicate).operationMayHaveRun,false);
+  assert.equal(browsers.list().length,1);
+  assert.equal(body(await client.callTool({name:"browser_close",arguments:{browser}})).closed,true);
+  assert.deepEqual(browsers.list(),[]);
+  const order=events.filter(e=>e.includes("tool.browser_open.")&&!e.includes("failed")).slice(0,6);
+  assert.ok(order.findIndex(e=>e.includes("approval.granted"))<order.findIndex(e=>e.includes("execution.started")));
+});
+
+test("rejected and expired approval requests never start execution, including non-browser operations",async t=>{
+  const browsers=new BrowserSessions({origin,html});
+  const events:string[]=[];
+  let decision:"declined"|"expired"="declined";
+  const review:typeof approve=async(_action,_data,_signal,_image,onShown)=>{
+    onShown?.();throw new ApprovalFailure(decision,"Test approval "+decision);
+  };
+  const app=desktop(e=>events.push(e),false,undefined,true,review,browsers);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"approval-test",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
+  await server.connect(b);await client.connect(a);
+  for(const reason of ["declined","expired"] as const){
+    decision=reason;
+    const result=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
+    assert.ok(result.isError);
+    assert.equal(body(result).code,"approval_"+reason);
+    assert.equal(body(result).operationMayHaveRun,false);
+    assert.deepEqual(browsers.list(),[]);
+  }
+  const cmd=await client.callTool({name:"start_process",arguments:{shell:"powershell",command:"Write-Output 'must not execute'"}});
+  assert.ok(cmd.isError);
+  assert.equal(body(cmd).operationMayHaveRun,false);
+  assert.ok(!events.some(e=>e.includes("execution.started")));
+});
+
+test("cancelled initialization cleans up and permits a fresh browser session",async t=>{
+  const browsers=new BrowserSessions({origin,html});
+  t.after(()=>browsers.shutdown());
+  const controller=new AbortController();
+  const opening=browsers.open(origin+"/",[],true,controller.signal);
+  controller.abort();
+  await assert.rejects(opening);
+  assert.deepEqual(browsers.list(),[]);
+  const reopened=await browsers.open(origin+"/",[],true,AbortSignal.timeout(20000));
+  assert.equal(browsers.list()[0]?.browser,reopened.browser);
+});
+
+test("Edge executable discovery works without Program Files or HOMEDRIVE environment variables",async()=>{
+  const {installedEdgeExecutable}=await import("../src/browser.ts");
+  const {stat}=await import("node:fs/promises");
+  const executable=await installedEdgeExecutable({SystemRoot:process.env.SystemRoot??"C:\\Windows"});
+  assert.match(executable,/\\Microsoft\\Edge\\Application\\msedge\.exe$/i);
+  assert.ok((await stat(executable)).isFile());
+});
+
+test("shutdown during initialization awaits cancellation and leaves no active session",async()=>{
+  const browsers=new BrowserSessions({origin,html});
+  const opening=browsers.open(origin+"/",[],true,AbortSignal.timeout(20000));
+  const outcome=assert.rejects(opening);
+  await browsers.shutdown();
+  await outcome;
+  assert.deepEqual(browsers.list(),[]);
+  await assert.rejects(()=>browsers.open(origin+"/",[],true,AbortSignal.timeout(1000)),/active, opening or closing/);
+});

@@ -53,7 +53,7 @@ export async function approve(action: string, data: unknown, signal: AbortSignal
   busy = true;
   try {
     const dialog = spawn(join(base,".runtime","PrivatePC-review.exe"), ["review"],
-      { ...options, windowsHide:false, signal, timeout:43000 });
+      { ...options, windowsHide:false, signal, timeout:63000 });
     let shown=false;
     dialog.stdout.setEncoding("utf8");
     let notice="";

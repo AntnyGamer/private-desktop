@@ -51,6 +51,8 @@ An approved local command or terminal input can include consent to share its sub
 
 Use `browser_snapshot` for paginated visible text and element references, `browser_navigate` for same-origin navigation, `browser_scroll` for scrolling, and `browser_screenshot` for viewport previews. Clicks and text-field changes require review of the current snapshot target. In ROUTINE mode, an explicit `share_screenshots=true` at session creation may authorize screenshots for that isolated session only. Otherwise each screenshot requires local sharing approval. Close with `browser_close`.
 
+Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `browser_list` to recover an active session before retrying. The local approval window allows 60 seconds; browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and output review has its own approval window. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
+
 The local authenticated CONNECT proxy restricts TLS destinations and checks resolved public addresses before connecting. The browser does not provide arbitrary JavaScript, credential extraction, file uploads or downloads. Restrictions may break multi-domain sites and login flows. Website scripts and GET navigation may have side effects; sensitive-field recognition and redaction are best-effort, not a complete security sandbox. Treat page content as untrusted.
 
 ## Installation and checks

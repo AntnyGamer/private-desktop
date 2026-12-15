@@ -69,7 +69,7 @@ $info.Environment.Clear()
 if ($Unattended -or $useSaved) { $info.Environment['PRIVATE_PC_UNATTENDED'] = '1' }
 if ($useSaved -and $grant -ceq 'routine') {$info.Environment['PRIVATE_PC_GRANT']='routine'}
 if ($Desktop -and -not $useSaved -and $grant -ceq 'TRUST') { $info.Environment['PRIVATE_PC_GRANT'] = 'trusted' }
-foreach ($name in @('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA')) {
+foreach ($name in @('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)','ProgramW6432')) {
     $info.Environment[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $child = [Diagnostics.Process]::Start($info)

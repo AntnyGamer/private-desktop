@@ -114,19 +114,21 @@ class Helper {
             form.Controls.Add(tabs); form.Controls.Add(warning); form.Controls.Add(header); form.Controls.Add(row);
             form.AcceptButton = deny; form.CancelButton = deny;
             bool expired=false;
-            var deadline=DateTime.UtcNow.AddSeconds(40);
-            countdown.Text="Expires in 40s";
+            var clock=new Stopwatch();
+            countdown.Text="Expires in 60s";
             timer.Interval = 250; timer.Tick += delegate {
-                int remaining=(int)Math.Ceiling((deadline-DateTime.UtcNow).TotalSeconds);
+                int remaining=(int)Math.Ceiling(60-clock.Elapsed.TotalSeconds);
                 countdown.Text="Expires in "+Math.Max(0,remaining)+"s";
                 if(remaining<=0) { expired=true; form.Close(); }
-            }; timer.Start();
+            };
             form.Shown += delegate {
+                clock.Start(); timer.Start();
                 form.Activate(); form.BringToFront(); deny.Focus();
                 var notice=Encoding.ASCII.GetBytes("review.shown\n");
                 var output=Console.OpenStandardOutput(); output.Write(notice,0,notice.Length); output.Flush();
             };
             var result = form.ShowDialog();
+            expired = expired || clock.Elapsed.TotalSeconds >= 60;
             return result == DialogResult.OK && !expired ? 0 : expired ? 3 : 1;
         }
     }
