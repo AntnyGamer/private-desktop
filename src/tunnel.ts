@@ -64,11 +64,11 @@ export function runClient(config: Options, healthFile: string) {
 }
 
 export async function ready(healthFile: string) {
-  const url = (await readFile(healthFile, "utf8")).trim();
-  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(url)) return false;
-  const r = await runWithAbortableTimeout(
-    signal => fetch(url + "/readyz", { signal, redirect: "error" }), 2000, "Local readiness"
-  );
-  await r.body?.cancel();
-  return r.ok;
+  return runWithAbortableTimeout(async signal => {
+    const url = (await readFile(healthFile, {encoding: "utf8", signal})).trim();
+    if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(url)) return false;
+    const r = await fetch(url + "/readyz", { signal, redirect: "error" });
+    await r.body?.cancel();
+    return r.ok;
+  }, 2000, "Local readiness");
 }
