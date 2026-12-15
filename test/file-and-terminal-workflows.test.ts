@@ -1,0 +1,86 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {mkdir,rm,readFile} from "node:fs/promises";
+import {join} from "node:path";
+import {randomUUID} from "node:crypto";
+import {root} from "../src/local.ts";
+import {startBridge,localHeader} from "../src/bridge.ts";
+import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Sessions} from "../src/sessions.ts";
+
+test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
+  const dir="workflow-test-"+randomUUID();
+  await mkdir(join(root,dir));
+  t.after(()=>rm(join(root,dir),{recursive:true,force:true}));
+  const app=await startBridge(()=>{},"routine");
+  const client=new Client({name:"workflow-test",version:"1"});
+  t.after(async()=>{await client.close();await app.stop();});
+  await client.connect(new StreamableHTTPClientTransport(app.url,{requestInit:{headers:{[localHeader]:app.secret}}}));
+  async function call(name:string,args:Record<string,unknown>){
+    const res=await client.callTool({name,arguments:args});
+    const text=(res.content as {text:string}[])[0]!.text;
+    assert.ok(!res.isError,name+": "+text);return JSON.parse(text);
+  }
+  const names=(await client.listTools()).tools.map(v=>v.name);
+  assert.equal(names.length,72);
+  const path=dir+"/code.ts";
+  const original="alpha\r\nbeta\r\nNeedle 😀\r\n";
+  const created=await call("write_file",{path,mode:"create",content:original});
+  const batch=await call("read_files",{paths:[path,dir+"/missing.ts"],continue_on_error:true});
+  assert.equal(batch[0].text,original);
+  assert.equal(batch[1].error,"File not found.");
+  const page=await call("read_file_lines",{path,line_offset:1,line_limit:1});
+  assert.equal(page.text,"beta\r\n");
+  assert.equal(page.nextLine,2);
+  assert.equal(page.sha256,created.sha256);
+  const sections=await call("read_file_sections",{sections:[{path,line_offset:0,line_limit:1},{path,line_offset:2,line_limit:1},{path:dir+"/missing.ts"}]});
+  assert.equal(sections[0].text,"alpha\r\n");
+  assert.equal(sections[0].sha256,created.sha256);
+  assert.equal(sections[1].text,"Needle 😀\r\n");
+  assert.equal(sections[2].error,"File not found.");
+  const tail=await call("read_file_lines",{path,line_offset:-1});
+  assert.equal(tail.text,"Needle 😀\r\n");
+  assert.equal(tail.nextLine,null);
+  const invalid=await client.callTool({name:"edit_blocks",arguments:{path,sha256:created.sha256,edits:[{old_text:"alpha",new_text:"changed"},{old_text:"missing",new_text:"fail"}]}});
+  assert.equal(invalid.isError,true);
+  assert.equal(await readFile(join(root,dir,"code.ts"),"utf8"),original);
+  await call("edit_blocks",{path,sha256:created.sha256,edits:[{old_text:"alpha",new_text:"first"},{old_text:"beta",new_text:"second"}]});
+  assert.equal(await readFile(join(root,dir,"code.ts"),"utf8"),"first\r\nsecond\r\nNeedle 😀\r\n");
+  await call("write_file",{path:dir+"/other.txt",mode:"create",content:"Needle"});
+  await call("write_file",{path:dir+"/lower.ts",mode:"create",content:"needle"});
+  await call("create_directory",{path:dir+"/excluded"});
+  await call("write_file",{path:dir+"/excluded/other.ts",mode:"create",content:"Needle"});
+  let page2=await call("start_search",{path:dir,query:"Needle",in_content:true,extensions:[".ts"],exclude_directories:["excluded"],case_sensitive:true,wait_ms:5000,wait_for:"done",limit:10});
+  assert.equal(page2.done,true);
+  for(let i=0;i<20&&!page2.done;i++)page2=await call("get_more_search_results",{search:page2.search,offset:0,wait_ms:1000});
+  assert.equal(page2.done,true);
+  assert.equal(page2.available,1);
+  assert.equal(page2.results[0].path.replaceAll("\\","/"),path);
+});
+test("wait_for exit collects output and final state in one terminal call",async t=>{
+  const sessions=new Sessions();
+  t.after(()=>sessions.close());
+  const result=await sessions.start("powershell","Write-Output 'one'; Start-Sleep -Milliseconds 200; Write-Output 'two'; exit 0",undefined,5000,AbortSignal.timeout(10000),"exit");
+  assert.equal(result.done,true);
+  assert.equal(result.exit,0);
+  assert.match(result.output,/one/);
+  assert.match(result.output,/two/);
+  const tail=await sessions.output(result.session,0,0,AbortSignal.timeout(1000),"output",128,5);
+  assert.match(tail.output,/two/);
+  assert.equal(tail.more,false);
+  assert.equal(tail.availableUntil,result.next);
+});
+
+test("terminal tail preserves newest output when JSON escape budgeting reduces length",async t=>{
+  const sessions=new Sessions();
+  t.after(()=>sessions.close());
+  const signal=AbortSignal.timeout(15000);
+  const result=await sessions.start("powershell","[Console]::Write(([string][char]1)*30000+'FINAL-MARKER')",undefined,10000,signal,"exit");
+  assert.equal(result.done,true);
+  const tail=await sessions.output(result.session,0,0,signal,"output",32000,32000);
+  assert.ok(tail.output.endsWith("FINAL-MARKER"));
+  assert.equal(tail.next,tail.availableUntil);
+  assert.equal(tail.more,false);
+  assert.ok(tail.returnedFrom>0);
+});

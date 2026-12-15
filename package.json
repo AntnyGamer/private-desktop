@@ -1,0 +1,25 @@
+{
+  "name": "private-desktop",
+  "version": "1.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Private desktop management through an authorized ChatGPT tunnel",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "local": "node src/start.ts --local"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "node-pty": "1.1.0",
+    "playwright-core": "1.66.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2"
+  }
+}

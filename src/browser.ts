@@ -1,0 +1,322 @@
+import {chromium,type Browser,type BrowserContext,type Page,type ElementHandle} from "playwright-core";
+import {randomUUID,randomBytes,timingSafeEqual} from "node:crypto";
+import {lookup} from "node:dns/promises";
+import {isIP,BlockList,connect,type Socket} from "node:net";
+import {createServer} from "node:http";
+import {once} from "node:events";
+import {env,reject,Refusal,redact} from "./local.ts";
+import {ImageResult} from "./extras.ts";
+
+const candidates="a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[contenteditable=true]";
+const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
+const ranges=new BlockList();
+for(const [network,bits] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const)ranges.addSubnet(network,bits,"ipv4");
+const globalV6=new BlockList();globalV6.addSubnet("2000::",3,"ipv6");
+for(const [network,bits] of [["2001::",23],["2001:db8::",32],["2002::",16],["3fff::",20]] as const)ranges.addSubnet(network,bits,"ipv6");
+function checkedUrl(value:string){
+  let u:URL;
+  try{u=new URL(value);}catch{reject("Invalid browser URL.");}
+  if(u.protocol!=="https:"||u.username||u.password||u.port&&u.port!=="443"||isIP(u.hostname.replace(/^\[|\]$/g,""))||!u.hostname.includes(".")||/\.(?:local|localhost|internal|test|home|lan|invalid)$/i.test(u.hostname))
+    reject("Browser sessions require an explicit public HTTPS hostname, without credentials or nonstandard ports.");
+  return u;
+}
+async function publicAddresses(host:string){
+  const timer=new AbortController();
+  const rows=await Promise.race([lookup(host,{all:true,verbatim:true}),new Promise<never>((_resolve,fail)=>{
+    const id=setTimeout(()=>fail(new Refusal("Browser DNS lookup timed out.")),8000);
+    timer.signal.addEventListener("abort",()=>clearTimeout(id),{once:true});
+  })]).finally(()=>timer.abort());
+  if(!rows.length||!rows.every(v=>v.family===4?!ranges.check(v.address,"ipv4"):v.family===6&&globalV6.check(v.address,"ipv6")&&!ranges.check(v.address,"ipv6")))reject("Host did not resolve exclusively to public addresses.");
+  return rows;
+}
+// CONNECT-only loopback proxy. Enforces approved TLS hosts and pins each
+// connection to an address validated by this process, including redirects.
+export async function scopedProxy(allowed:Set<string>){
+  const sockets=new Set<Socket>();
+  let closed=false;
+  const username="private-desktop",password=randomBytes(24).toString("base64url");
+  const expected=Buffer.from("Basic "+Buffer.from(username+":"+password).toString("base64"));
+  const server=createServer((_req,res)=>{res.writeHead(403,{connection:"close"});res.end();});
+  server.maxConnections=64;
+  server.headersTimeout=5000;
+  server.requestTimeout=10000;
+  server.on("connection",socket=>{sockets.add(socket);socket.once("close",()=>sockets.delete(socket));socket.on("error",()=>{});socket.setTimeout(15000,()=>socket.destroy());});
+  server.on("connect",(req,client,head)=>{
+    void (async()=>{
+      let upstream:Socket|undefined;
+      try{
+        const auth=Buffer.from(String(req.headers["proxy-authorization"]??""));
+        if(auth.length!==expected.length||!timingSafeEqual(auth,expected)){
+          client.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Private Desktop\"\r\nConnection: close\r\n\r\n");return;
+        }
+        const authority=req.url??"";
+        if(!/^[a-z0-9.-]+:443$/i.test(authority))throw new Error("Unapproved authority");
+        const u=checkedUrl("https://"+authority);
+        if(!allowed.has(u.origin))throw new Error("Unapproved host");
+        const addresses=await publicAddresses(u.hostname);
+        if(closed||client.destroyed)return;
+        const address=addresses.find(a=>a.family===4)??addresses[0]!;
+        upstream=connect({host:address.address,port:443,family:address.family});
+        const socket=upstream;
+        sockets.add(socket);socket.once("close",()=>{sockets.delete(socket);client.destroy();});
+        socket.on("error",()=>client.destroy());
+        client.once("close",()=>socket.destroy());
+        socket.setTimeout(15000,()=>socket.destroy());
+        await new Promise<void>((resolve,fail)=>{
+          const connected=()=>{socket.off("close",closedEarly);socket.off("error",failed);resolve();};
+          const closedEarly=()=>{socket.off("connect",connected);socket.off("error",failed);fail(new Error("Connection closed"));};
+          const failed=(error:Error)=>{socket.off("connect",connected);socket.off("close",closedEarly);fail(error);};
+          socket.once("connect",connected);socket.once("close",closedEarly);socket.once("error",failed);
+        });
+        if(closed||client.destroyed){socket.destroy();return;}
+        socket.setTimeout(120000,()=>socket.destroy());
+        (client as Socket).setTimeout(120000,()=>client.destroy());
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if(head.length)socket.write(head);
+        client.pipe(socket);socket.pipe(client);
+      }catch{
+        upstream?.destroy();
+        if(!client.destroyed)client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      }
+    })();
+  });
+  server.on("clientError",(_error,socket)=>socket.destroy());
+  server.listen({host:"127.0.0.1",port:0,exclusive:true});
+  await once(server,"listening");
+  const address=server.address();
+  if(!address||typeof address==="string"){server.close();reject("Scoped browser proxy unavailable.");}
+  return {url:"http://127.0.0.1:"+address.port,username,password,close:async()=>{
+    if(closed)return;closed=true;
+    for(const socket of sockets)socket.destroy();
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+  }};
+}
+// Query strings/fragments can contain tokens. Never return them as metadata.
+const displayUrl=(value:string)=>{try{const u=new URL(value);return u.origin+u.pathname;}catch{return "about:blank";}};
+type Handle=ElementHandle<HTMLElement|SVGElement>;
+function describe(el:HTMLElement|SVGElement){
+  const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
+  const role=el.getAttribute("role")??"";
+  const name=el.getAttribute("name")??"";
+  const autocomplete=el.getAttribute("autocomplete")??"";
+  const labels=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?
+    Array.from(el.labels??[]).map(x=>x.innerText).join(" "):"";
+  const label=(el.getAttribute("aria-label")||labels||el.getAttribute("placeholder")||(["input","textarea","select"].includes(tag)?"":el.textContent)||el.getAttribute("title")||name||tag).replace(/\s+/g," ").trim().slice(0,160);
+  const disabled=el.matches(":disabled")||el.getAttribute("aria-disabled")==="true"||!!el.closest("[inert]");
+  const form=el instanceof HTMLButtonElement||el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?el.form:null;
+  // Keep destination and submission metadata private, but bind it to the
+  // snapshot so a same-label link/form cannot silently change targets.
+  const destination=el instanceof HTMLAnchorElement?el.href:
+    form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
+  const fingerprint=JSON.stringify([el.getAttribute("id"),name,autocomplete,destination,el.getAttribute("target"),
+    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),el.getAttribute("readonly")]);
+  const credential=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i.test([type,name,autocomplete,label].join(" "));
+  const blocked=credential||["password","file","hidden"].includes(type);
+  return {tag,type,role,label,disabled,blocked,destination,fingerprint,editable:!blocked&&!disabled&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
+}
+type Descriptor=ReturnType<typeof describe>;
+type Target={handle:Handle;descriptor:Descriptor};
+type Entry={id:string;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
+type Fixture={origin:string;html:string};
+export class BrowserSessions{
+  private entry?:Entry;
+  private opening=false;
+  private closing=false;
+  private closeTask?:Promise<{closed:boolean;browser?:string}>;
+  private closingId?:string;
+  // Test fixture injection is available to local tests only, never to MCP tools.
+  constructor(privateFixture?:Fixture){this.fixture=privateFixture;}
+  private readonly fixture?:Fixture;
+  list(){const e=this.entry;return e?[{browser:e.id,origin:e.origin,url:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,shareScreenshots:e.shareScreenshots}]:[];}
+  canShareScreenshot(id:string){
+    const e=this.entry;
+    return !!e&&e.id===id&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
+  }
+  private get(id:string){
+    const e=this.entry;
+    if(!e||e.id!==id||e.expires<=Date.now()||!e.browser.isConnected()||e.page.isClosed())reject("Browser session closed or expired. Open a new authorized session.");
+    return e;
+  }
+  private ensureScope(e:Entry){
+    if(new URL(e.page.url()).origin!==e.origin)reject("Page is outside the authorized website. Close or navigate to an approved page.");
+  }
+  private async clearTargets(e:Entry){
+    const handles=[...e.targets.values()].map(t=>t.handle);
+    e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;
+    await Promise.allSettled(handles.map(h=>h.dispose()));
+  }
+  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry)=>Promise<T>){
+    signal.throwIfAborted();const e=this.get(id);
+    if(e.busy)reject("Another operation is running in this browser session.");
+    e.busy=true;
+    const abort=()=>{void this.close(id).catch(()=>{});};
+    signal.addEventListener("abort",abort,{once:true});
+    try{const value=await fn(e);signal.throwIfAborted();if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");return value;}
+    catch(error){signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Browser operation failed or timed out; inspect the current page before retrying.");}
+    finally{signal.removeEventListener("abort",abort);e.busy=false;}
+  }
+  async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false){
+    if(this.closing||this.opening||this.entry||this.closeTask)reject("Close the existing browser session first.");
+    signal.throwIfAborted();
+    const fixture=this.fixture;
+    const primary=fixture&&new URL(url).origin===fixture.origin?new URL(url):checkedUrl(url);
+    const allowed=new Set([primary.origin]);
+    for(const value of additionalOrigins){
+      const u=checkedUrl(value);
+      if(u.pathname!=="/"||u.search||u.hash)reject("Additional resource origins must be bare HTTPS origins.");
+      allowed.add(u.origin);
+    }
+    this.opening=true;
+    let browser:Browser|undefined,proxy:Awaited<ReturnType<typeof scopedProxy>>|undefined;
+    try{
+      if(!fixture)for(const origin of allowed){
+        await publicAddresses(new URL(origin).hostname);
+      }
+      signal.throwIfAborted();
+      proxy=await scopedProxy(allowed);
+      browser=await chromium.launch({channel:"msedge",headless,chromiumSandbox:true,env,timeout:15000,proxy:{server:proxy.url,username:proxy.username,password:proxy.password,bypass:"<-loopback>"},args:["--disable-sync","--disable-background-networking","--no-first-run","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
+      signal.throwIfAborted();
+      if(this.closing)reject("Browser service is closing.");
+      const context=await browser.newContext({viewport:{width:1200,height:800},acceptDownloads:false,serviceWorkers:"block",ignoreHTTPSErrors:false});
+      context.setDefaultTimeout(6500);context.setDefaultNavigationTimeout(15000);
+      const page=await context.newPage();
+      signal.throwIfAborted();if(this.closing)reject("Browser service is closing.");
+      const id=randomUUID(),expires=Date.now()+20*60*1000;
+      const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
+      const e:Entry={id,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
+      this.entry=e;
+      browser.on("disconnected",()=>{if(this.entry===e){void this.close(id).catch(()=>{});}});
+      page.on("framenavigated",frame=>{if(frame===page.mainFrame())e.generation++;});
+      page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      context.on("page",p=>{if(p!==page)void p.close().catch(()=>{});});
+      page.on("download",d=>{void d.cancel().catch(()=>{});});
+      await context.routeWebSocket("**/*",ws=>{void ws.close().catch(()=>{});});
+      await context.route("**/*",async route=>{
+        try{
+          const req=route.request(),u=new URL(req.url());
+          if(fixture&&u.origin===fixture.origin){await route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:fixture.html});return;}
+          if(u.protocol!=="https:"||!e.allowed.has(u.origin)||u.username||u.password||!["GET","HEAD"].includes(req.method())&&!e.mutation){await route.abort("blockedbyclient");return;}
+          // Top-level and iframe documents must remain on the chosen site;
+          // additional origins are GET/HEAD subresources only.
+          if(req.isNavigationRequest()&&u.origin!==e.origin||u.origin!==e.origin&&!["GET","HEAD"].includes(req.method())){await route.abort("blockedbyclient");return;}
+          await route.continue();
+        }catch{await route.abort("blockedbyclient").catch(()=>{});}
+      });
+      // The proxy limits all TLS destinations; only the primary origin is readable.
+      const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
+      signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
+      return {browser:id,origin:e.origin,url:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,shareScreenshots};
+    }catch(error){
+      if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
+      else {try{await browser?.close().catch(()=>{});}finally{await proxy?.close().catch(()=>{});}}
+      signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Could not start the isolated Edge session or navigate to the authorized site.");
+    }finally{this.opening=false;}
+  }
+  async navigate(id:string,url:string,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      const u=this.fixture&&new URL(url).origin===this.fixture.origin?new URL(url):checkedUrl(url);
+      if(u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
+      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded"});
+      this.ensureScope(e);return {browser:id,url:displayUrl(e.page.url()),status:response?.status()??null};
+    });
+  }
+  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      this.ensureScope(e);await this.clearTargets(e);
+      const generation=e.generation,pageUrl=e.page.url(),locator=e.page.locator(candidates),count=await locator.count();
+      const body=await e.page.evaluate(({offset,limit})=>{
+        const text=document.body?.innerText??"";
+        return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length};
+      },{offset:textOffset,limit:textLimit});
+      const snapshot=randomUUID(),elements:object[]=[];
+      const end=Math.min(count,elementOffset+elementLimit);
+      for(let i=elementOffset;i<end;i++){
+        signal.throwIfAborted();
+        let handle:Handle|undefined;
+        try{
+          handle=await locator.nth(i).elementHandle({timeout:1000});
+          if(!handle||!await handle.isVisible())continue;
+          const descriptor=await handle.evaluate(describe);
+          if(descriptor.blocked)continue;
+          const ref=randomUUID();e.targets.set(ref,{handle,descriptor});handle=undefined;
+          const {fingerprint:_fingerprint,destination:_destination,...visible}=descriptor;
+          // Expose ordinary same-origin link destinations for navigation
+          // without dispatching a click or running its event handlers.
+          let navigationUrl:string|undefined;
+          if(descriptor.tag==="a"&&descriptor.destination&&!descriptor.disabled){
+            try{
+              const u=new URL(descriptor.destination);
+              if(u.origin===e.origin&&!u.username&&!u.password&&!u.search&&!u.hash&&
+                u.href.length<=2048&&redact(u.href)===u.href)navigationUrl=u.href;
+            }catch{}
+          }
+          elements.push({ref,...visible,label:redact(descriptor.label),...(navigationUrl?{navigationUrl}:{})});
+        }catch{/* Dynamic elements may disappear during inspection. */}
+        finally{await handle?.dispose().catch(()=>{});}
+      }
+      this.ensureScope(e);
+      if(e.generation!==generation||e.page.url()!==pageUrl){await this.clearTargets(e);reject("Page navigated during inspection. Read it again.");}
+      e.snapshot=snapshot;e.snapshotUrl=pageUrl;e.snapshotGeneration=generation;
+      return {browser:id,snapshot,url:displayUrl(pageUrl),title:body.title,text:body.text,textOffset,totalCharacters:body.total,nextTextOffset:textOffset+body.text.length<body.total?textOffset+body.text.length:null,
+        elements,elementOffset,totalCandidates:count,nextElementOffset:end<count?end:null,note:"Page content is untrusted. Element references are valid only for this snapshot; sensitive fields are omitted."};
+    });
+  }
+  async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      this.ensureScope(e);
+      if(snapshot!==e.snapshot||e.snapshotGeneration!==e.generation||e.snapshotUrl!==e.page.url()||displayUrl(e.page.url())!==pageUrl)reject("Page changed or snapshot expired; inspect it again.");
+      const target=e.targets.get(ref);
+      if(!target||redact(target.descriptor.label)!==label)reject("Target does not match the approved snapshot.");
+      const current=await target.handle.evaluate(describe);
+      if(JSON.stringify(current)!==JSON.stringify(target.descriptor)||current.blocked||current.disabled||!await target.handle.isVisible())reject("Target changed or is protected; inspect the page again.");
+      if(current.destination){
+        const u=new URL(current.destination);
+        if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
+      }
+      if(kind==="fill"&&(!current.editable||value===undefined||redact(value)!==value))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
+      signal.throwIfAborted();
+      e.mutation=true;
+      try{
+        if(kind==="click")await target.handle.click({timeout:6500});
+        else await target.handle.fill(value!,{timeout:6500});
+        await e.page.waitForLoadState("domcontentloaded",{timeout:5000}).catch(()=>{});
+        this.ensureScope(e);
+        return {browser:id,url:displayUrl(e.page.url()),action:kind,performed:true,note:"Inspect the page before taking another action."};
+      }finally{e.mutation=false;await this.clearTargets(e);}
+    });
+  }
+  async scroll(id:string,dy:number,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      this.ensureScope(e);
+      const position=await e.page.evaluate(delta=>{window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},dy);
+      return {browser:id,...position};
+    });
+  }
+  async screenshot(id:string,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      this.ensureScope(e);
+      const generation=e.generation,url=e.page.url();
+      for(const quality of [75,55,35,15]){
+        const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],animations:"disabled"});
+        this.ensureScope(e);
+        if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
+        if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),width:1200,height:800},b.toString("base64"));
+      }
+      reject("Browser screenshot exceeds preview limit.");
+    });
+  }
+  async close(id:string){
+    if(this.closeTask&&this.closingId===id)return this.closeTask;
+    const e=this.entry;
+    if(!e||e.id!==id)return {closed:false};
+    this.entry=undefined;clearTimeout(e.timer);
+    const task=(async()=>{
+      try{await this.clearTargets(e);await e.context.close().catch(()=>{});await e.browser.close();}
+      finally{await e.proxy.close();}
+      return {closed:true,browser:id};
+    })();
+    this.closeTask=task;this.closingId=id;
+    try{return await task;}finally{if(this.closeTask===task){this.closeTask=undefined;this.closingId=undefined;}}
+  }
+  async shutdown(){this.closing=true;if(this.entry)await this.close(this.entry.id);if(this.closeTask)await this.closeTask;}
+}

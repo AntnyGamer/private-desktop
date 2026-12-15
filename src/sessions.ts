@@ -1,0 +1,190 @@
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { promisify } from "node:util";
+import { helper, env, root, guard, policy, reject, redact, file, base } from "./local.ts";
+import {join} from "node:path";
+import { getProcessWaitLimit } from "../vendor/desktop-commander/wait.ts";
+
+type Mode="powershell"|"cmd"|"ssh";
+type Session={
+  id:string; mode:Mode; child:ChildProcessWithoutNullStreams; created:number;
+  text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; changed:EventEmitter;
+};
+const capacity=policy.outputKiB*1024;
+const powershell="C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+const ssh="C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+type WaitFor="output"|"exit"|"prompt";
+function resemblesPrompt(s:Session){
+  const last=s.text.slice(-512).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/\r?\n/).at(-1)??"";
+  return !s.done && /^(?:PS [^\r\n]{0,200}>|[A-Za-z]:\\[^\r\n]{0,200}>|>>>|\.\.\.|[$#>])\s*$/.test(last);
+}
+function permitted(text:string) {
+  if (/[\0]/.test(text) || policy.blockedTerms.some(t=>text.toLowerCase().includes(t.toLowerCase()))
+      || /(?:\.ssh[\\/](?:id_|oracle_a1)|\.aws[\\/]credentials|-----BEGIN .*PRIVATE KEY|sk-(?:proj|admin)-|CONTROL_PLANE_API_KEY|PRIVATE_PC_TOKEN)/i.test(text)) {
+    reject("Blocked by local command or credential policy.");
+  }
+}
+
+export class Sessions {
+  entries = new Map<string,Session>();
+  closing=false;
+  list() {
+    return Array.from(this.entries.values(),s=>({session:s.id,mode:s.mode,terminal:s.native?"native":"pipe",done:s.done,
+      created:new Date(s.created).toISOString(),exit:s.status,next:s.dropped+s.text.length,availableFrom:s.dropped,elapsedMs:(s.finished??Date.now())-s.created}));
+  }
+  get(id:string) {
+    return this.entries.get(id) ?? reject("Unknown or expired session.");
+  }
+  canShare(id:string,from?:number){
+    const s=this.entries.get(id);
+    return !!s?.shareOutput&&(from===undefined||from>=s.shareFrom);
+  }
+  isLocal(id:string){const s=this.entries.get(id);return !!s&&s.mode!=="ssh";}
+  async resize(id:string,cols:number,rows:number,signal:AbortSignal){
+    const s=this.get(id);
+    if(s.done||!s.native)reject("Resize requires an active native terminal.");
+    signal.throwIfAborted();
+    await new Promise<void>((resolve,fail)=>s.child.stdin.write(JSON.stringify({type:"resize",cols,rows})+"\n",e=>e?fail(e):resolve()));
+    return {session:id,cols,rows,requested:true};
+  }
+  async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
+    if (!policy.shells.includes(mode)) reject("Shell disabled by settings.");
+    permitted(command ?? "");
+    const native=terminal==="native";
+    if(native&&mode==="ssh")reject("Native terminals currently support local PowerShell and CMD only.");
+    let bin:string, args:string;
+    if (mode==="ssh") {
+      if (!host || !/^[a-zA-Z0-9][a-zA-Z0-9._@-]*$/.test(host) ||
+          (policy.sshHosts.length && !policy.sshHosts.includes(host))) reject("Use an allowed OpenSSH host alias or user@host.");
+      if (command) reject("Use send_input after starting SSH.");
+      bin=ssh;
+      args="-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 "+host;
+    } else if (mode==="powershell") {
+      bin=powershell;
+      args="-NoLogo -NoProfile -NonInteractive " + (command
+        ? "-EncodedCommand "+Buffer.from(command,"utf16le").toString("base64")
+        : "-Command -");
+    } else {
+      bin=env.ComSpec;
+      args="/D /Q" + (command ? ' /S /C "' +command+ '"' : "");
+    }
+    if (args.length>30000) reject("Command too long. Use a reviewed script file.");
+    const directory=cwd===undefined?root:file(cwd,true);
+    const s=await guard([directory],async()=>{
+      signal.throwIfAborted();
+      if (this.closing || this.list().filter(x=>!x.done).length>=policy.maxSessions) reject("Session capacity reached.");
+      const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env,windowsHide:true});
+      const record:Session={id:randomUUID(),mode,child,created:Date.now(),text:"",dropped:0,
+        done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&!!command&&mode!=="ssh",changed:new EventEmitter()};
+      this.entries.set(record.id,record);
+      const append=(data:string)=>{
+        record.firstOutput??=Date.now();record.lastOutput=Date.now();
+        record.text+=data;
+        const over=record.text.length-capacity;
+        if(over>0){
+          const boundary=record.text.charCodeAt(over);
+          const cut=over+(boundary>=0xDC00&&boundary<=0xDFFF?1:0);
+          record.text=record.text.slice(cut);record.dropped+=cut;
+        }
+        record.changed.emit("output");
+      };
+      for (const stream of [child.stdout,child.stderr]) {
+        stream.setEncoding("utf8");
+        stream.on("data",append);
+      }
+      child.stdin.on("error",()=>{});
+      if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows})+"\n");
+      child.on("error",()=>{record.launchFailed=true;append("[Launch failed]");});
+      const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
+      child.once("close",code=>{
+        clearTimeout(timer);
+        record.done=true;record.status=code;if(native&&code===125)record.launchFailed=true;record.finished=Date.now();record.changed.emit("output");
+        setTimeout(()=>this.entries.delete(record.id),10*60000).unref();
+        const finished=Array.from(this.entries.values()).filter(x=>x.done);
+        if(finished.length>policy.maxSessions) this.entries.delete(finished[0]!.id);
+      });
+      return record;
+    });
+    try { return await this.output(s.id,0,wait,signal,waitFor); }
+    catch(e) { s.stopReason="cancelled";s.child.kill(); throw e; }
+  }
+  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=32000,tailChars?:number) {
+    const s=this.get(id);
+    const {waitMs}=getProcessWaitLimit(wait,20000);
+    if(tailChars===undefined && cursor>s.dropped+s.text.length)reject("Output cursor is beyond available data. Use the latest next cursor from this session.");
+    if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
+      const timeout=AbortSignal.timeout(waitMs);
+      const waiting=AbortSignal.any([timeout,signal]);
+      do{await once(s.changed,"output",{signal:waiting}).catch(()=>{});}
+      while(!s.done&&!waiting.aborted&&(waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)));
+    }
+    signal.throwIfAborted();
+    if(tailChars!==undefined)cursor=s.dropped+Math.max(0,s.text.length-Math.min(tailChars,maxChars));
+    let from=Math.min(s.text.length,Math.max(0,cursor-s.dropped));
+    if(tailChars!==undefined && from>0 && s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from++;
+    if(from>0 && from<s.text.length && s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)
+      reject("Output cursor splits a Unicode character. Use the returned next cursor.");
+    let end=Math.min(s.text.length,from+maxChars);
+    if(end<s.text.length && s.text.charCodeAt(end)>=0xDC00 && s.text.charCodeAt(end)<=0xDFFF)end--;
+    let output=redact(s.text.slice(from,end));
+    // Escaped control characters can make a JSON response much larger than its source text.
+    while(JSON.stringify(output).length>110000 && end>from+2){
+      if(tailChars!==undefined){
+        from=end-Math.floor((end-from)/2);
+        if(s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from++;
+      }else{
+        end=from+Math.floor((end-from)/2);
+        if(s.text.charCodeAt(end)>=0xDC00 && s.text.charCodeAt(end)<=0xDFFF)end--;
+      }
+      output=redact(s.text.slice(from,end));
+    }
+    const next=s.dropped+end;
+    // A prompt is only a heuristic; shell output can resemble a prompt.
+    const possiblePrompt=resemblesPrompt(s);
+    return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
+      lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
+      state:s.done?(s.launchFailed?"launch_failed":s.stopReason||s.status===null?"terminated":s.status===0?"completed":"failed"):"running",
+      possiblePrompt,waitFor,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
+      elapsedMs:(s.finished??Date.now())-s.created,
+      note:s.done?(s.launchFailed?"Process launch failed.":s.stopReason?"Process ended after "+s.stopReason+".":s.status===0?"Process exited successfully.":s.status===null?"Process terminated without an exit code.":"Process returned a nonzero exit code."):
+        possiblePrompt?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
+  }
+  async input(id:string,text:string,end:boolean,wait:number,signal:AbortSignal,share=false,waitFor:WaitFor="output") {
+    const s=this.get(id);
+    if(s.done || !s.child.stdin.writable) reject("Session input closed.");
+    if(s.native&&end)reject("Native terminals do not support close_input; use exit or stop_process.");
+    if(s.inputBusy)reject("Another input operation is pending for this session.");
+    permitted(text);
+    signal.throwIfAborted();
+    const cursor=s.dropped+s.text.length;
+    s.shareOutput=false;
+    s.inputBusy=true;
+    try{
+      await new Promise<void>((resolve,fail)=>s.child.stdin.write(s.native?JSON.stringify({type:"input",text})+"\n":text,e=>e?fail(e):resolve()));
+      if(end)s.child.stdin.end();
+      signal.throwIfAborted();
+      s.shareFrom=cursor;s.shareOutput=share&&s.mode!=="ssh";
+      return await this.output(id,cursor,wait,signal,waitFor);
+    }finally{s.inputBusy=false;}
+  }
+  stop(id:string) {
+    const s=this.get(id);
+    const alreadyFinished=s.done;
+    const stopped=alreadyFinished||s.child.kill();
+    if(stopped&&!alreadyFinished)s.stopReason="requested";
+    return {stopped,session:id,alreadyFinished};
+  }
+  close() {
+    this.closing=true;
+    for (const s of this.entries.values()) if(!s.done) s.child.kill();
+  }
+}
+
+export async function processes(offset:number,length:number) {
+  const {stdout}=await promisify(execFile)(powershell,["-NoProfile","-NonInteractive","-Command",
+    "Get-Process | Sort-Object Id | Select-Object Id,ProcessName,WorkingSet64 | ConvertTo-Json -Compress -AsArray"
+  ],{env,windowsHide:true,timeout:10000});
+  const rows=JSON.parse(stdout) as object[];
+  return {total:rows.length,processes:rows.slice(offset,offset+length)};
+}

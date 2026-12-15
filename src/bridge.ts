@@ -1,0 +1,108 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { once } from "node:events";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createProbe, type Audit } from "./probe.ts";
+
+export const localHeader = "X-Private-PC";
+const probeMaxBody = 64 * 1024;
+
+function deny(res: ServerResponse, status: number) {
+  if (res.headersSent) return res.destroy();
+  res.writeHead(status, { connection: "close", "cache-control": "no-store" });
+  res.end();
+}
+
+export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" = "probe", disconnect?:()=>void) {
+  const audit:Audit=event=>{try{sink(event);}catch{/* Logging must not alter bridge behavior. */}};
+  const maxBody = mode === "probe" ? probeMaxBody : 512 * 1024;
+  const probe = mode === "probe" ? await createProbe(audit)
+    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine");
+  const secret = randomBytes(32).toString("base64url");
+  const expected = Buffer.from(secret);
+  let host: string;
+  let stopped = false;
+  let active = 0;
+
+  async function route(req: IncomingMessage, res: ServerResponse) {
+    if (stopped || req.socket.remoteAddress !== "127.0.0.1" ||
+        req.headers.host !== host || req.headers.origin !== undefined) {
+      return deny(res, 403);
+    }
+    const received = Buffer.from(String(req.headers[localHeader.toLowerCase()] ?? ""));
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      audit("access.denied");
+      return deny(res, 401);
+    }
+    if (req.url !== "/mcp") return deny(res, 404);
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST");
+      return deny(res, 405);
+    }
+    if (req.headers["content-encoding"] ||
+        req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      return deny(res, 415);
+    }
+    if (Number(req.headers["content-length"]) > maxBody) {audit("request.rejected | reason=body_limit");return deny(res,413); }
+    if (active >= 16) {audit("request.rejected | reason=concurrency_limit");return deny(res,429); }
+    res.setTimeout(110_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
+    active++;
+    res.once("close", () => { active--; });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const part of req.iterator({ destroyOnReturn: false })) {
+      size += part.length;
+      if (size > maxBody) {audit("request.rejected | reason=body_limit");return deny(res,413); }
+      chunks.push(part);
+    }
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      audit("request.rejected | reason=invalid_json");return deny(res, 400);
+    }
+    if (stopped || !body || typeof body !== "object" || Array.isArray(body)) return deny(res, 400);
+    if (body.method === "initialize" || body.method === "tools/list") audit(body.method);
+    // A fresh transport per POST prevents state from leaking between clients.
+    const server = probe.server();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined, enableJsonResponse: true
+    });
+    res.once("close", () => { void server.close().catch(() => {}); });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body);
+  }
+
+  const http = createServer({
+    requestTimeout: 10_000, headersTimeout: 5_000, keepAliveTimeout: 5_000,
+    maxHeaderSize: 16_384
+  }, (req, res) => {
+    void route(req, res).catch(() => { audit("request.failed"); deny(res, 500); });
+  });
+  http.maxConnections = 32;
+  http.setTimeout(mode === "probe" ? 15_000 : 115_000, socket => socket.destroy());
+  http.listen({ host: "127.0.0.1", port: 0, exclusive: true });
+  try {
+    await once(http, "listening");
+  } catch (error) {
+    await probe.close();
+    throw error;
+  }
+  const address = http.address();
+  if (!address || typeof address === "string") throw new Error("Loopback unavailable");
+  host = "127.0.0.1:" + address.port;
+  let closing:Promise<void>|undefined;
+  function stop() {
+    if(closing)return closing;
+    stopped=true;
+    closing=(async()=>{
+      const done=new Promise<void>(resolve=>http.close(()=>resolve()));
+      http.closeAllConnections();
+      await Promise.all([done,probe.close()]);
+      audit("bridge.stopped");
+    })();
+    return closing;
+  }
+  audit("bridge.started");
+  return { url: new URL("http://" + host + "/mcp"), secret, directory: probe.directory, stop };
+}

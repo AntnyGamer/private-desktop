@@ -1,0 +1,18 @@
+{
+  "root": "Workspace",
+  "writable": true,
+  "shells": [
+    "powershell",
+    "cmd",
+    "ssh"
+  ],
+  "blockedTerms": [],
+  "sshHosts": [],
+  "sessionMinutes": 60,
+  "maxSessions": 8,
+  "outputKiB": 1024,
+  "editMiB": 8,
+  "reviewOutput": true,
+  "ordinaryDrives": [],
+  "additionalRoots": {}
+}

@@ -1,0 +1,33 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {startBridge,localHeader} from "../src/bridge.ts";
+import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+test("tool diagnostics correlate success and failure without recording request contents",async t=>{
+  const events:string[]=[];
+  const bridge=await startBridge(event=>events.push(event),"routine");
+  const client=new Client({name:"diagnostic-test",version:"1"});
+  t.after(async()=>{await client.close();await bridge.stop();});
+  await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
+  const good=await client.callTool({name:"who_am_i",arguments:{}});
+  assert.ok(!good.isError);
+  const id=String(good._meta?.call_id);
+  assert.match(id,/^[a-f0-9-]{36}$/);
+  assert.ok(events.some(s=>s.includes("tool.who_am_i.execution.started")&&s.includes(id)));
+  assert.ok(events.some(s=>s.includes("tool.who_am_i.returned")&&s.includes("response_bytes=")));
+  const sentinel="diagnostic-private-filename-9eaf";
+  const bad=await client.callTool({name:"read_file",arguments:{path:"../"+sentinel}});
+  assert.equal(bad.isError,true);
+  const error=JSON.parse((bad.content as {text:string}[])[0]!.text);
+  assert.equal(error.code,"local_refusal");
+  assert.equal(error.stage,"execution");
+  assert.equal(typeof error.elapsedMs,"number");
+  assert.equal(error.callId,bad._meta?.call_id);
+  assert.equal(events.some(s=>s.includes(sentinel)),false);
+  assert.ok(events.some(s=>s.includes("reason=local_refusal")&&s.includes(error.callId)));
+  const stats=await client.callTool({name:"get_usage_stats",arguments:{}});
+  assert.ok(JSON.parse((stats.content as {text:string}[])[0]!.text).recent.failed>=1);
+  const history=await client.callTool({name:"get_recent_tool_calls",arguments:{}});
+  assert.ok(JSON.parse((history.content as {text:string}[])[0]!.text).some((x:any)=>x.id===error.callId&&x.failureCode==="local_refusal"));
+});
