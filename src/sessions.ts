@@ -29,11 +29,7 @@ export function detectPrompt(text:string){
   if(/(?:password|passphrase|verification code|one.time code)\s*:\s*$/i.test(last))return "sensitive_input";
   return undefined;
 }
-function possiblePrompt(s:Session){return !s.done&&!s.stopReason?detectPrompt(s.text):undefined;}
 const promptQuietMs=150;
-function resemblesPrompt(s:Session){
-  return !!possiblePrompt(s)&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
-}
 function permitted(text:string) {
   if (/[\0]/.test(text) || policy.blockedTerms.some(t=>text.toLowerCase().includes(t.toLowerCase()))
       || /(?:\.ssh[\\/](?:id_|oracle_a1)|\.aws[\\/]credentials|-----BEGIN .*PRIVATE KEY|sk-(?:proj|admin)-|CONTROL_PLANE_API_KEY|PRIVATE_PC_TOKEN)/i.test(text)) {
@@ -168,13 +164,16 @@ export class Sessions {
     const s=this.get(id);
     const {waitMs}=getProcessWaitLimit(wait,20000);
     if(tailChars===undefined && cursor>s.dropped+s.text.length)reject("Output cursor is beyond available data. Use the latest next cursor from this session.");
-    const fresh=()=>!requireFreshPrompt||s.dropped+s.text.length>cursor;
-    const readyPrompt=()=>fresh()&&resemblesPrompt(s);
+    // The input cursor is fixed even if the response later uses tail pagination.
+    // Require new prompt text, not merely new ANSI bytes after the previous prompt.
+    const promptCursor=cursor;
+    const candidate=()=>!s.done&&!s.stopReason?detectPrompt(requireFreshPrompt?s.text.slice(Math.max(0,promptCursor-s.dropped)):s.text):undefined;
+    const readyPrompt=()=>!!candidate()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
     if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!readyPrompt()||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
       const waiting=AbortSignal.any([AbortSignal.timeout(waitMs),signal]);
       while(!s.done&&!waiting.aborted){
         if(waitFor==="prompt"&&readyPrompt())break;
-        const quiet=waitFor==="prompt"&&fresh()&&possiblePrompt(s)&&s.lastOutput!==undefined
+        const quiet=waitFor==="prompt"&&candidate()&&s.lastOutput!==undefined
           ?Math.max(1,promptQuietMs-(Date.now()-s.lastOutput)):undefined;
         const wake=quiet===undefined?waiting:AbortSignal.any([waiting,AbortSignal.timeout(quiet)]);
         await once(s.changed,"output",{signal:wake}).catch(()=>{});
@@ -203,7 +202,7 @@ export class Sessions {
     }
     const next=s.dropped+end;
     // A prompt is only a heuristic; shell output can resemble a prompt.
-    const promptKind=readyPrompt()?possiblePrompt(s):undefined;
+    const promptKind=readyPrompt()?candidate():undefined;
     const promptDetected=promptKind!==undefined;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,

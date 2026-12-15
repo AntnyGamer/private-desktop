@@ -19,7 +19,7 @@ const offset=z.int().min(0).default(0);
 const limit=z.int().min(1).max(150).default(50);
 const session=z.string().uuid().describe("Session ID from start_process.");
 const wait_ms=z.int().min(0).max(20000).default(1500).describe("Maximum wait before returning available data; the session may continue.");
-const share_text_output=z.boolean().optional().describe("Default for ROUTINE local shell startup, commands and approved local terminal input; set false to review the result separately. Request a single explicit local approval for the exact command AND its text output, including later output pages for that session. Unknown future output may contain private information. Otherwise output is reviewed separately.");
+const share_text_output=z.boolean().optional().describe("Default for ROUTINE local shell startup, commands and approved local terminal input; set false to review the result separately. Request a single explicit local approval for the exact shell startup, command or input AND its subsequent text output, including later output pages for that session. Unknown future output may contain private information. Otherwise output is reviewed separately.");
 const wait_for=z.enum(["output","exit","prompt"]).default("output").describe("Wait for output, process exit, or a possible interactive prompt (heuristic).");
 const hash=z.string().regex(/^[0-9a-f]{64}$/).optional();
 const cells=z.array(z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(100)).max(1000);
@@ -327,7 +327,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       (a,s)=>modify(()=>formatOp(a.path,"docx","create",{text:a.text},s,a.sha256)));
     tool("edit_docx","Replace exact XML in a DOCX part. Requires current SHA-256 and exact match count.",{path,part:z.string().default("word/document.xml"),old:z.string().min(1),new:z.string(),expected:z.int().positive().default(1),sha256:shaRequired},false,
       (a,s)=>modify(()=>formatOp(a.path,"docx","edit",{part:a.part,old:a.old,new:a.new,expected:a.expected},s,a.sha256)));
-    tool("write_pdf","Create a PDF using safe Markdown headings, emphasis, lists, and page breaks; or edit pages of an existing PDF with its current SHA-256. Page indices are zero-based and operations apply in order. No overwrite without SHA-256.",{
+    tool("write_pdf","Create a PDF using safe Markdown headings, emphasis, lists, and page breaks; or edit pages of an existing PDF with its current SHA-256. Page indices are zero-based and operations apply in order. Page deletion is not secure redaction; signatures and complex document structures may change. No overwrite without SHA-256.",{
       path,text:z.string().max(40000).optional(),sha256:hash,
       page_size:z.enum(["letter","a4"]).default("letter"),
       page_operations:z.array(z.discriminatedUnion("type",[

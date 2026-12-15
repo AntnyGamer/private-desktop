@@ -47,3 +47,31 @@ test("PDF Markdown creation, page edits, metadata, and atomic hash checks",async
   assert.ok(preview instanceof ImageResult);
   assert.equal(Buffer.from(preview.data,"base64").subarray(0,2).toString("hex"),"ffd8");
 });
+
+test("PDF reading and rendering support a document larger than the default edit limit",async t=>{
+  const {execFile}=await import("node:child_process");
+  const {promisify}=await import("node:util");
+  const {stat}=await import("node:fs/promises");
+  const {base,env}=await import("../src/local.ts");
+  const folder="large-pdf-"+randomUUID(),path=folder+"/large.pdf",absolute=join(root,path);
+  await mkdir(join(root,folder));
+  t.after(()=>rm(join(root,folder),{recursive:true,force:true}));
+  const script=[
+    "import sys",
+    "from pypdf import PdfWriter",
+    "from pypdf.generic import DecodedStreamObject, NameObject",
+    "w=PdfWriter()",
+    "p=w.add_blank_page(width=612,height=792)",
+    "stream=DecodedStreamObject()",
+    "stream.set_data(b'%'+b'a'* (9*1024*1024)+b'\\n')",
+    "p[NameObject('/Contents')]=w._add_object(stream)",
+    "w.write(sys.argv[1])"
+  ].join("\n");
+  await promisify(execFile)(join(base,".runtime","formats-env","Scripts","python.exe"),["-I","-c",script,absolute],{env,windowsHide:true,timeout:15000});
+  assert.ok((await stat(absolute)).size>8*1024*1024);
+  const signal=AbortSignal.timeout(30000);
+  const result=await formatOp(path,"pdf","read",{offset:0,limit:1},signal) as {total:number;pages:{noExtractableText:boolean}[]};
+  assert.equal(result.total,1);
+  assert.equal(result.pages[0]?.noExtractableText,true);
+  assert.ok(await formatOp(path,"pdf","render",{offset:0},signal) instanceof ImageResult);
+});

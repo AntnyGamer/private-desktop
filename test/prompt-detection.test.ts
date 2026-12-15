@@ -18,7 +18,7 @@ test("prompt recognition handles ANSI sequences, REPLs, shell and confirmation p
 test("prompt wait after input cannot reuse a stale prompt",async t=>{
   const sessions=new Sessions();t.after(()=>sessions.close());
   const signal=AbortSignal.timeout(15000);
-  const command="[Console]::Write('>>> '); [Console]::ReadLine() | Out-Null; Start-Sleep -Milliseconds 550; [Console]::WriteLine(); [Console]::Write('>>> '); Start-Sleep -Seconds 5";
+  const command="[Console]::Write('>>> '); [Console]::ReadLine() | Out-Null; [Console]::Write([char]27+'[0m'); Start-Sleep -Milliseconds 550; [Console]::WriteLine(); [Console]::Write('>>> '); Start-Sleep -Seconds 5";
   const first=await sessions.start("powershell",command,undefined,5000,signal,"prompt");
   assert.equal(first.promptKind,"repl");
   const started=performance.now();
