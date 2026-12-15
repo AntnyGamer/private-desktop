@@ -1,6 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
+import {spawnSync} from "node:child_process";
 import {mkdir,rm,writeFile,unlink} from "node:fs/promises";
 import {join} from "node:path";
 import {root,base} from "../src/local.ts";
@@ -28,7 +29,8 @@ test("DPAPI and peer relay: live loopback discovery, read and recursive routing 
   await assert.rejects(()=>proxy({tool:"device_call",args:{}}));
 });
 
-test("legacy XLS native edit on a disposable workbook",async t=>{
+const excelRegistered=spawnSync("C:\\Windows\\System32\\reg.exe",["query","HKCR\\Excel.Application\\CLSID"],{stdio:"ignore",windowsHide:true}).status===0;
+test("legacy XLS native edit on a disposable workbook",{skip:excelRegistered?false:"Microsoft Excel COM is not registered"},async t=>{
   const signal=AbortSignal.timeout(65000);
   const folder="legacy-test-"+randomUUID();
   await mkdir(join(root,folder));

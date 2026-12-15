@@ -9,13 +9,20 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 3. Wait for `tunnel.ready`. A saved connection profile supplies the restricted runtime key and approval preference. Otherwise, follow the local prompts.
 4. Create or select a private custom MCP plugin in ChatGPT using your dedicated OpenAI tunnel, then refresh its tools. Select the plugin in a chat to use it.
 
-For a new installation, create a dedicated tunnel through [OpenAI Platform](https://platform.openai.com/settings/organization/tunnels), associate it with your personal ChatGPT workspace, and use a restricted runtime key with Tunnels Read and Use. Enter the tunnel ID and key only in the local launcher. Do not grant an administrator key. For saved startup, configure the tunnel ID locally in .runtime/tunnel.id before running the unattended setup.
+For a new installation:
+
+1. Follow the [official Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) to create your own dedicated tunnel and associate it with your ChatGPT workspace. Create a restricted runtime key with Tunnels Read and Use permissions, not an administrator key.
+2. Start the local launcher and enter your own tunnel ID and runtime key locally.
+3. In ChatGPT on the web, open Plugins, select +, choose Add custom MCP server, and select Tunnel under Connection. Select your tunnel or enter its ID. See the [custom MCP server guide](https://developers.openai.com/api/docs/guides/custom-mcp-server).
+4. For saved startup, configure your tunnel ID locally in `.runtime/tunnel.id` before running the unattended setup.
+
+Custom MCP and tunnel access depend on OpenAI account and workspace permissions. The public source repository does not provide a shared tunnel, hosted relay, API key, or automatic ChatGPT account provisioning.
 
 Keep the tunnel private. Never publish the server, share its key or expose its loopback listener. Closing the launcher disconnects the client; account-side revocation additionally requires revoking the dedicated key and removing the connection.
 
 ## Local configuration
 
-The local `settings.json` (created from [settings.example.json](settings.example.json)) controls the default workspace, ordinary authorized drives, additional named folders, allowed shells, write access, resource limits and terminal output review. Changes take effect after restarting. Use a dedicated local workspace. Absolute paths on configured drives, workspace-relative paths, home-relative paths and named folder aliases are accepted. Linked and protected paths, other user profiles, credentials and installation internals remain restricted. These rules are not a shell sandbox.
+The local `settings.json` (created from [settings.example.json](settings.example.json)) controls the default workspace, ordinary authorized drives, additional named folders, allowed shells, write access, resource limits and terminal output review. Changes take effect after restarting. The recommended first-run setup detects ready fixed local drives and offers to authorize ordinary file access across them with one explicit local choice. Choose WORKSPACE instead for workspace-only access. Existing settings are never overwritten by setup. To change scope later, edit ordinaryDrives locally (an empty array means workspace-only; use uppercase drive letters without colons). Use a dedicated local workspace. Absolute paths on configured drives, workspace-relative paths, home-relative paths and named folder aliases are accepted. Linked and protected paths, other user profiles, credentials and installation internals remain restricted. These rules are not a shell sandbox.
 
 [Enable-Private-PC-Unattended.ps1](Enable-Private-PC-Unattended.ps1) creates a DPAPI-encrypted connection profile for the current Windows account and optionally registers a limited sign-in task. Run with `-ManualOnly` to save the profile without a task. [Disable-Private-PC-Unattended.ps1](Disable-Private-PC-Unattended.ps1) disables that setup. The saved profile supports ROUTINE or REVIEW, not unattended TRUST. Keep the runtime key out of chat, source control and screenshots. Software running under the same Windows account may be able to decrypt the profile.
 
@@ -48,19 +55,17 @@ The local authenticated CONNECT proxy restricts TLS destinations and checks reso
 
 ## Installation and checks
 
-Use 64-bit Windows, Node.js 24.12 or newer, PowerShell 7, Python with venv support, and Microsoft Edge. The launcher expects standard Windows installation paths. For legacy XLS edits, install Excel. From the project directory in PowerShell 7:
+Use x64 Windows, x64 Node.js 24.12 or newer, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. The launcher expects standard Windows installation paths. Install Excel only if you need native legacy XLS editing.
+
+Clone or download the repository into a dedicated folder, stop any running Private Desktop instance in that folder, and run from PowerShell 7 as a non-elevated user:
 
 ~~~powershell
-if (-not (Test-Path -LiteralPath settings.json)) { Copy-Item settings.example.json settings.json }
-New-Item -ItemType Directory -Path Workspace -Force | Out-Null
-npm ci --ignore-scripts --no-fund --no-audit
-.\Install-TunnelClient.ps1
-.\Install-Private-Desktop-Search.ps1
-python -m venv .runtime\formats-env
-.\.runtime\formats-env\Scripts\python.exe -m pip install -r formats-requirements.txt
-.\Build-Private-PC-Helpers.ps1
-.\Check-Private-Desktop.ps1 -FullTests -Audit
+.\Setup-Private-Desktop.ps1
 ~~~
+
+Choose ENABLE for the recommended fixed-drive scope or WORKSPACE for a narrower scope. Setup installs pinned dependencies, creates local settings and the workspace, builds the helpers and runs local checks. To explicitly select the scope from your own terminal, use `-Scope FixedDrives` or `-Scope Workspace`; `-ConfigureOnly` prepares local settings without installing dependencies. Add `-FullTests` to run regression tests (requires Edge; native Excel test is skipped if Excel is not registered). Existing settings are preserved on reruns.
+
+Then follow the connection instructions above. You need your own eligible OpenAI account and tunnel; this is self-hosted source, not a packaged consumer installer.
 
 Stop Private Desktop before rebuilding helpers. The installer scripts verify pinned executable hashes. The verification script checks PowerShell and Python source syntax, TypeScript, pinned dependencies, Python requirements, the optional npm advisory audit and optional tests. Tests use disposable data and an authenticated local bridge; no real tunnel key is needed. The live tunnel, headed browser windows and approval dialogs require interactive verification.
 

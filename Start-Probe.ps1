@@ -22,6 +22,7 @@ if($useSaved){
     if($profile.version -ne 1 -or $profile.mode -cnotin @('routine','review') -or $profile.tunnel -cnotmatch '^tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}$' -or [string]::IsNullOrWhiteSpace($profile.key)){throw 'Invalid saved connection profile. Reconfigure locally.'}
 }
 if ($Desktop) {
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'settings.json') -PathType Leaf)) { throw 'Run Setup-Private-Desktop.ps1 locally before starting Private Desktop.' }
     $settings = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'settings.json') | ConvertFrom-Json
     if($useSaved){Write-Host ('Private PC | Saved '+$profile.mode+' approval mode. Close or stop the task to disconnect.')}elseif($Unattended){Write-Host 'Private PC | Automatic reviewed session. Close or stop the task to disconnect.'}else{Write-Host 'Private PC | Manual session. Close this window or press Ctrl+C to disconnect.'}
     Write-Host "Default workspace: $($settings.root)"
