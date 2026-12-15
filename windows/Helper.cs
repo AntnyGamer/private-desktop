@@ -81,9 +81,11 @@ class Helper {
             details=details.Substring(split+2);
         }
         using (preview)
+        using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
         using (var form = new Form())
         using (var timer = new Timer()) {
             form.Text = "Private Desktop | Approval required";
+            if(icon!=null)form.Icon=icon;
             form.Size = new Size(900, 680); form.MinimumSize = new Size(640, 440);
             form.StartPosition = FormStartPosition.CenterScreen;
             form.TopMost = true;

@@ -22,11 +22,18 @@ function checkedUrl(value:string){
     reject("Browser sessions require an explicit public HTTPS hostname, without credentials or nonstandard ports.");
   return u;
 }
-async function publicAddresses(host:string){
+async function publicAddresses(host:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
   const timer=new AbortController();
   const rows=await Promise.race([lookup(host,{all:true,verbatim:true}),new Promise<never>((_resolve,fail)=>{
     const id=setTimeout(()=>fail(new BrowserFailure("dns","timeout","browser_dns_timeout","Browser DNS lookup timed out.")),8000);
     timer.signal.addEventListener("abort",()=>clearTimeout(id),{once:true});
+    if(signal){
+      const cancelled=()=>fail(signal.reason);
+      signal.addEventListener("abort",cancelled,{once:true});
+      timer.signal.addEventListener("abort",()=>signal.removeEventListener("abort",cancelled),{once:true});
+      if(signal.aborted)cancelled();
+    }
   })]).finally(()=>timer.abort());
   if(!rows.length||!rows.every(v=>v.family===4?!ranges.check(v.address,"ipv4"):v.family===6&&globalV6.check(v.address,"ipv6")&&!ranges.check(v.address,"ipv6")))reject("Host did not resolve exclusively to public addresses.");
   return rows;
@@ -113,11 +120,12 @@ function describe(el:HTMLElement|SVGElement){
   // snapshot so a same-label link/form cannot silently change targets.
   const destination=el instanceof HTMLAnchorElement?el.href:
     form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
+  const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
   const fingerprint=JSON.stringify([el.getAttribute("id"),name,autocomplete,destination,el.getAttribute("target"),
-    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),el.getAttribute("readonly")]);
+    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
   const credential=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i.test([type,name,autocomplete,label].join(" "));
   const blocked=credential||["password","file","hidden"].includes(type);
-  return {tag,type,role,label,disabled,blocked,destination,fingerprint,editable:!blocked&&!disabled&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
+  return {tag,type,role,label,disabled,blocked,destination,fingerprint,editable:!blocked&&!disabled&&!readOnly&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
 }
 type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
@@ -231,9 +239,7 @@ export class BrowserSessions{
     };
     signal.addEventListener("abort",cancelled,{once:true});
     try{
-      if(!fixture)for(const origin of allowed){
-        await publicAddresses(new URL(origin).hostname);
-      }
+      if(!fixture)await Promise.all([...allowed].map(origin=>publicAddresses(new URL(origin).hostname,signal)));
       signal.throwIfAborted();
       stage="proxy";proxy=await scopedProxy(allowed);
       signal.throwIfAborted();stage="launch";

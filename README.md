@@ -1,5 +1,7 @@
 # Private Desktop for Windows
 
+<img src="assets/private-desktop.png" width="64" height="64" alt="Private Desktop icon">
+
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics and isolated Edge browser sessions. It does not use the Desktop Commander hosted service.
 
 ## Connect
@@ -41,7 +43,7 @@ An approved local command or terminal input can include consent to share its sub
 - **Files:** metadata, paginated UTF-8 reads, line-range reads up to 256 MiB, hashes, exact block and multi-file edits, directory listing, guarded moves, copies up to 1 GiB, and reviewed single-file deletion. Replacement and deletion use expected hashes where required. Multi-file edits preflight all changes; commits are atomic per file, not across the batch.
 - **Search:** persistent cancellable literal and Rust-regex content searches; glob, extension, exclusion, context and result-limit filters. Native ripgrep batches validated bytes, not unrestricted filesystem paths. Searchable files are bounded to 64 MiB; skipped and incomplete results are reported.
 - **Formats:** PDF, DOCX, XLSX, XLSM, XLS and bounded JPEG previews. `read_file` detects document and spreadsheet formats. Structured document edits and rendering have size limits. PDF text extraction is not OCR. Legacy Excel editing uses installed Excel with explicit approval; existing XLSM edits retain VBA where supported without executing macros. Complex formatting fidelity is not guaranteed.
-- **Terminal:** PowerShell and CMD support piped sessions and Windows ConPTY; SSH uses configured hosts and existing authentication. Set `wait_for=exit` for a one-shot command, `terminal=native` for an interactive Windows terminal, and use returned output cursors. Only owned process trees are stopped without arbitrary-PID review. Native output contains terminal control sequences.
+- **Terminal:** PowerShell and CMD support piped sessions and Windows ConPTY; SSH uses configured hosts and existing authentication. Set `wait_for=exit` for a one-shot command, `terminal=native` for an interactive Windows terminal, and use returned output cursors. Only owned process trees are stopped without arbitrary-PID review. Native output contains terminal control sequences. If terminal input delivery fails, stalls or is cancelled, termination of the owned session is requested and further input is refused rather than retrying ambiguous queued input. A resize request confirms delivery to the worker, not a visual change.
 - **Diagnostics:** storage, OS/process metadata, session status, tool-call stages and bounded result recovery. Call logs contain metadata, not arguments or returned payloads. Result recovery is in memory, bounded to 80 entries, 8 MiB and 30 minutes, and excludes browser content, raw images and binary data, and URL results.
 - **Peers:** optional locally configured Windows SSH peers using [peers.example.json](peers.example.json) as a template. Peer access requires the existing authenticated peer launcher and its own policy; no second public listener is created.
 
@@ -51,13 +53,13 @@ An approved local command or terminal input can include consent to share its sub
 
 Use `browser_snapshot` for paginated visible text and element references, `browser_navigate` for same-origin navigation, `browser_scroll` for scrolling, and `browser_screenshot` for viewport previews. Clicks and text-field changes require review of the current snapshot target. In ROUTINE mode, the initial local browser approval includes screenshot sharing for that isolated session by default. Set `share_screenshots=false` to require individual screenshot reviews. REVIEW mode still requires individual consent. Close with `browser_close`.
 
-Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `browser_list` to recover an active session before retrying. The local approval window allows 60 seconds; browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and output review has its own approval window. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
+Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `browser_list` to recover an active session before retrying. The local approval window allows 60 seconds from display; the approval helper has a separate bounded startup watchdog. Browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and output review has its own approval window. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
 
 The local authenticated CONNECT proxy restricts TLS destinations and checks resolved public addresses before connecting. The browser does not provide arbitrary JavaScript, credential extraction, file uploads or downloads. Restrictions may break multi-domain sites and login flows. Website scripts and GET navigation may have side effects; sensitive-field recognition and redaction are best-effort, not a complete security sandbox. Treat page content as untrusted.
 
 ## Installation and checks
 
-Use x64 Windows, x64 Node.js 24.12 or newer, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. The launcher expects standard Windows installation paths. Install Excel only if you need native legacy XLS editing.
+Use x64 Windows, x64 Node.js 24.12 or newer, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. The launcher expects standard Windows installation paths. MCP metadata includes an application icon and emoji tool titles/status text; display depends on the connected client. Install Excel only if you need native legacy XLS editing.
 
 Clone or download the repository into a dedicated folder, stop any running Private Desktop instance in that folder, and run from PowerShell 7 as a non-elevated user:
 

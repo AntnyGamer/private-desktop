@@ -26,6 +26,38 @@ function permitted(text:string) {
   }
 }
 
+// Never retry an ambiguous write. If delivery stalls or is cancelled, stop
+// the owned process tree rather than leave queued input to execute later.
+async function writeInput(s:Session,text:string,signal:AbortSignal){
+  signal.throwIfAborted();
+  const deadline=AbortSignal.timeout(10000);
+  const pending=AbortSignal.any([signal,deadline]);
+  await new Promise<void>((resolve,fail)=>{
+    let finished=false;
+    const complete=(error?:unknown)=>{
+      if(finished)return;
+      finished=true;pending.removeEventListener("abort",cancel);
+      if(error)fail(error);else resolve();
+    };
+    const stopUnconfirmed=()=>{
+      s.shareOutput=false;
+      if(!s.done){s.stopReason="cancelled";try{s.child.kill();}catch{/* Delivery is uncertain; refuse further input. */}}
+    };
+    const cancel=()=>{
+      stopUnconfirmed();
+      complete(signal.aborted?signal.reason:new Error("Terminal input delivery timed out; termination of the owned session was requested because delivery could not be confirmed."));
+    };
+    const failed=()=>{
+      if(finished)return;
+      stopUnconfirmed();
+      complete(new Error("Terminal input delivery failed; further input is refused because delivery could not be confirmed."));
+    };
+    pending.addEventListener("abort",cancel,{once:true});
+    if(pending.aborted){cancel();return;}
+    try{s.child.stdin.write(text,error=>error?failed():complete());}
+    catch{failed();}
+  });
+}
 export class Sessions {
   entries = new Map<string,Session>();
   closing=false;
@@ -43,9 +75,12 @@ export class Sessions {
   isLocal(id:string){const s=this.entries.get(id);return !!s&&s.mode!=="ssh";}
   async resize(id:string,cols:number,rows:number,signal:AbortSignal){
     const s=this.get(id);
-    if(s.done||!s.native)reject("Resize requires an active native terminal.");
+    if(s.done||s.stopReason||!s.native)reject("Resize requires an active native terminal.");
+    if(s.inputBusy)reject("Another input operation is pending for this session.");
     signal.throwIfAborted();
-    await new Promise<void>((resolve,fail)=>s.child.stdin.write(JSON.stringify({type:"resize",cols,rows})+"\n",e=>e?fail(e):resolve()));
+    s.inputBusy=true;
+    try{await writeInput(s,JSON.stringify({type:"resize",cols,rows})+"\n",signal);}
+    finally{s.inputBusy=false;}
     return {session:id,cols,rows,requested:true};
   }
   async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
@@ -99,7 +134,7 @@ export class Sessions {
       const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
       child.once("close",code=>{
         clearTimeout(timer);
-        record.done=true;record.status=code;if(native&&code===125)record.launchFailed=true;record.finished=Date.now();record.changed.emit("output");
+        record.done=true;record.status=code;record.finished=Date.now();record.changed.emit("output");
         setTimeout(()=>this.entries.delete(record.id),10*60000).unref();
         const finished=Array.from(this.entries.values()).filter(x=>x.done);
         if(finished.length>policy.maxSessions) this.entries.delete(finished[0]!.id);
@@ -152,7 +187,7 @@ export class Sessions {
   }
   validateInput(id:string,text:string,end:boolean){
     const s=this.get(id);
-    if(s.done || !s.child.stdin.writable) reject("Session input closed.");
+    if(s.done || s.stopReason || !s.child.stdin.writable) reject("Session input closed.");
     if(s.native&&end)reject("Native terminals do not support close_input; use exit or stop_process.");
     if(s.inputBusy)reject("Another input operation is pending for this session.");
     permitted(text);
@@ -165,7 +200,7 @@ export class Sessions {
     s.shareOutput=false;
     s.inputBusy=true;
     try{
-      await new Promise<void>((resolve,fail)=>s.child.stdin.write(s.native?JSON.stringify({type:"input",text})+"\n":text,e=>e?fail(e):resolve()));
+      await writeInput(s,s.native?JSON.stringify({type:"input",text})+"\n":text,signal);
       if(end)s.child.stdin.end();
       signal.throwIfAborted();
       s.shareFrom=cursor;s.shareOutput=share&&s.mode!=="ssh";

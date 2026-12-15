@@ -45,7 +45,8 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     }
     if (Number(req.headers["content-length"]) > maxBody) {audit("request.rejected | reason=body_limit");return deny(res,413); }
     if (active >= 16) {audit("request.rejected | reason=concurrency_limit");return deny(res,429); }
-    res.setTimeout(240_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
+    // Two approval windows (including startup) plus execution must fit inside the local HTTP budget.
+    res.setTimeout(mode === "probe" ? 15_000 : 270_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
     active++;
     res.once("close", () => { active--; });
     const chunks: Buffer[] = [];
@@ -61,6 +62,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     } catch {
       audit("request.rejected | reason=invalid_json");return deny(res, 400);
     }
+    if (res.destroyed) return;
     if (stopped || !body || typeof body !== "object" || Array.isArray(body)) return deny(res, 400);
     if (body.method === "initialize" || body.method === "tools/list") audit(body.method);
     // A fresh transport per POST prevents state from leaking between clients.
@@ -70,6 +72,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     });
     res.once("close", () => { void server.close().catch(() => {}); });
     await server.connect(transport);
+    if(res.destroyed||stopped){await server.close();return;}
     await transport.handleRequest(req, res, body);
   }
 
@@ -80,7 +83,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     void route(req, res).catch(() => { audit("request.failed"); deny(res, 500); });
   });
   http.maxConnections = 32;
-  http.setTimeout(mode === "probe" ? 15_000 : 245_000, socket => socket.destroy());
+  http.setTimeout(mode === "probe" ? 15_000 : 275_000, socket => socket.destroy());
   http.listen({ host: "127.0.0.1", port: 0, exclusive: true });
   try {
     await once(http, "listening");

@@ -2,6 +2,7 @@ import { openSync, writeSync, closeSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { supervise } from "./supervisor.ts";
+import {consoleSymbol} from "./presentation.ts";
 import { once } from "node:events";
 import { startBridge } from "./bridge.ts";
 import { checkExecutable, clientOptions, doctor, ready, runClient, testId } from "./tunnel.ts";
@@ -71,7 +72,7 @@ async function main() {
       try{writeSync(fd,line+"\n");}catch{logFailed=true;console.warn("Diagnostic file unavailable; continuing with console output.");}
     }
     if(count===50000)console.warn("Diagnostic file reached its event limit; console output will continue.");
-    console.log(line);
+    console.log(consoleSymbol(event)+" "+line);
   }
   console.log("Session log", auditFile);
   const mode = !pc ? "probe" : process.env.PRIVATE_PC_UNATTENDED !== "1" && process.env.PRIVATE_PC_GRANT === "trusted" ? "trusted" : process.env.PRIVATE_PC_GRANT === "routine" ? "routine" : "review";

@@ -160,3 +160,20 @@ test("routine terminal metadata polls and invalid requests need no approval, but
   assert.equal(reviewActions.length,before+1);
   assert.match(reviewActions.at(-1)!,/^SHARE OUTPUT/);
 });
+
+test("readonly browser fields are not advertised as editable and reject fill requests",async t=>{
+  const browsers=new BrowserSessions({origin,html:'<label for="locked">Locked</label><input id="locked" readonly><label for="aria">ARIA locked</label><input id="aria" aria-readonly="true"><label for="ordinary">Ordinary</label><input id="ordinary">'});
+  t.after(()=>browsers.shutdown());
+  const signal=AbortSignal.timeout(20000);
+  const opened=await browsers.open(origin+"/",[],true,signal);
+  const snap=await browsers.snapshot(opened.browser,0,8000,0,30,signal);
+  const fields=snap.elements as {label:string;ref:string;editable:boolean}[];
+  for(const name of ["Locked","ARIA locked"]){
+    const field=fields.find(x=>x.label===name)!;
+    assert.equal(field.editable,false);
+    assert.throws(()=>browsers.validateAction(opened.browser,snap.snapshot,field.ref,snap.url,field.label,"fill","test"),/ordinary text fields/);
+  }
+  const ordinary=fields.find(x=>x.label==="Ordinary")!;
+  assert.equal(ordinary.editable,true);
+  await browsers.action(opened.browser,snap.snapshot,ordinary.ref,snap.url,ordinary.label,"fill","sample",signal);
+});

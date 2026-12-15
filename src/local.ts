@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,27 +53,45 @@ export async function approve(action: string, data: unknown, signal: AbortSignal
   busy = true;
   try {
     const dialog = spawn(join(base,".runtime","PrivatePC-review.exe"), ["review"],
-      { ...options, windowsHide:false, signal, timeout:63000 });
-    let shown=false;
-    dialog.stdout.setEncoding("utf8");
-    let notice="";
-    dialog.stdout.on("data",chunk=>{notice=(notice+chunk).slice(-256);if(!shown && notice.includes("review.shown\n")){shown=true;try{onShown?.();}catch{/* Diagnostics must not affect consent. */}}});
-    dialog.stderr.resume();
-    dialog.stdin.on("error", () => {});
-    let failed=false;
-    const done=new Promise<number|null>(resolve=>{
+      { ...options, windowsHide:false, signal });
+    const decision=waitForApprovalDialog(dialog,signal,onShown);
+    dialog.stdin.end(payload);
+    await decision;
+  } finally { busy = false; }
+}
+// The startup watchdog and decision watchdog are independent. The helper
+// itself enforces the 60-second decision limit; the outer watchdog only
+// handles a helper that fails to start or finish.
+export async function waitForApprovalDialog(dialog:ChildProcessWithoutNullStreams,signal:AbortSignal,onShown?:()=>void,startupMs=10000,decisionMs=65000){
+  let shown=false,failed=false,watchdogExpired=false;
+  let notice="";
+  const expire=()=>{watchdogExpired=true;dialog.kill();};
+  let timer=setTimeout(expire,startupMs);
+  dialog.stdout.setEncoding("utf8");
+  dialog.stdout.on("data",chunk=>{
+    notice=(notice+chunk).slice(-256);
+    if(!shown&&!watchdogExpired&&notice.includes("review.shown\n")){
+      shown=true;
+      clearTimeout(timer);
+      timer=setTimeout(expire,decisionMs);
+      try{onShown?.();}catch{/* Diagnostics must not affect consent. */}
+    }
+  });
+  dialog.stderr.resume();
+  dialog.stdin.on("error",()=>{});
+  try{
+    const code=await new Promise<number|null>(resolve=>{
       dialog.on("error",()=>{failed=true;});
       dialog.once("close",resolve);
     });
-    dialog.stdin.end(payload);
-    const code=await done;
-    if(failed)throw new ApprovalFailure(signal.aborted?"cancelled":"unavailable",signal.aborted?"Approval cancelled.":"Could not launch or communicate with the local approval interface.");
-    if (signal.aborted) throw new ApprovalFailure("cancelled","Approval cancelled or request deadline reached.");
-    if (code === 3 && shown) throw new ApprovalFailure("expired","Local approval window expired without approval.");
-    if (code === 1 && shown) throw new ApprovalFailure("declined","Local approval declined or closed.");
-    if (code !== 0 || !shown) throw new ApprovalFailure("unavailable","Local approval interface did not complete. Check the interactive Windows session and restart Private Desktop.");
+    if(signal.aborted)throw new ApprovalFailure("cancelled","Approval cancelled or request deadline reached.");
+    if(watchdogExpired)throw new ApprovalFailure(shown?"expired":"unavailable",shown?"Local approval did not finish before its deadline.":"Local approval window did not start.");
+    if(failed)throw new ApprovalFailure("unavailable","Could not launch or communicate with the local approval interface.");
+    if(code===3&&shown)throw new ApprovalFailure("expired","Local approval window expired without approval.");
+    if(code===1&&shown)throw new ApprovalFailure("declined","Local approval declined or closed.");
+    if(code!==0||!shown)throw new ApprovalFailure("unavailable","Local approval interface did not complete. Check the interactive Windows session and restart Private Desktop.");
     signal.throwIfAborted();
-  } finally { busy = false; }
+  }finally{clearTimeout(timer);}
 }
 export async function guard<T>(paths: string[], operation: () => Promise<T>) {
   const lock = spawn(helper, ["guard"], { ...options });
