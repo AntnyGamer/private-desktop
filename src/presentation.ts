@@ -60,6 +60,7 @@ const presentation:Record<string,[string,string,string]>={
   get_tool_result:["📋","Recover tool result","Retrieving tool result"],
   read_url:["🌐","Read public URL","Fetching public URL"],
   browser_open:["🌐","Open browser","Opening isolated browser"],
+  browser_attach:["🔗","Attach existing tab","Connecting to existing browser"],
   browser_resume:["🔐","Resume browser","Requesting signed-in page access"],
   browser_list:["🌐","List browser sessions","Listing browser sessions"],
   browser_navigate:["🌐","Navigate browser","Navigating browser"],

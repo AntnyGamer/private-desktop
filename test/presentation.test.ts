@@ -19,7 +19,7 @@ test("all desktop tools advertise readable titles and bounded invocation status 
   assert.equal(png.readUInt32BE(16),128);
   assert.equal(png.readUInt32BE(20),128);
   const {tools}=await client.listTools();
-  assert.equal(tools.length,73);
+  assert.equal(tools.length,74);
   for(const tool of tools){
     assert.match(tool.title??"",/[^\x00-\x7f]/,tool.name);
     for(const key of ["openai/toolInvocation/invoking","openai/toolInvocation/invoked"]){
@@ -28,7 +28,7 @@ test("all desktop tools advertise readable titles and bounded invocation status 
       assert.ok((value as string).length<=64,tool.name+" "+key);
     }
   }
-  assert.equal(new Set(tools.map(x=>x.name)).size,73);
+  assert.equal(new Set(tools.map(x=>x.name)).size,74);
   assert.equal(consoleSymbol("tool.browser_open.failed | call=sample"),"⚠️");
   assert.equal(consoleSymbol("tool.browser_open.approval.waiting | call=sample"),"🔐");
   assert.equal(consoleSymbol("tool.browser_open.returned | call=sample"),"✅");

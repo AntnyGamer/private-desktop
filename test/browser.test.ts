@@ -52,8 +52,8 @@ test("browser tools are discoverable and require local consent for session creat
   t.after(async()=>{await client.close();await bridge.stop();});
   await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
   const names=(await client.listTools()).tools.map(x=>x.name);
-  for(const name of ["browser_open","browser_resume","browser_list","browser_navigate","browser_snapshot","browser_click","browser_fill","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
-  assert.equal(names.length,73);
+  for(const name of ["browser_open","browser_attach","browser_resume","browser_list","browser_navigate","browser_snapshot","browser_click","browser_fill","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
+  assert.equal(names.length,74);
   assert.equal(needsReview("browser_open",false,true,true,false),true);
   assert.equal(needsReview("browser_resume",false,true,true,false),true);
   assert.equal(needsReview("browser_click",false,true,true,false),true);

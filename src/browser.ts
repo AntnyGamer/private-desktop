@@ -129,7 +129,7 @@ function describe(el:HTMLElement|SVGElement){
 }
 type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
-type Entry={id:string;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
+type Entry={id:string;attached?:boolean;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
 type Fixture={origin:string;html:string};
 // Resolve a machine installation explicitly. Playwright's channel lookup uses
 // the host environment, not launch({env}), and the launcher intentionally
@@ -176,9 +176,10 @@ export class BrowserSessions{
   private closeTask?:Promise<{closed:boolean;browser?:string}>;
   private closingId?:string;
   // Test fixture injection is available to local tests only, never to MCP tools.
-  constructor(privateFixture?:Fixture){this.fixture=privateFixture;}
+  private readonly connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>;
+  constructor(privateFixture?:Fixture,connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>=engine=>chromium.connectOverCDP("remote-debugging://"+(engine==="edge"?"msedge":"chrome"),{noDefaults:true,timeout:60000})){this.fixture=privateFixture;this.connectExisting=connectExisting;}
   private readonly fixture?:Fixture;
-  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&e.shareScreenshots}]:[];}
+  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,attached:!!e.attached,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&e.shareScreenshots}]:[];}
   canShareScreenshot(id:string){
     const e=this.entry;
     return !!e&&e.id===id&&!e.manualSignIn&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
@@ -292,6 +293,51 @@ export class BrowserSessions{
       this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
     }
   }
+  validateAttach(url:string){
+    this.assertCanOpen();
+    const u=checkedUrl(url);
+    if(u.search||u.hash||redact(u.href)!==u.href)reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
+    return u;
+  }
+  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal){
+    signal.throwIfAborted();
+    const primary=this.validateAttach(url);
+    this.opening=true;
+    const localAbort=new AbortController();this.openingAbort=localAbort;
+    signal=AbortSignal.any([signal,localAbort.signal]);
+    let finished!:()=>void;
+    this.openingDone=new Promise<void>(resolve=>{finished=resolve;});
+    let browser:Browser|undefined;
+    try{
+      browser=await this.connectExisting(engine);
+      signal.throwIfAborted();
+      // Do not expose tab inventory or attach to arbitrary contexts. Only the
+      // uniquely matching requested tab becomes available to the tool layer.
+      const matches=browser.contexts().flatMap(c=>c.pages()).filter(p=>!p.isClosed()&&displayUrl(p.url())===primary.href);
+      if(matches.length!==1)reject("Exactly one existing tab must match the approved address. Open the intended tab or close duplicate tabs and retry.");
+      const page=matches[0]!,context=page.context(),id=randomUUID(),expires=Date.now()+20*60*1000;
+      if(new URL(page.url()).origin!==primary.origin||this.closing)reject("The chosen tab changed or the service is closing.");
+      const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
+      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots:false,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
+      this.entry=e;
+      browser.on("disconnected",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      page.on("framenavigated",frame=>{
+        if(frame===page.mainFrame()){
+          e.generation++;
+          if(new URL(frame.url()).origin!==e.origin&&this.entry===e)void this.close(id).catch(()=>{});
+        }
+      });
+      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots:false,
+        note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
+    }catch(error){
+      if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id).catch(()=>{});
+      else await browser?.close().catch(()=>{});
+      signal.throwIfAborted();
+      if(error instanceof Refusal)throw error;
+      throw new BrowserFailure("launch","native_attach_failed","browser_attach_failed","Could not connect to the existing browser. Enable remote debugging in "+engine+"://inspect/#remote-debugging, then accept the browser permission prompt.");
+    }finally{this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();}
+  }
   validateResume(id:string){
     const e=this.get(id,true);
     if(!e.manualSignIn||e.busy)reject("No manual sign-in is awaiting completion in this session.");
@@ -318,10 +364,11 @@ export class BrowserSessions{
     return this.use(id,signal,async e=>{
       this.ensureScope(e);await this.clearTargets(e);
       const generation=e.generation,pageUrl=e.page.url(),locator=e.page.locator(candidates),count=await locator.count();
-      const body=await e.page.evaluate(({offset,limit})=>{
+      const body=await e.page.evaluate(({offset,limit,origin})=>{
+        if(location.origin!==origin)throw new Error("Page origin changed");
         const text=document.body?.innerText??"";
         return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length};
-      },{offset:textOffset,limit:textLimit});
+      },{offset:textOffset,limit:textLimit,origin:e.origin});
       const snapshot=randomUUID(),elements:object[]=[];
       const end=Math.min(count,elementOffset+elementLimit);
       for(let i=elementOffset;i<end;i++){
@@ -398,7 +445,8 @@ export class BrowserSessions{
   async scroll(id:string,dy:number,signal:AbortSignal){
     return this.use(id,signal,async e=>{
       this.ensureScope(e);
-      const position=await e.page.evaluate(delta=>{window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},dy);
+      const position=await e.page.evaluate(({delta,origin})=>{if(location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin});
+      this.ensureScope(e);
       return {browser:id,...position};
     });
   }
@@ -406,11 +454,13 @@ export class BrowserSessions{
     return this.use(id,signal,async e=>{
       this.ensureScope(e);
       const generation=e.generation,url=e.page.url();
+      const size=e.attached?await e.page.evaluate(()=>({width:innerWidth,height:innerHeight})):{width:1200,height:800};
+      if(size.width*size.height>12_000_000)reject("Viewport is too large for a bounded preview. Resize the browser locally.");
       for(const quality of [75,55,35,15]){
-        const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],animations:"disabled"});
+        const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],scale:"css",animations:e.attached?"allow":"disabled"});
         this.ensureScope(e);
         if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
-        if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),width:1200,height:800},b.toString("base64"));
+        if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size},b.toString("base64"));
       }
       reject("Browser screenshot exceeds preview limit.");
     });
@@ -421,8 +471,8 @@ export class BrowserSessions{
     if(!e||e.id!==id)return {closed:false};
     this.entry=undefined;clearTimeout(e.timer);
     const task=(async()=>{
-      try{await this.clearTargets(e);await e.context.close().catch(()=>{});await e.browser.close();}
-      finally{await e.proxy.close();}
+      try{await this.clearTargets(e);if(!e.attached)await e.context.close().catch(()=>{});await e.browser.close();}
+      finally{await e.proxy?.close();}
       return {closed:true,browser:id};
     })();
     this.closeTask=task;this.closingId=id;

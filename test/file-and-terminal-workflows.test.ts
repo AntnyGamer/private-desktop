@@ -23,7 +23,7 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
     assert.ok(!res.isError,name+": "+text);return JSON.parse(text);
   }
   const names=(await client.listTools()).tools.map(v=>v.name);
-  assert.equal(names.length,73);
+  assert.equal(names.length,74);
   const path=dir+"/code.ts";
   const original="alpha\r\nbeta\r\nNeedle 😀\r\n";
   const created=await call("write_file",{path,mode:"create",content:original});

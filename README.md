@@ -49,6 +49,12 @@ An approved local shell startup, command or terminal input can include consent t
 
 ## Browser
 
+### Existing signed-in tabs (no extension)
+
+Use Edge or Chrome 144+ with native remote debugging enabled locally at `edge://inspect/#remote-debugging` or `chrome://inspect/#remote-debugging`. Request `browser_attach` with the browser engine and the existing tab's HTTPS address (omit query and fragment); approve the local request and the browser's own permission prompt. Exactly one matching tab is required. The existing login and tab are preserved. In ROUTINE mode, visible reads, scrolling and same-origin navigation are permitted after the initial approval; clicks, text-field edits and screenshot previews retain local review. Cross-origin navigation revokes access. Closing the session disconnects automation without closing the user's tab or browser. The browser's normal networking, downloads and website behavior remain in effect; this is not the restricted proxy sandbox used by the isolated mode. Private Desktop does not expose the raw debugging protocol or read authentication storage. Disable remote debugging locally when finished.
+
+### Isolated browser
+
 `browser_open` starts an isolated Microsoft Edge session for an explicitly approved public HTTPS origin. It expires after 20 minutes. Optional additional origins are for resources only. Existing Edge profiles, tabs, cookies and saved credentials are not attached.
 
 For authenticated websites, open with `manual_sign_in=true` and a visible window. Sign in yourself on the PC, then request `browser_resume` and approve the separate local prompt only after checking the page. During the handoff, remote page reads, screenshots, navigation and input are blocked, while the website can submit same-origin requests. After resuming, normal browser restrictions apply again. Login state remains temporary and expires with the session. Cross-origin authentication and multi-domain sign-in flows may not work.
