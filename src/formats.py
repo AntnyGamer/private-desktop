@@ -1,5 +1,5 @@
 """Bounded document conversion worker. Inputs and outputs use stdin/stdout only."""
-import base64, io, json, sys, zipfile
+import base64, io, json, re, sys, zipfile
 from xml.sax.saxutils import escape
 from pathlib import PurePosixPath
 
@@ -32,6 +32,102 @@ def spreadsheet_range(value, max_col, max_row):
         raise ValueError("Range exceeds limits")
     return left, top, right, bottom
 
+def pdf_markup(text):
+    # Only generate a small fixed set of ReportLab tags. Raw HTML, URLs, images
+    # and arbitrary attributes are always literal text, never parsed as markup.
+    pattern = re.compile(r"(\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*))")
+    parts = []
+    pos = 0
+    for match in pattern.finditer(text):
+        parts.append(escape(text[pos:match.start()]))
+        value = match.group()
+        if value.startswith("**"):
+            parts.append("<b>" + escape(value[2:-2]) + "</b>")
+        else:
+            parts.append("<i>" + escape(value[1:-1]) + "</i>")
+        pos = match.end()
+    parts.append(escape(text[pos:]))
+    return "".join(parts)
+
+def build_pdf(text, page_size):
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.pagesizes import A4, letter
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("DocumentBody", parent=styles["BodyText"], fontSize=11, leading=15, spaceAfter=5)
+    item = ParagraphStyle("DocumentList", parent=body, leftIndent=18, firstLineIndent=-12)
+    story = []
+    for line in text.replace("\f", "\n---page---\n").splitlines():
+        if line.strip() == "---page---":
+            if story and not isinstance(story[-1], PageBreak):
+                story.append(PageBreak())
+            continue
+        if not line.strip():
+            story.append(Spacer(1, 6))
+            continue
+        heading = re.match(r"^(#{1,3}) +(.+)$", line)
+        bullet = re.match(r"^\s*[-*] +(.+)$", line)
+        numbered = re.match(r"^\s*(\d{1,4}\.) +(.+)$", line)
+        if heading:
+            story.append(Paragraph(pdf_markup(heading.group(2)), styles["Heading" + str(len(heading.group(1)))]))
+        elif bullet:
+            story.append(Paragraph(pdf_markup(bullet.group(1)), item, bulletText="•"))
+        elif numbered:
+            story.append(Paragraph(pdf_markup(numbered.group(2)), item, bulletText=numbered.group(1)))
+        else:
+            story.append(Paragraph(pdf_markup(line), body))
+    while story and isinstance(story[-1], PageBreak):
+        story.pop()
+    result = io.BytesIO()
+    SimpleDocTemplate(result, pagesize=A4 if page_size == "a4" else letter,
+        leftMargin=54, rightMargin=54, topMargin=54, bottomMargin=54).build(story or [Spacer(1, 8)])
+    return result
+
+def edit_pdf(src, out, operations, page_size):
+    from pypdf import PdfReader, PdfWriter
+    original = PdfReader(src)
+    if original.is_encrypted:
+        raise ValueError("Encrypted document")
+    writer = PdfWriter(clone_from=original)
+    if len(writer.pages) > 10000 or not 1 <= len(operations) <= 20:
+        raise ValueError("Page operation limit")
+    if sum(len(o.get("text", "")) for o in operations) > 40000:
+        raise ValueError("Inserted text exceeds limit")
+    # All indices are relative to the current page sequence. Validation and
+    # editing occur in memory; the parent commits only a complete result.
+    inserted_documents = []
+    for operation in operations:
+        kind = operation["type"]
+        if kind in ("delete", "rotate"):
+            indexes = operation["page_indexes"]
+            if len(set(indexes)) != len(indexes) or not all(0 <= i < len(writer.pages) for i in indexes):
+                raise ValueError("Invalid or duplicate page index")
+            if kind == "delete":
+                for i in sorted(indexes, reverse=True):
+                    del writer.pages[i]
+            else:
+                degrees = operation["degrees"]
+                if degrees not in (90, 180, 270):
+                    raise ValueError("Invalid rotation")
+                for i in indexes:
+                    writer.pages[i].rotate(degrees)
+        elif kind == "insert":
+            index = operation["page_index"]
+            if not 0 <= index <= len(writer.pages):
+                raise ValueError("Invalid insertion index")
+            generated = PdfReader(build_pdf(operation["text"], page_size))
+            inserted_documents.append(generated)
+            if len(writer.pages) + len(generated.pages) > 10000:
+                raise ValueError("Page limit")
+            for page in generated.pages:
+                writer.insert_page(page, index=index)
+                index += 1
+        else:
+            raise ValueError("Unsupported page operation")
+    if not len(writer.pages):
+        raise ValueError("A PDF must have at least one page")
+    writer.write(out)
+
 def run(a):
     op, fmt = a["op"], a["format"]
     data = base64.b64decode(a.get("data", ""), validate=True)
@@ -61,24 +157,19 @@ def run(a):
             text_offset=a.get("text_offset",0)
             text_limit=a.get("text_limit",12000)
             for i in range(start,min(start+count,len(doc.pages))):
-                full=doc.pages[i].extract_text() or ""
+                page=doc.pages[i]
+                full=page.extract_text() or ""
                 end=min(len(full),text_offset+text_limit)
                 pages.append({"page":i+1,"text":full[text_offset:end],"textOffset":text_offset,
+                    "rotation":page.rotation,"widthPoints":float(page.mediabox.width),"heightPoints":float(page.mediabox.height),
+                    "noExtractableText":not bool(full.strip()),
                     "totalCharacters":len(full),"nextTextOffset":end if end<len(full) else None})
             return {"total":len(doc.pages),"offset":start,"pages":pages,
                 "next":start+len(pages) if start+len(pages)<len(doc.pages) else None}
         if op == "create":
-            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-            from reportlab.lib.styles import getSampleStyleSheet
-            styles = getSampleStyleSheet()
-            story = []
-            for line in a["text"].splitlines():
-                if line.strip():
-                    style = "Heading1" if line.startswith("# ") else "BodyText"
-                    story.append(Paragraph(escape(line[2:] if style == "Heading1" else line), styles[style]))
-                else:
-                    story.append(Spacer(1, 8))
-            SimpleDocTemplate(out).build(story or [Spacer(1, 8)])
+            out = build_pdf(a["text"], a.get("page_size", "letter"))
+        if op == "edit":
+            edit_pdf(src, out, a["page_operations"], a.get("page_size", "letter"))
     elif fmt == "docx":
         from docx import Document
         if op == "read":

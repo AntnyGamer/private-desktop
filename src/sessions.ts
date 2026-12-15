@@ -15,9 +15,24 @@ const capacity=policy.outputKiB*1024;
 const powershell="C:\\Program Files\\PowerShell\\7\\pwsh.exe";
 const ssh="C:\\Windows\\System32\\OpenSSH\\ssh.exe";
 type WaitFor="output"|"exit"|"prompt";
+export function detectPrompt(text:string){
+  // Inspect the tail only. Ignore terminal color, title and other control sequences.
+  const last=text.slice(-2048).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g,"")
+    .replace(/\x1b\[\d*(?:;1)?[Hf]/g,"\n")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]/).at(-1)?.trim()??"";
+  if(!last||last.length>512)return undefined;
+  if(/^(?:PS [^<>]{1,400}>|[A-Za-z]:\\[^<>]{0,400}>)$/i.test(last))return "shell";
+  if(/^(?:>>>|\.\.\.|In \[\d+\]:|\.\.\.+:|R>|irb(?:\([^)]*\))?:\d+:\d+>|js>|>)$/.test(last))return "repl";
+  if(/^(?:sqlite>|mysql>|MariaDB \[[^\]]+\]>|[A-Za-z0-9_.-]+(?:=>|=#|->|-#))$/.test(last))return "database";
+  if(/^(?:[$#]|\[[^\]]{1,160}\]\s*[$#]|[^\s@]+@[^\s:]+:[^\r\n]{1,300}[$#])$/.test(last))return "shell";
+  if(/(?:\[(?:y\/n|yes\/no|Y\/n|y\/N)\]|\((?:y\/n|yes\/no)\))\s*[:?]?$/i.test(last))return "confirmation";
+  if(/(?:password|passphrase|verification code|one.time code)\s*:\s*$/i.test(last))return "sensitive_input";
+  return undefined;
+}
+function possiblePrompt(s:Session){return !s.done&&!s.stopReason?detectPrompt(s.text):undefined;}
+const promptQuietMs=150;
 function resemblesPrompt(s:Session){
-  const last=s.text.slice(-512).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/\r?\n/).at(-1)??"";
-  return !s.done && /^(?:PS [^\r\n]{0,200}>|[A-Za-z]:\\[^\r\n]{0,200}>|>>>|\.\.\.|[$#>])\s*$/.test(last);
+  return !!possiblePrompt(s)&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
 }
 function permitted(text:string) {
   if (/[\0]/.test(text) || policy.blockedTerms.some(t=>text.toLowerCase().includes(t.toLowerCase()))
@@ -83,7 +98,7 @@ export class Sessions {
     finally{s.inputBusy=false;}
     return {session:id,cols,rows,requested:true};
   }
-  async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
+  validateStart(mode:Mode,command:string|undefined,host:string|undefined,cwd?:string,terminal:"pipe"|"native"="pipe") {
     if (!policy.shells.includes(mode)) reject("Shell disabled by settings.");
     permitted(command ?? "");
     const native=terminal==="native";
@@ -106,12 +121,17 @@ export class Sessions {
     }
     if (args.length>30000) reject("Command too long. Use a reviewed script file.");
     const directory=cwd===undefined?root:file(cwd,true);
+    if(this.closing||this.list().filter(x=>!x.done).length>=policy.maxSessions)reject("Session capacity reached.");
+    return {native,bin,args,directory};
+  }
+  async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
+    const {native,bin,args,directory}=this.validateStart(mode,command,host,cwd,terminal);
     const s=await guard([directory],async()=>{
       signal.throwIfAborted();
       if (this.closing || this.list().filter(x=>!x.done).length>=policy.maxSessions) reject("Session capacity reached.");
       const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env,windowsHide:true});
       const record:Session={id:randomUUID(),mode,child,created:Date.now(),text:"",dropped:0,
-        done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&!!command&&mode!=="ssh",changed:new EventEmitter()};
+        done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&mode!=="ssh",changed:new EventEmitter()};
       this.entries.set(record.id,record);
       const append=(data:string)=>{
         record.firstOutput??=Date.now();record.lastOutput=Date.now();
@@ -144,15 +164,22 @@ export class Sessions {
     try { return await this.output(s.id,0,wait,signal,waitFor); }
     catch(e) { s.stopReason="cancelled";s.child.kill(); throw e; }
   }
-  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=32000,tailChars?:number) {
+  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=32000,tailChars?:number,requireFreshPrompt=false) {
     const s=this.get(id);
     const {waitMs}=getProcessWaitLimit(wait,20000);
     if(tailChars===undefined && cursor>s.dropped+s.text.length)reject("Output cursor is beyond available data. Use the latest next cursor from this session.");
-    if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
-      const timeout=AbortSignal.timeout(waitMs);
-      const waiting=AbortSignal.any([timeout,signal]);
-      do{await once(s.changed,"output",{signal:waiting}).catch(()=>{});}
-      while(!s.done&&!waiting.aborted&&(waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)));
+    const fresh=()=>!requireFreshPrompt||s.dropped+s.text.length>cursor;
+    const readyPrompt=()=>fresh()&&resemblesPrompt(s);
+    if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!readyPrompt()||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
+      const waiting=AbortSignal.any([AbortSignal.timeout(waitMs),signal]);
+      while(!s.done&&!waiting.aborted){
+        if(waitFor==="prompt"&&readyPrompt())break;
+        const quiet=waitFor==="prompt"&&fresh()&&possiblePrompt(s)&&s.lastOutput!==undefined
+          ?Math.max(1,promptQuietMs-(Date.now()-s.lastOutput)):undefined;
+        const wake=quiet===undefined?waiting:AbortSignal.any([waiting,AbortSignal.timeout(quiet)]);
+        await once(s.changed,"output",{signal:wake}).catch(()=>{});
+        if(waitFor==="output")break;
+      }
     }
     signal.throwIfAborted();
     if(tailChars!==undefined)cursor=s.dropped+Math.max(0,s.text.length-Math.min(tailChars,maxChars));
@@ -176,14 +203,15 @@ export class Sessions {
     }
     const next=s.dropped+end;
     // A prompt is only a heuristic; shell output can resemble a prompt.
-    const possiblePrompt=resemblesPrompt(s);
+    const promptKind=readyPrompt()?possiblePrompt(s):undefined;
+    const promptDetected=promptKind!==undefined;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
       state:s.done?(s.launchFailed?"launch_failed":s.stopReason||s.status===null?"terminated":s.status===0?"completed":"failed"):"running",
-      possiblePrompt,waitFor,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
+      possiblePrompt:promptDetected,promptKind,waitFor,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
       elapsedMs:(s.finished??Date.now())-s.created,
       note:s.done?(s.launchFailed?"Process launch failed.":s.stopReason?"Process ended after "+s.stopReason+".":s.status===0?"Process exited successfully.":s.status===null?"Process terminated without an exit code.":"Process returned a nonzero exit code."):
-        possiblePrompt?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
+        promptKind==="sensitive_input"?"Output resembles a sensitive-input prompt. Do not send credentials or verification codes.":promptDetected?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
   }
   validateInput(id:string,text:string,end:boolean){
     const s=this.get(id);
@@ -204,7 +232,7 @@ export class Sessions {
       if(end)s.child.stdin.end();
       signal.throwIfAborted();
       s.shareFrom=cursor;s.shareOutput=share&&s.mode!=="ssh";
-      return await this.output(id,cursor,wait,signal,waitFor);
+      return await this.output(id,cursor,wait,signal,waitFor,32000,undefined,true);
     }finally{s.inputBusy=false;}
   }
   stop(id:string) {

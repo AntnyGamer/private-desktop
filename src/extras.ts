@@ -22,7 +22,8 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
   let data="";
   let sha:string|undefined;
   if(op!=="create") {
-    const {b}=await binary(path,0,cap,true);
+    const readCap=format==="pdf"&&(op==="read"||op==="render")?Math.max(cap,32*1024*1024):cap;
+    const {b}=await binary(path,0,readCap,true);
     data=b.toString("base64");
     sha=createHash("sha256").update(b).digest("hex");
     if(expected && expected!==sha) reject("File changed.");

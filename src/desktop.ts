@@ -19,7 +19,7 @@ const offset=z.int().min(0).default(0);
 const limit=z.int().min(1).max(150).default(50);
 const session=z.string().uuid().describe("Session ID from start_process.");
 const wait_ms=z.int().min(0).max(20000).default(1500).describe("Maximum wait before returning available data; the session may continue.");
-const share_text_output=z.boolean().optional().describe("Default for ROUTINE one-shot local commands and approved local terminal input; set false to review the result separately. Request a single explicit local approval for the exact command AND its text output, including later output pages for that session. Unknown future output may contain private information. Otherwise output is reviewed separately.");
+const share_text_output=z.boolean().optional().describe("Default for ROUTINE local shell startup, commands and approved local terminal input; set false to review the result separately. Request a single explicit local approval for the exact command AND its text output, including later output pages for that session. Unknown future output may contain private information. Otherwise output is reviewed separately.");
 const wait_for=z.enum(["output","exit","prompt"]).default("output").describe("Wait for output, process exit, or a possible interactive prompt (heuristic).");
 const hash=z.string().regex(/^[0-9a-f]{64}$/).optional();
 const cells=z.array(z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(100)).max(1000);
@@ -120,7 +120,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           activity.push(entry);if(activity.length>500){const oldest=activity.findIndex(x=>x.status!=="requested");if(oldest>=0)activity.splice(oldest,1);}
           counts[name]=(counts[name]??0)+1;
           let recoverSession:string|undefined,openedBrowser:string|undefined;
-          const combinedStart=name==="start_process" && !!args.command && args.shell!=="ssh";
+          const combinedStart=name==="start_process" && args.shell!=="ssh";
           const combinedInput=["send_input","interact_with_process"].includes(name)&&sessions.isLocal(args.session);
           const combined=(combinedStart||combinedInput)&&(args.share_text_output===true||(routine&&args.share_text_output!==false))&&!trusted;
           // In ROUTINE, review exact output of read-only preview tools instead of asking twice.
@@ -138,13 +138,15 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
             if(name==="send_input"||name==="interact_with_process")sessions.validateInput(args.session,args.text,args.close_input);
             if(name==="read_process_output")sessions.get(args.session);
             if(name==="get_tool_result"&&!recoveryEntry)reject("Unknown or expired call.");
-            if(name==="start_process" && args.share_text_output===true && (!args.command || args.shell==="ssh"))reject("Combined approval is only available for one-shot local commands.");
+            if(name==="start_process" && args.share_text_output===true && args.shell==="ssh")reject("Combined approval is only available for local shells and commands.");
+            if(name==="start_process")sessions.validateStart(args.shell,args.command,args.host,args.cwd,args.terminal);
+            if((name==="send_input"||name==="interact_with_process")&&args.share_text_output===true&&!sessions.isLocal(args.session))reject("Combined approval is only available for local terminal input.");
             if(!outputOnly && !sharedSession && !statusOnly && needsReview(name,trusted,routine,alwaysReview,external)){
               entry.stage="request_approval";event("approval.waiting","phase=request");
               await review((publicFetchCombined?"REQUEST AND SHARE URL   ":combined?"REQUEST AND SHARE TEXT   ":"REQUEST   ")+name,{workspace:root,arguments:combinedStart||combinedInput?{...args,share_text_output:combined}:args,
                 ...(name==="browser_open"?{consent:"Open an isolated Edge window. In ROUTINE mode, allow ChatGPT to navigate and read visible webpage text, element labels and ordinary same-site link destinations on this exact website for up to 20 minutes. Page text can contain private information. Additional listed origins are for resources only. Clicks and form edits require separate approval. "+(routine&&args.share_screenshots?"This also authorizes sharing screenshots of this isolated session until it closes or expires. Screenshots can contain private information despite best-effort masking. ":"Each screenshot requires separate approval. ")+"Your existing browser profile is not accessed."}:{}),
                 ...(publicFetchCombined?{consent:"Approve this exact unauthenticated public HTTPS fetch, including validated public redirects, AND sharing the resulting text with ChatGPT. The response is not known in advance. Deny if the URL or content may be private."}:{}),
-                ...(combined?{consent:"Approving runs the exact command or sends the exact input AND shares its subsequent text output, including later pages, without a second review. Any new input revokes the previous sharing permission; newly approved input may authorize subsequent output. Future output is unknown and redaction is best-effort. Deny if it may reveal sensitive data."}:{})},requestSignal,undefined,()=>event("approval.shown","phase=request"));
+                ...(combined?{consent:"Approving starts the exact local shell or command, or sends the exact input, AND shares its subsequent text output, including later pages, without a second review. Any new input revokes the previous sharing permission; newly approved input may authorize subsequent output. Future output is unknown and redaction is best-effort. Deny if it may reveal sensitive data."}:{})},requestSignal,undefined,()=>event("approval.shown","phase=request"));
               event("approval.granted","phase=request");
             } else event("approval.not_required",outputOnly?"phase=request | output_review_required=true":"mode="+(trusted?"trusted":"routine"));
             requestSignal.throwIfAborted();
@@ -253,7 +255,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("create_directory","Create a single directory under an existing directory.",{path},false,(a,s)=>modify(()=>organize(a.path,undefined,s)));
     tool("move_file","Move or rename an authorized item to an unused destination. Directory moves must remain on the same drive.",{path,destination:path},false,
       (a,s)=>modify(()=>organize(a.path,a.destination,s)));
-    tool("start_process","Start PowerShell or cmd in the workspace. Omit command for a persistent shell. Use terminal=native for an actual Windows ConPTY terminal; default pipe is best for one-shot commands. SSH uses a known local OpenSSH host or user@host with existing authentication. Commands can access the Windows user account. Never request credentials.",{
+    tool("start_process","Start PowerShell or cmd in the workspace. Omit command for a persistent shell. Use terminal=native for an actual Windows ConPTY terminal; default pipe is best for one-shot commands. In ROUTINE, approve local shell startup and its initial output together. Each new input still requires approval. SSH uses a known local OpenSSH host or user@host with existing authentication. Commands can access the Windows user account. Never request credentials.",{
       shell:z.enum(["powershell","cmd","ssh"]),command:z.string().optional(),host:z.string().optional(),cwd:path.optional().describe("Authorized local working directory; omit for default workspace."),terminal:z.enum(["pipe","native"]).default("pipe"),columns:z.int().min(20).max(300).default(120),rows:z.int().min(5).max(100).default(30),wait_ms,wait_for,share_text_output
     },false,(a,s)=>sessions.start(a.shell,a.command,a.host,a.wait_ms,s,a.wait_for,!trusted&&a.share_text_output,a.cwd,a.terminal,a.columns,a.rows),true);
     tool("read_process_output","Read bounded combined output. Pass next as cursor and wait_ms for a long poll.",{
@@ -325,8 +327,20 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       (a,s)=>modify(()=>formatOp(a.path,"docx","create",{text:a.text},s,a.sha256)));
     tool("edit_docx","Replace exact XML in a DOCX part. Requires current SHA-256 and exact match count.",{path,part:z.string().default("word/document.xml"),old:z.string().min(1),new:z.string(),expected:z.int().positive().default(1),sha256:shaRequired},false,
       (a,s)=>modify(()=>formatOp(a.path,"docx","edit",{part:a.part,old:a.old,new:a.new,expected:a.expected},s,a.sha256)));
-    tool("write_pdf","Create a text PDF with headings and paragraphs. No overwrite without SHA-256.",{path,text:z.string().max(40000),sha256:hash},false,
-      (a,s)=>modify(()=>formatOp(a.path,"pdf","create",{text:a.text},s,a.sha256)));
+    tool("write_pdf","Create a PDF using safe Markdown headings, emphasis, lists, and page breaks; or edit pages of an existing PDF with its current SHA-256. Page indices are zero-based and operations apply in order. No overwrite without SHA-256.",{
+      path,text:z.string().max(40000).optional(),sha256:hash,
+      page_size:z.enum(["letter","a4"]).default("letter"),
+      page_operations:z.array(z.discriminatedUnion("type",[
+        z.strictObject({type:z.literal("delete"),page_indexes:z.array(z.int().min(0).max(9999)).min(1).max(100)}),
+        z.strictObject({type:z.literal("rotate"),page_indexes:z.array(z.int().min(0).max(9999)).min(1).max(100),degrees:z.union([z.literal(90),z.literal(180),z.literal(270)])}),
+        z.strictObject({type:z.literal("insert"),page_index:z.int().min(0).max(10000),text:z.string().max(40000)})
+      ])).min(1).max(20).optional()
+    },false,(a,s)=>modify(()=>{
+      if((a.text===undefined)===(a.page_operations===undefined))reject("Provide either text or page_operations, not both.");
+      if(a.page_operations&&!a.sha256)reject("PDF page edits require the current SHA-256.");
+      if(a.page_operations&&a.page_operations.reduce((n,op)=>n+(op.type==="insert"?op.text.length:0),0)>40000)reject("Total inserted PDF text exceeds the limit.");
+      return formatOp(a.path,"pdf",a.page_operations?"edit":"create",{text:a.text,page_size:a.page_size,page_operations:a.page_operations},s,a.sha256);
+    }));
     tool("read_spreadsheet","Read XLSX, XLSM or legacy XLS in a bounded A1 range. XLS returns cached values only.",{path,format:z.enum(["xlsx","xls","xlsm","auto"]).default("auto"),sheet:z.string().optional(),range:z.string().default("A1:J20")},true,
       (a,s)=>formatOp(a.path,a.format==="auto"?a.path.split(".").at(-1)!.toLowerCase():a.format,"read",{sheet:a.sheet,range:a.range},s));
     tool("write_spreadsheet","Create an XLSX or legacy XLS workbook from named sheets and rows.",{path,format:z.enum(["xlsx","xls"]).default("xlsx"),sheets:z.record(z.string().min(1).max(31),cells),sha256:hash},false,

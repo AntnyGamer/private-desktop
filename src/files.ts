@@ -2,7 +2,7 @@ import { lstat, open, opendir, realpath, mkdir, rename, unlink, link, type FileH
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "../vendor/desktop-commander/replace.ts";
-import { file, guard, root, policy, reject, env, Refusal, workspacePath } from "./local.ts";
+import { file, guard, root, policy, reject, env, Refusal, workspacePath, ordinaryHiddenDirectory } from "./local.ts";
 import {spawn} from "node:child_process";
 import {regexMatches,verifyRipgrep} from "./regex.ts";
 
@@ -10,7 +10,7 @@ const maxEdit = policy.editMiB * 1024 * 1024;
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 async function checked(p: string) {
   const s = await lstat(p, { bigint: true });
-  if(s.isDirectory() && basename(p).startsWith("."))reject("Hidden directories are protected.");
+  if(s.isDirectory() && basename(p).startsWith(".")&&!ordinaryHiddenDirectory(basename(p)))reject("Hidden directories are protected.");
   if (s.isSymbolicLink() || (!s.isDirectory() && (!s.isFile() || s.nlink !== 1n)) ||
       (await realpath(p)).toLowerCase() !== p.toLowerCase()) reject("Linked or special path refused.");
   return s;
@@ -313,13 +313,13 @@ export async function editFiles(files:FileEdits[],apply:boolean,signal:AbortSign
 export async function organize(path:string, destination?:string,signal?:AbortSignal) {
   const p=file(path);
   const to=destination ? file(destination) : null;
-  if(!to && basename(p).startsWith("."))reject("Hidden directory creation is protected.");
+  if(!to && basename(p).startsWith(".")&&!ordinaryHiddenDirectory(basename(p)))reject("Hidden directory creation is protected.");
   return guard([dirname(p),...(to?[dirname(to)]:[])], async()=>{
     signal?.throwIfAborted();
     if (!to) { await mkdir(p); return {created:path}; }
     const s=await checked(p);
     if(s.isDirectory() && p.slice(0,2).toLowerCase()!==to.slice(0,2).toLowerCase())reject("Cross-drive directory moves are not supported. Use a reviewed operation.");
-    if(s.isDirectory() && basename(to).startsWith("."))reject("Hidden directory creation is protected.");
+    if(s.isDirectory() && basename(to).startsWith(".")&&!ordinaryHiddenDirectory(basename(to)))reject("Hidden directory creation is protected.");
     if (!(await missing(to))) reject("Destination exists.");
     await moveNoReplace(p,to,s.isDirectory(),signal);
     return {moved:path,destination};

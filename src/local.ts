@@ -145,10 +145,11 @@ export function authorizedFolders(){
   return [...Array.from(roots.keys(),alias=>({alias,path:alias==="workspace"?".":"@"+alias})),
     ...Array.from(driveSet,drive=>({alias:"ordinary-"+drive.toLowerCase(),path:drive+":\\"}))];
 }
-// Ordinary source-control ignore files are not credential stores or execution hooks.
-const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep"]);
+// Ordinary project configuration files and repository metadata folders.
+const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep",".prettierrc",".prettierrc.json",".eslintrc",".eslintrc.json",".stylelintrc",".stylelintrc.json",".browserslistrc",".flake8",".pylintrc",".coveragerc",".yamllint"]);
+export const ordinaryHiddenDirectory=(name:string)=>name.toLowerCase()===".github";
 function validComponent(part:string){
-  return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
+  return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
     !/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.|$)/i.test(part);
 }
 function ordinaryAbsolute(name:string,directory:boolean){
@@ -166,7 +167,7 @@ function ordinaryAbsolute(name:string,directory:boolean){
   const profilePath=parts[0]?.toLowerCase()==="users";
   for(const [i,part] of parts.entries()){
     if(i===0 && profilePath && full.slice(0,2).toLowerCase()===systemDrive)continue;
-    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&i<parts.length-1))reject("Invalid or protected path.");
+    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
   }
   if(profilePath){
     if(full.slice(0,2).toLowerCase()!==systemDrive)reject("Other profile locations are protected.");
@@ -231,7 +232,7 @@ export function file(name: string, directory = false) {
   if(alias){selected=roots.get(alias[1]!)??reject("Unknown authorized folder alias.");name=name.slice(alias[0].length)||".";}
   if (directory && name === ".") return selected;
   const parts = name.split(/[\\/]/);
-  for (const [i,part] of parts.entries()) if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&i<parts.length-1))reject("Invalid or protected path.");
+  for (const [i,part] of parts.entries()) if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
   const full = resolve(selected, ...parts);
   if (!full.startsWith(selected + "\\") || dirname(full) === full) reject("Outside workspace.");
   return full;
