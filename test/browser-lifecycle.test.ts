@@ -177,3 +177,61 @@ test("readonly browser fields are not advertised as editable and reject fill req
   assert.equal(ordinary.editable,true);
   await browsers.action(opened.browser,snap.snapshot,ordinary.ref,snap.url,ordinary.label,"fill","sample",signal);
 });
+
+test("visible sign-in handoff blocks remote access until separate local approval",async t=>{
+  const fixture='<h1>Local sign-in fixture</h1><p id="result">Pending</p><script>fetch("/authenticate",{method:"POST",body:"disposable-test"}).then(r=>document.getElementById("result").textContent=r.ok?"Local form request succeeded":"Blocked").catch(()=>document.getElementById("result").textContent="Blocked")</script>';
+  const browsers=new BrowserSessions({origin,html:fixture});
+  const reviews:string[]=[];
+  let denyResume=true;
+  const app=desktop(()=>{},false,undefined,true,async(action)=>{
+    reviews.push(action);
+    if(action.includes("browser_resume")&&denyResume)throw new ApprovalFailure("declined","Local review declined.");
+  },browsers);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"manual-sign-in-test",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
+  await server.connect(b);await client.connect(a);
+  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const invalid=await call("browser_open",{url:origin+"/",manual_sign_in:true,headless:true});
+  assert.ok(invalid.isError);
+  assert.equal(reviews.length,0);
+  const opened=await call("browser_open",{url:origin+"/",manual_sign_in:true,share_screenshots:true});
+  assert.ok(!opened.isError,JSON.stringify(opened.content));
+  const {browser,manualSignIn}=body(opened);
+  assert.equal(manualSignIn,true);
+  assert.equal(body(opened).shareScreenshots,false);
+  assert.equal(body(await call("browser_list",{}))[0].manualSignIn,true);
+  assert.equal(browsers.canShareScreenshot(browser),false);
+  for(const [name,args] of [
+    ["browser_snapshot",{browser}],
+    ["browser_screenshot",{browser}],
+    ["browser_navigate",{browser,url:origin+"/other"}],
+    ["browser_scroll",{browser,pixels:100}]
+  ] as const){
+    const result=await call(name,args);
+    assert.ok(result.isError,name);
+    assert.match(body(result).error,/Manual sign-in is in progress/);
+  }
+  assert.equal(reviews.length,1);
+  const rejected=await call("browser_resume",{browser});
+  assert.ok(rejected.isError);
+  assert.equal(body(rejected).code,"approval_declined");
+  assert.equal(body(await call("browser_list",{}))[0].manualSignIn,true);
+  await pause(1000);
+  denyResume=false;
+  const resumed=await call("browser_resume",{browser});
+  assert.ok(!resumed.isError,JSON.stringify(resumed.content));
+  assert.equal(body(resumed).manualSignIn,false);
+  assert.equal(browsers.canShareScreenshot(browser),true);
+  const snap=body(await call("browser_snapshot",{browser}));
+  assert.match(snap.text,/Local form request succeeded/);
+  const nav=await call("browser_navigate",{browser,url:origin+"/other"});
+  assert.ok(!nav.isError);
+  await pause(300);
+  assert.match(body(await call("browser_snapshot",{browser})).text,/Blocked/);
+  assert.equal(reviews.length,3);
+  const duplicate=await call("browser_resume",{browser});
+  assert.ok(duplicate.isError);
+  assert.equal(reviews.length,3);
+  assert.equal(body(await call("browser_close",{browser})).closed,true);
+});

@@ -129,7 +129,7 @@ function describe(el:HTMLElement|SVGElement){
 }
 type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
-type Entry={id:string;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
+type Entry={id:string;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
 type Fixture={origin:string;html:string};
 // Resolve a machine installation explicitly. Playwright's channel lookup uses
 // the host environment, not launch({env}), and the launcher intentionally
@@ -178,14 +178,16 @@ export class BrowserSessions{
   // Test fixture injection is available to local tests only, never to MCP tools.
   constructor(privateFixture?:Fixture){this.fixture=privateFixture;}
   private readonly fixture?:Fixture;
-  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,shareScreenshots:e.shareScreenshots}]:[];}
+  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&e.shareScreenshots}]:[];}
   canShareScreenshot(id:string){
     const e=this.entry;
-    return !!e&&e.id===id&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
+    return !!e&&e.id===id&&!e.manualSignIn&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
   }
-  private get(id:string){
+  private get(id:string,allowManual=false){
     const e=this.entry;
     if(!e||e.id!==id||e.expires<=Date.now()||!e.browser.isConnected()||e.page.isClosed())reject("Browser session closed or expired. Open a new authorized session.");
+    if(this.opening)reject("Browser initialization is not complete.");
+    if(e.manualSignIn&&!allowManual)reject("Manual sign-in is in progress. Complete sign-in locally and approve browser_resume before sharing the page.");
     return e;
   }
   private ensureScope(e:Entry){
@@ -209,7 +211,8 @@ export class BrowserSessions{
   assertCanOpen(){
     if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use browser_list and browser_close before opening another.");
   }
-  validateOpen(url:string,additionalOrigins:string[]){
+  validateOpen(url:string,additionalOrigins:string[],headless=false,manualSignIn=false){
+    if(manualSignIn&&headless)reject("Manual sign-in requires a visible browser window.");
     this.assertCanOpen();
     const fixture=this.fixture;
     const primary=fixture&&new URL(url).origin===fixture.origin?new URL(url):checkedUrl(url);
@@ -221,9 +224,9 @@ export class BrowserSessions{
     }
     return {primary,allowed,fixture};
   }
-  async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false){
+  async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false,manualSignIn=false){
     signal.throwIfAborted();
-    const {primary,allowed,fixture}=this.validateOpen(url,additionalOrigins);
+    const {primary,allowed,fixture}=this.validateOpen(url,additionalOrigins,headless,manualSignIn);
     this.opening=true;
     const localAbort=new AbortController();
     this.openingAbort=localAbort;
@@ -254,7 +257,7 @@ export class BrowserSessions{
       signal.throwIfAborted();if(this.closing)reject("Browser service is closing.");
       const id=randomUUID(),expires=Date.now()+20*60*1000;
       const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
+      const e:Entry={id,manualSignIn,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
       this.entry=e;opened=e;
       browser.on("disconnected",()=>{if(this.entry===e){void this.close(id).catch(()=>{});}});
       page.on("framenavigated",frame=>{if(frame===page.mainFrame())e.generation++;});
@@ -265,18 +268,19 @@ export class BrowserSessions{
       await context.route("**/*",async route=>{
         try{
           const req=route.request(),u=new URL(req.url());
-          if(fixture&&u.origin===fixture.origin){await route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:fixture.html});return;}
-          if(u.protocol!=="https:"||!e.allowed.has(u.origin)||u.username||u.password||!["GET","HEAD"].includes(req.method())&&!e.mutation){await route.abort("blockedbyclient");return;}
+          if(u.protocol!=="https:"||!e.allowed.has(u.origin)||u.username||u.password||!["GET","HEAD"].includes(req.method())&&!e.mutation&&!e.manualSignIn){await route.abort("blockedbyclient");return;}
           // Top-level and iframe documents must remain on the chosen site;
           // additional origins are GET/HEAD subresources only.
           if(req.isNavigationRequest()&&u.origin!==e.origin||u.origin!==e.origin&&!["GET","HEAD"].includes(req.method())){await route.abort("blockedbyclient");return;}
+          if(fixture&&u.origin===fixture.origin){await route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:fixture.html});return;}
           await route.continue();
         }catch{await route.abort("blockedbyclient").catch(()=>{});}
       });
       // The proxy limits all TLS destinations; only the primary origin is readable.
       signal.throwIfAborted();stage="navigation";const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
       stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
-      return {browser:id,origin:e.origin,url:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,shareScreenshots};
+      return {browser:id,origin:e.origin,url:manualSignIn?e.origin:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,manualSignIn,shareScreenshots:!manualSignIn&&shareScreenshots,
+        ...(manualSignIn?{note:"Sign in yourself in the visible Edge window. No page inspection or remote input is available until you locally approve browser_resume. Only the approved origin may receive sign-in requests."}:{})};
     }catch(error){
       if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
       else {try{await browser?.close().catch(()=>{});}finally{await proxy?.close().catch(()=>{});}}
@@ -287,6 +291,20 @@ export class BrowserSessions{
       signal.removeEventListener("abort",cancelled);
       this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
     }
+  }
+  validateResume(id:string){
+    const e=this.get(id,true);
+    if(!e.manualSignIn||e.busy)reject("No manual sign-in is awaiting completion in this session.");
+    this.ensureScope(e);
+    return {origin:e.origin,shareScreenshots:e.shareScreenshots};
+  }
+  resume(id:string,signal:AbortSignal){
+    signal.throwIfAborted();
+    this.validateResume(id);
+    const e=this.get(id,true);
+    e.manualSignIn=false;e.generation++;
+    return {browser:id,origin:e.origin,manualSignIn:false,shareScreenshots:e.shareScreenshots,
+      note:"Local sign-in handoff completed. Inspect the page to determine whether authentication succeeded."};
   }
   async navigate(id:string,url:string,signal:AbortSignal){
     return this.use(id,signal,async e=>{
