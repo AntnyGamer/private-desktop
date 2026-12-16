@@ -89,7 +89,7 @@ function Write-Atomic([string]$path, [string]$value) {
         try { $writer = [IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false)); try { $writer.Write($value) } finally { $writer.Dispose() } } finally { $stream.Dispose() }
         if ([IO.File]::Exists($path)) {
             if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Fail 'A configuration file is linked.' }
-            [IO.File]::Replace($temp,$path,$null)
+            [IO.File]::Move($temp,$path,$true)
         } else { [IO.File]::Move($temp,$path) }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }

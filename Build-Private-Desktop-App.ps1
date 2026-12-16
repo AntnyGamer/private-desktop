@@ -16,7 +16,7 @@ $temp = Join-Path $PSScriptRoot ('.manager-' + [Guid]::NewGuid().ToString('N') +
 try {
     & $csc /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ('/out:'+$temp) ('/win32icon:'+$icon) ('/resource:'+$controller+',Manager.ps1') ('/resource:'+$validator+',settings-policy.ts') $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temp -PathType Leaf)) { throw 'Could not compile Private Desktop.exe.' }
-    if (Test-Path -LiteralPath $target) { [IO.File]::Replace($temp,$target,$null) } else { [IO.File]::Move($temp,$target) }
+    if (Test-Path -LiteralPath $target) { [IO.File]::Move($temp,$target,$true) } else { [IO.File]::Move($temp,$target) }
 } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
 if ($CreateShortcuts) {
     $shell = New-Object -ComObject WScript.Shell
