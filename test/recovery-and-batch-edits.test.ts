@@ -40,6 +40,23 @@ test("local stop terminates supervised child without reconnecting",async()=>{
   assert.equal(launches,1);
   assert.ok(child?.exitCode!==null || child?.signalCode!==null);
 });
+test("an exited tunnel cancels its pending probe before a retry",{timeout:8000},async()=>{
+  const events:string[]=[];
+  let probes=0;
+  const completed=await supervise({
+    launch:()=>spawn(process.execPath,["-e","process.exit(1)"],{stdio:"ignore",windowsHide:true}),
+    ready:async (_attempt,signal)=>{
+      probes++;
+      await pause(5000,undefined,{signal});
+      return true;
+    },
+    signal:AbortSignal.timeout(6000),audit:e=>events.push(e),maxFailures:2,sleep:async()=>{}
+  });
+  assert.equal(completed,false);
+  assert.equal(probes,2);
+  assert.equal(events.filter(e=>e.startsWith("tunnel.reconnecting")).length,1);
+  assert.ok(!events.includes("tunnel.ready"));
+});
 test("batch edits preview, preflight all hashes, commit and reject duplicates",async t=>{
   const folder="batch-test-"+randomUUID();
   const dir=join(root,folder);

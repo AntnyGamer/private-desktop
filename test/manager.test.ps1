@@ -1,0 +1,47 @@
+#Requires -Version 7.0
+# Exercise the WinForms app and its real embedded controller with a disposable
+# profile and local health server. Never call the machine's scheduled tasks.
+$ErrorActionPreference = 'Stop'
+$base = Split-Path $PSScriptRoot
+$dir = Join-Path $base ('.runtime\manager-test-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -Type Directory -Path "$dir\.runtime\session-test" -Force
+try {
+    foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe','.runtime\PrivatePC-review.exe')) {
+        [IO.File]::WriteAllText((Join-Path $dir $name),'')
+    }
+    Copy-Item "$base\settings.example.json" "$dir\settings.json"
+    Copy-Item "$base\package.json" "$dir\package.json"
+    $fixture = @'
+function Get-ScheduledTask {
+    if ($root -cne $env:PRIVATE_MANAGER_FIXTURE) { throw 'Not the test installation.' }
+    if (Test-Path "$root\unavailable") { throw 'Simulated status failure.' }
+    $state = if (Test-Path "$root\started") { 'Running' } else { 'Ready' }
+    return [pscustomobject]@{
+        State=$state; Triggers=@()
+        Actions=@(@{Execute=$exe; Arguments=('-NoLogo -NoProfile -File "' + $root + '\Start-Probe.ps1" -Desktop -Unattended')})
+        Principal=@{UserId=$identity.Name;RunLevel='Limited';LogonType='Interactive'}
+    }
+}
+function Get-Process {
+    if (Test-Path "$root\started") {
+        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[DateTime]::Today.AddDays(-1)}
+    }
+}
+function Start-ScheduledTask { [IO.File]::AppendAllText("$root\started",'x') }
+function Stop-ScheduledTask { throw 'Unexpected disconnect.' }
+function Register-ScheduledTask { throw 'Unexpected registration.' }
+function Set-ScheduledTask { throw 'Unexpected registration change.' }
+function Unregister-ScheduledTask { throw 'Unexpected removal.' }
+'@
+    $controller = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
+    [IO.File]::WriteAllText("$dir\Fixture.ps1",$fixture + [Environment]::NewLine + $controller)
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
+    & "$dir\test.exe"
+    if ($LASTEXITCODE) { throw 'Manager tests failed.' }
+} finally {
+    if ([IO.Path]::GetDirectoryName($dir) -eq (Join-Path $base '.runtime') -and (Split-Path $dir -Leaf) -match '^manager-test-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+}

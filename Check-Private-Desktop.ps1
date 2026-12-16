@@ -29,6 +29,7 @@ try{
     if($FullTests){
         & npm.cmd test
         if($LASTEXITCODE){throw 'Automated tests failed.'}
+        & (Join-Path $PSScriptRoot 'test\manager.test.ps1')
     }
     Write-Host 'Local verification passed. Live tunnel availability and interactive approvals must be checked through the connected client.'
 }finally{Pop-Location}

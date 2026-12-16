@@ -7,7 +7,7 @@ export const restartDelay=(failures:number)=>Math.min(30000,1000*2**Math.max(0,f
 export async function supervise(options:{
   launch:(attempt:number)=>ChildProcess;
   verify?:()=>Promise<void>;
-  ready:(attempt:number)=>Promise<boolean>;
+  ready:(attempt:number, signal:AbortSignal)=>Promise<boolean>;
   signal:AbortSignal;
   audit:Audit;
   sleep?:(ms:number,value:undefined,options:{signal:AbortSignal})=>Promise<unknown>;
@@ -52,7 +52,7 @@ export async function supervise(options:{
     const waitSignal=AbortSignal.any([signal,wake.signal]);
     try{
       while(!waitSignal.aborted){
-        const ok=await options.ready(current).catch(()=>false);
+        const ok=await options.ready(current,waitSignal).catch(()=>false);
         if(waitSignal.aborted)break;
         if(ok!==last)audit(ok?"tunnel.ready":"tunnel.waiting");
         last=ok;

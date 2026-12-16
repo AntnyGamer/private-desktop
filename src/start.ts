@@ -2,7 +2,7 @@ import { openSync, writeSync, closeSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { supervise } from "./supervisor.ts";
-import {consoleSymbol} from "./presentation.ts";
+import {consoleMessage} from "./presentation.ts";
 import { once } from "node:events";
 import { startBridge } from "./bridge.ts";
 import { checkExecutable, clientOptions, doctor, ready, runClient, testId } from "./tunnel.ts";
@@ -71,8 +71,9 @@ async function main() {
     if(!logFailed && count<=50000){
       try{writeSync(fd,line+"\n");}catch{logFailed=true;console.warn("Diagnostic file unavailable; continuing with console output.");}
     }
-    if(count===50000)console.warn("Diagnostic file reached its event limit; console output will continue.");
-    console.log(consoleSymbol(event)+" "+line);
+    if(count===50000)console.warn("Diagnostic file reached its event limit. Console summaries will continue.");
+    const message=consoleMessage(event,description);
+    if(message) console.log(line.slice(11,19)+" UTC  "+message);
   }
   console.log("Session log", auditFile);
   const mode = !pc ? "probe" : process.env.PRIVATE_PC_UNATTENDED !== "1" && process.env.PRIVATE_PC_GRANT === "trusted" ? "trusted" : process.env.PRIVATE_PC_GRANT === "routine" ? "routine" : "review";
@@ -97,7 +98,12 @@ async function main() {
     credentials.key = "";
     if (local) config.args.push("--control-plane.base-url", "http://127.0.0.1:1");
     console.log("Checking local bridge and tunnel settings. The unauthenticated doctor probe is intentionally denied.");
-    try{await doctor(config);}catch(e){audit("doctor.failed | Local preflight failed; check tunnel client and configuration.");throw e;}
+    try { await doctor(config,controller.signal); }
+    catch(e) {
+      if(controller.signal.aborted) return;
+      audit("doctor.failed | Local preflight failed; check tunnel client and configuration.");
+      throw e;
+    }
     audit("doctor.passed");
     if (local) {
       console.log("Local preflight only. No Platform connection attempted.");
@@ -109,7 +115,7 @@ async function main() {
     const ok=await supervise({
       verify:checkExecutable,
       launch:attempt=>client=runClient(config!,join(session,"health-"+attempt+".url")),
-      ready:attempt=>ready(join(session,"health-"+attempt+".url")),
+      ready:(attempt,signal)=>ready(join(session,"health-"+attempt+".url"),signal),
       signal:controller.signal,audit
     });
     if(!ok)process.exitCode=1;
