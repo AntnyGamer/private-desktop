@@ -15,6 +15,7 @@ test("configured drives and aliases allow ordinary absolute paths but protect se
   await mkdir(join(app,"src"),{recursive:true});await mkdir(join(app,"Workspace"));await mkdir(extra);
   t.after(()=>rm(dir,{recursive:true,force:true}));
   await copyFile(join(base,"src","local.ts"),join(app,"src","local.ts"));
+  await copyFile(join(base,"src","settings-policy.ts"),join(app,"src","settings-policy.ts"));
   const drive=dir[0]!.toUpperCase();
   await writeFile(join(app,"settings.json"),JSON.stringify({...policy,root:"Workspace",ordinaryDrives:[drive],additionalRoots:{extra}}));
   const m=await import(pathToFileURL(join(app,"src","local.ts")).href);
