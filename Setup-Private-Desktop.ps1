@@ -74,8 +74,9 @@ try {
     & '.\.runtime\formats-env\Scripts\python.exe' -m pip install -r formats-requirements.txt
     if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
     & (Join-Path $PSScriptRoot 'Build-Private-PC-Helpers.ps1')
+    & (Join-Path $PSScriptRoot 'Build-Private-Desktop-App.ps1') -CreateShortcuts
     & (Join-Path $PSScriptRoot 'Check-Private-Desktop.ps1') -FullTests:$FullTests
-    Write-Host 'Setup complete. Follow README.md to create your own tunnel and connect ChatGPT.'
+    Write-Host 'Setup complete. Open Private Desktop.exe or the Private Desktop desktop shortcut.'
 } finally {
     Pop-Location
 }

@@ -4,7 +4,15 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome tabs. It does not use the Desktop Commander hosted service.
 
-## Connect
+## Windows app
+
+Open **Private Desktop.exe** from the desktop or Start menu after running setup. The app provides connection status, Connect / Disconnect, startup registration, a masked runtime API key replacement field, approval preference, filesystem and shell settings, and resource limits. To rotate a key, create a restricted replacement key in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. The tunnel ID and approval mode are prefilled. This stops the managed connection if running, replaces the encrypted profile and reconnects; it does not require changing the ChatGPT plugin or reentering the tunnel ID. Never paste the key into ChatGPT.
+
+Disconnect before saving access settings or changing automatic startup. The interface uses the existing Windows account, launcher mutex, scheduled task and DPAPI-encrypted profile. It reports local tunnel readiness, not proof of a successful ChatGPT invocation. Closing the app does not disconnect the managed connection. TRUST remains a separate, explicitly locally granted time-limited session.
+
+For an existing source installation, run [Build-Private-Desktop-App.ps1](Build-Private-Desktop-App.ps1) in PowerShell 7 with `-CreateShortcuts`. The app is one executable with embedded controller/validator; backend dependencies remain in the installation directory. A copy of the executable can discover an existing managed installation via its startup task, or you can select its folder. It is not a standalone replacement for the Node/Python server.
+
+## Connect via command line
 
 1. Close the running launcher or press Ctrl+C. If using the saved startup task, use [Manage-Private-Desktop.cmd](Manage-Private-Desktop.cmd) to stop it before starting another session.
 2. Open [Start-Private-PC.cmd](Start-Private-PC.cmd) as your normal, non-elevated Windows user.
@@ -79,7 +87,7 @@ Clone or download the repository into a dedicated folder, stop any running Priva
 
 Choose ENABLE for the recommended fixed-drive scope, ALL for currently connected fixed and removable drive letters (authorization follows the letters, including future devices using them), or WORKSPACE for a narrower scope. Setup installs pinned dependencies, creates local settings and the workspace, builds the helpers and runs local checks. To explicitly select the scope from your own terminal, use `-Scope FixedDrives`, `-Scope AllLocalDrives` or `-Scope Workspace`; `-ConfigureOnly` prepares local settings without installing dependencies. Add `-FullTests` to run regression tests (requires Edge; native Excel test is skipped if Excel is not registered). Existing settings are preserved on reruns. New installs default to a 240-minute session, 16 terminal sessions, 4 MiB terminal-output buffer and 32 MiB edit limit; existing installations can change the numerical resource limits locally or through a locally approved set_config_value, followed by restart.
 
-Then follow the connection instructions above. You need your own eligible OpenAI account and tunnel; this is self-hosted source, not a packaged consumer installer.
+Then open the Windows app or follow the command-line connection instructions above. You need your own eligible OpenAI account and tunnel; this is self-hosted source, not a packaged consumer installer.
 
 Stop Private Desktop before rebuilding helpers. The installer scripts verify pinned executable hashes. The verification script checks PowerShell and Python source syntax, TypeScript, pinned dependencies, Python requirements, the optional npm advisory audit and optional tests. Tests use disposable data and an authenticated local bridge; no real tunnel key is needed. The live tunnel, headed browser windows and approval dialogs require interactive verification.
 

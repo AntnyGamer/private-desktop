@@ -18,3 +18,6 @@ peers.json
 *.zip
 __pycache__/
 *.pyc
+
+/Private Desktop.exe
+/.manager-*.exe
