@@ -9,6 +9,10 @@ using System.Collections.Generic;
 using Microsoft.Win32.SafeHandles;
 
 class Helper {
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern bool WriteConsoleW(IntPtr handle, string buffer, uint count, out uint written, IntPtr reserved);
     [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
     [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr data, int size);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
@@ -156,15 +160,46 @@ class Helper {
             await destination.FlushAsync();
         }
     }
-    static int Run(string program, string args) {
+    // Node writes UTF-8 to its pipes. A legacy Windows console's byte-oriented
+    // output uses its OEM code page; write Unicode directly to a real console.
+    // Redirected streams and terminal-session protocol bytes are kept unchanged.
+    static async System.Threading.Tasks.Task PumpOutput(Stream source, bool error, bool diagnosticConsole) {
+        IntPtr handle = GetStdHandle(error ? -12 : -11);
+        uint mode;
+        if (!diagnosticConsole || !GetConsoleMode(handle, out mode)) {
+            await Pump(source, error ? Console.OpenStandardError() : Console.OpenStandardOutput());
+            return;
+        }
+        using (var reader = new StreamReader(source, new UTF8Encoding(false), false, 4096, true)) {
+            char[] chars = new char[4096];
+            int pending = 0, n;
+            while ((n = await reader.ReadAsync(chars, pending, chars.Length - pending)) > 0) {
+                int count = n + pending;
+                pending = char.IsHighSurrogate(chars[count - 1]) ? 1 : 0;
+                WriteUnicode(handle, new string(chars, 0, count - pending));
+                if (pending != 0) chars[0] = chars[count - 1];
+            }
+            if (pending != 0) WriteUnicode(handle, "\uFFFD");
+        }
+    }
+    static void WriteUnicode(IntPtr handle, string text) {
+        int offset = 0;
+        while (offset < text.Length) {
+            uint written;
+            if (!WriteConsoleW(handle, text.Substring(offset), (uint)(text.Length - offset), out written, IntPtr.Zero)
+                || written == 0 || written > text.Length - offset) throw new IOException("Could not write console output.");
+            offset += (int)written;
+        }
+    }
+    static int Run(string program, string args, bool diagnosticConsole = false) {
         OwnJob();
         var info = new ProcessStartInfo(program, args) {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
         using (var p = Process.Start(info)) {
-            var output = Pump(p.StandardOutput.BaseStream, Console.OpenStandardOutput());
-            var error = Pump(p.StandardError.BaseStream, Console.OpenStandardError());
+            var output = PumpOutput(p.StandardOutput.BaseStream, false, diagnosticConsole);
+            var error = PumpOutput(p.StandardError.BaseStream, true, diagnosticConsole);
             System.Threading.Tasks.Task.Run(async delegate {
                 try { await Pump(Console.OpenStandardInput(), p.StandardInput.BaseStream); }
                 catch {} finally { try { p.StandardInput.Close(); } catch {} }
@@ -182,8 +217,8 @@ class Helper {
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);
             if (args[0] == "guard") return Guard();
-            if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts");
-            if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop");
+            if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts", true);
+            if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop", true);
             if (args[0] == "session") return Run(args[1], args[2]);
         } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
         return 2;

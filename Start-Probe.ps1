@@ -7,7 +7,10 @@ if ($Unattended -and -not $Desktop) {throw 'Unattended mode is for the reviewed 
 $installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
 $mutex=[Threading.Mutex]::new($false,"Local\PrivatePC-$installHash")
 $acquired=$false
-try {try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
+$previousEncoding=[Console]::OutputEncoding
+try {
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
 if(-not $acquired){throw 'This installation already has a launcher running.'}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -97,4 +100,4 @@ try {
     $child.Dispose()
 }
 
-} finally {if($acquired){$mutex.ReleaseMutex()};$mutex.Dispose()}
+} finally {try{[Console]::OutputEncoding=$previousEncoding}finally{if($acquired){$mutex.ReleaseMutex()};$mutex.Dispose()}}

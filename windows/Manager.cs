@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -18,7 +19,7 @@ internal sealed class PrivateDesktopManager : Form
 {
     private static readonly Color Ink = Color.FromArgb(28, 40, 55);
     private static readonly Color Muted = Color.FromArgb(93, 108, 124);
-    private static readonly Color Accent = Color.FromArgb(39, 89, 165);
+    private static readonly Color Accent = Color.FromArgb(32, 78, 153);
     private static readonly Color Background = Color.FromArgb(244, 247, 251);
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 524288, RecursionLimit = 32 };
     private readonly Label state = new Label(), detail = new Label(), version = new Label(), notice = new Label();
@@ -29,7 +30,8 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
     private readonly Label profileState = new Label(), startupState = new Label();
     private readonly TabControl tabs = new TabControl();
-    private readonly Button connect, disconnect, startup, saveProfile, saveReconnect, saveSettings;
+    private readonly Button connect, disconnect, startup, saveProfile, saveReconnect, saveSettings, saveAdvanced;
+    private readonly List<Button> actionButtons = new List<Button>();
     private readonly Timer timer = new Timer { Interval = 12000 };
     private string root, original;
     private bool running, managed, autoStart, saved, busy, dirty, updating;
@@ -97,14 +99,76 @@ internal sealed class PrivateDesktopManager : Form
         return new Dictionary<string, object> { {"action", action}, {"root", root ?? ""} };
     }
 
-    private static Button ButtonOf(string text, Action click, bool primary = false)
+    // Draw the complete button so disabled text and background remain readable,
+    // including when Windows changes the native disabled foreground color.
+    private sealed class ManagerButton : Button
     {
-        var b = new Button { Text = text, AutoSize = true, MinimumSize = new Size(102, 34), Padding = new Padding(12, 3, 12, 3),
-            Margin = new Padding(0, 0, 8, 4), FlatStyle = FlatStyle.Flat, BackColor = primary ? Accent : Color.White,
-            ForeColor = primary ? Color.White : Ink, UseVisualStyleBackColor = false };
-        b.FlatAppearance.BorderColor = primary ? Accent : Color.FromArgb(200, 211, 222);
-        b.Click += delegate { click(); };
-        return b;
+        private readonly bool primary;
+        private bool hover, down;
+        public ManagerButton(bool primary)
+        {
+            this.primary = primary;
+            FlatStyle = FlatStyle.Flat;
+            UseVisualStyleBackColor = false;
+            TextAlign = ContentAlignment.MiddleCenter;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+        }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = down = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if(e.Button==MouseButtons.Left) down=true; Invalidate(); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); down=false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); hover=down=false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); down=false; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            bool hc = SystemInformation.HighContrast;
+            Color fill, text, border;
+            if (hc) {
+                fill = Enabled && primary ? SystemColors.Highlight : SystemColors.Control;
+                text = !Enabled ? SystemColors.GrayText : primary ? SystemColors.HighlightText : SystemColors.ControlText;
+                border = SystemColors.WindowText;
+            } else if (!Enabled) {
+                fill = Color.FromArgb(235, 239, 244);
+                text = Color.FromArgb(83, 96, 111);
+                border = Color.FromArgb(211, 219, 229);
+            } else if (primary) {
+                fill = down ? Color.FromArgb(22, 55, 115) : hover ? Color.FromArgb(29, 69, 137) : Accent;
+                text = Color.White; border = fill;
+            } else {
+                fill = down ? Color.FromArgb(221, 231, 244) : hover ? Color.FromArgb(235, 242, 250) : Color.White;
+                text = Ink; border = Color.FromArgb(180, 194, 210);
+            }
+            e.Graphics.Clear(Parent == null ? Background : Parent.BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1f, ClientSize.Height - 1f);
+            float radius = Math.Min(6f * e.Graphics.DpiX / 96f, Math.Min(box.Width, box.Height) / 3f);
+            if (radius <= 0) return;
+            float d = radius * 2;
+            using (var shape = new GraphicsPath())
+            using (var brush = new SolidBrush(fill))
+            using (var pen = new Pen(border)) {
+                shape.AddArc(box.Left, box.Top, d, d, 180, 90);
+                shape.AddArc(box.Right-d, box.Top, d, d, 270, 90);
+                shape.AddArc(box.Right-d, box.Bottom-d, d, d, 0, 90);
+                shape.AddArc(box.Left, box.Bottom-d, d, d, 90, 90);
+                shape.CloseFigure();
+                e.Graphics.FillPath(brush, shape); e.Graphics.DrawPath(pen, shape);
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Inflate(ClientRectangle,-5,-2), text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues && Enabled) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle,-4,-4), text, fill);
+        }
+    }
+
+    private Button ButtonOf(string text, Action click, bool primary = false)
+    {
+        var b = new ManagerButton(primary) { Text = text, AccessibleName = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(108, 37), Padding = new Padding(12, 4, 12, 4),
+            Margin = new Padding(0, 0, 8, 5), Font = new Font("Segoe UI", 10, FontStyle.Regular) };
+        b.Click += delegate { if (!busy) click(); };
+        actionButtons.Add(b); return b;
     }
     private static Label LabelOf(string text, bool bold = false)
     {
@@ -162,7 +226,7 @@ internal sealed class PrivateDesktopManager : Form
         Font = new Font("Segoe UI", 10); ForeColor = Ink; BackColor = Background;
         AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(800, 665); MinimumSize = new Size(720, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 80, ColumnCount = 2, RowCount = 2, Padding = new Padding(20, 12, 16, 10), BackColor = Background };
+        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 86, ColumnCount = 2, RowCount = 2, Padding = new Padding(22, 12, 22, 10), BackColor = Background };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var title = LabelOf("Private Desktop", true); title.Font = new Font("Segoe UI", 20, FontStyle.Bold); title.ForeColor = Ink;
         version.Text = "Local connection manager"; version.AutoSize = true; version.ForeColor = Muted; version.Anchor = AnchorStyles.Right;
@@ -170,7 +234,7 @@ internal sealed class PrivateDesktopManager : Form
         header.Controls.Add(LabelOf("Manage access to this PC through your private ChatGPT tunnel."), 0, 1);
         header.SetColumnSpan(header.GetControlFromPosition(0, 1), 2);
         notice.Dock = DockStyle.Bottom; notice.Height = 38; notice.Padding = new Padding(16, 8, 8, 2); notice.ForeColor = Muted;
-        tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(14, 8);
+        tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
         var connection = Page(tabs, "Connection");
         SetLabel(state, "Loading connection…", 17); Add(connection, state);
         detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0); Add(connection, detail);
@@ -181,6 +245,8 @@ internal sealed class PrivateDesktopManager : Form
         });
         Add(connection, Row(connect, disconnect, ButtonOf("Refresh", async () => await RefreshStatus(false)), startup));
         profileState.AutoSize = startupState.AutoSize = true;
+        profileState.ForeColor = startupState.ForeColor = Muted;
+        profileState.Margin = startupState.Margin = new Padding(0, 3, 8, 6);
         Add(connection, Row(profileState, startupState));
         Add(connection, LabelOf("Connection profile", true));
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
@@ -216,7 +282,8 @@ internal sealed class PrivateDesktopManager : Form
         Field(advanced, "Extra terminal PATH directories (one per line)", paths);
         Field(advanced, "Allowed SSH hosts (one per line; empty = any approved alias)", hosts);
         Field(advanced, "Blocked command terms (one per line)", blocked);
-        Add(advanced, Row(ButtonOf("Save settings", async () => await SaveSettings(), true), ButtonOf("Reload", async () => await ReloadSettings())));
+        saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
+        Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
         foreach (TextBox b in new[]{workspace, drives, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
         foreach (CheckBox b in new[]{writable, review, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
@@ -266,7 +333,7 @@ internal sealed class PrivateDesktopManager : Form
     {
         running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); saved = Flag(data,"saved");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
-        state.ForeColor = state.Text == "Tunnel ready" ? Color.FromArgb(22,112,75) : Ink;
+        state.ForeColor = state.Text == "Tunnel ready" ? Color.FromArgb(22,112,75) : state.Text == "Connection interrupted" ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
         version.Text = "Server " + TextValue(data,"version"); profileState.Text = saved ? "Profile saved" : "No saved profile";
         startupState.Text = autoStart ? "  •  Windows startup enabled" : "  •  Windows startup disabled";
         if (reload) {
@@ -278,11 +345,13 @@ internal sealed class PrivateDesktopManager : Form
     private void UpdateButtons()
     {
         bool ready = !busy && !string.IsNullOrEmpty(root);
+        foreach (var button in actionButtons) button.Enabled = ready;
         connect.Enabled = ready && saved && !running; disconnect.Enabled = ready && managed;
-        startup.Enabled = ready && !running && (autoStart || saved); startup.Text = autoStart ? "Disable startup" : "Enable startup";
+        startup.Enabled = ready && !running && (autoStart || saved); startup.Text = autoStart ? "Disable startup" : "Enable startup"; startup.AccessibleName = startup.Text;
         saveProfile.Enabled = ready && !running; saveReconnect.Enabled = ready && (!running || managed);
-        saveSettings.Enabled = ready && !running && settings != null;
-        tabs.Enabled = ready;
+        saveSettings.Enabled = saveAdvanced.Enabled = ready && !running && settings != null;
+        // Disable actual actions while busy without graying the whole interface.
+        tabs.Enabled = !string.IsNullOrEmpty(root);
         UseWaitCursor = busy;
     }
     private void ShowError(string message)
@@ -303,7 +372,7 @@ internal sealed class PrivateDesktopManager : Form
                 }
             }
             ApplyStatus(await Call(Request("status")), true);
-            notice.Text = "Connected to your local installation."; notice.ForeColor = Muted; timer.Start();
+            notice.Text = "Local installation loaded."; notice.ForeColor = Muted; timer.Start();
         } catch (Exception ex) { root = ""; ShowError(ex.Message); }
         finally { busy = false; UpdateButtons(); }
     }
