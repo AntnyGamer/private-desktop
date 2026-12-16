@@ -6,9 +6,13 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 ## Windows app
 
-Open **Private Desktop.exe** from the desktop or Start menu after running setup. The app provides connection status, Connect / Disconnect, startup registration, a masked runtime API key replacement field, approval preference, filesystem and shell settings, and resource limits. To rotate a key, create a restricted replacement key in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. The tunnel ID and approval mode are prefilled. This stops the managed connection if running, replaces the encrypted profile and reconnects; it does not require changing the ChatGPT plugin or reentering the tunnel ID. Never paste the key into ChatGPT.
+Open **Private Desktop** from your desktop or Start menu and choose **Connect**. The window closes when the local tunnel reports ready. The connection keeps running. Open the app again to disconnect or change settings. A failed connection, a wait longer than a minute, or unsaved edits keep the window open.
 
-Disconnect before saving access settings or changing automatic startup. The interface uses the existing Windows account, launcher mutex, scheduled task and DPAPI-encrypted profile. It reports local tunnel readiness, not proof of a successful ChatGPT invocation. Closing the app does not disconnect the managed connection. TRUST remains a separate, explicitly locally granted time-limited session.
+If Windows cannot load the connection status at startup, choose **Try again**. This reloads the manager without starting a connection. If a status check fails while connecting, the manager continues checking the existing attempt for up to a minute. It never repeats a tool call during recovery.
+
+On the **Connection** tab, check **Connect when I open Private Desktop** to use your saved profile automatically on future launches. This option starts off unchecked and saves immediately for this Windows account and installation. Hold **Shift** while opening the app to skip it once. Automatic connection runs only on launch, so choosing **Disconnect** keeps you disconnected. The separate **Enable Windows startup** button controls connection at Windows sign-in. Disconnect before changing Windows startup or saving access settings.
+
+To rotate a key, create a restricted replacement in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. This stops active work, updates the DPAPI-encrypted profile and reconnects. Never paste the key into chat. The manager checks the active local tunnel's readiness endpoint. To verify end-to-end connectivity, use a tool such as `get_capabilities` in ChatGPT. TRUST always requires a separate manual, time-limited grant.
 
 For an existing source installation, run [Build-Private-Desktop-App.ps1](Build-Private-Desktop-App.ps1) in PowerShell 7 with `-CreateShortcuts`. The app is one executable with embedded controller/validator; backend dependencies remain in the installation directory. A copy of the executable can discover an existing managed installation via its startup task, or you can select its folder. It is not a standalone replacement for the Node/Python server.
 
@@ -16,7 +20,7 @@ For an existing source installation, run [Build-Private-Desktop-App.ps1](Build-P
 
 1. Close the running launcher or press Ctrl+C. If using the saved startup task, use [Manage-Private-Desktop.cmd](Manage-Private-Desktop.cmd) to stop it before starting another session.
 2. Open [Start-Private-PC.cmd](Start-Private-PC.cmd) as your normal, non-elevated Windows user.
-3. Wait for `tunnel.ready`. A saved connection profile supplies the restricted runtime key and approval preference. Otherwise, follow the local prompts.
+3. Wait for “Tunnel client reports ready.” A saved connection profile supplies the restricted runtime key and approval preference. Otherwise, follow the local prompts.
 4. Create or select a private custom MCP plugin in ChatGPT using your dedicated OpenAI tunnel, then refresh its tools. Select the plugin in a chat to use it.
 
 For a new installation:
@@ -77,7 +81,9 @@ The local authenticated CONNECT proxy restricts TLS destinations and checks reso
 
 ## Installation and checks
 
-Use x64 Windows, x64 Node.js 24.12 or newer, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. The launcher expects standard Windows installation paths. MCP metadata includes an application icon and emoji tool titles/status text; display depends on the connected client. Install Excel only if you need native legacy XLS editing.
+Use x64 Windows, x64 Node.js 24.12 or newer, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. The launcher expects standard Windows installation paths. Install Excel only if you need native legacy XLS editing.
+
+Tool names and routine summaries use plain text. The console marks tunnel readiness with ✅, approval requests with 🔐 and failures with ⚠️. ChatGPT may also show a marker when a deletion, process termination, browser sign-in handoff or disconnect starts. The session log keeps detailed stage events up to its existing event limit.
 
 Clone or download the repository into a dedicated folder, stop any running Private Desktop instance in that folder, and double-click [Setup-Private-Desktop.cmd](Setup-Private-Desktop.cmd), or run from PowerShell 7 as a non-elevated user:
 

@@ -47,8 +47,10 @@ export function clientOptions(app: Bridge, id: string, key: string) {
 
 type Options = ReturnType<typeof clientOptions>;
 
-export function doctor(config: Options) {
-  return runWithAbortableTimeout(signal => new Promise<void>((resolve, reject) => {
+export function doctor(config: Options, stop?: AbortSignal) {
+  return runWithAbortableTimeout(deadline => new Promise<void>((resolve, reject) => {
+    const signal = stop ? AbortSignal.any([stop, deadline]) : deadline;
+    signal.throwIfAborted();
     const child = spawn(config.exe, ["doctor", ...config.args, "--explain"], {
       env: config.env, stdio: "ignore", windowsHide: true, signal
     });
@@ -63,10 +65,13 @@ export function runClient(config: Options, healthFile: string) {
   });
 }
 
-export async function ready(healthFile: string) {
-  return runWithAbortableTimeout(async signal => {
+export async function ready(healthFile: string, stop?: AbortSignal) {
+  return runWithAbortableTimeout(async deadline => {
+    const signal = stop ? AbortSignal.any([stop, deadline]) : deadline;
+    signal.throwIfAborted();
     const url = (await readFile(healthFile, {encoding: "utf8", signal})).trim();
-    if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(url)) return false;
+    const port = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(url)?.[1];
+    if (!port || Number(port) > 65535) return false;
     const r = await fetch(url + "/readyz", { signal, redirect: "error" });
     await r.body?.cancel();
     return r.ok;

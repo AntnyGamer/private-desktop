@@ -63,13 +63,16 @@ function Acquire-Launcher {
 function Release-Launcher {
     if ($script:locked) { $mutex.ReleaseMutex(); $script:locked = $false }
 }
+function Active-Task($task) {
+    return [bool]($task -and $task.State -in @('Running','Queued'))
+}
 function Stop-Connection {
     $t = Get-OwnTask
-    if ($t -and $t.State -eq 'Running') {
+    if (Active-Task $t) {
         Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
         $until = [DateTime]::UtcNow.AddSeconds(15)
-        do { Start-Sleep -Milliseconds 250; $t = Get-OwnTask } while ($t -and $t.State -eq 'Running' -and [DateTime]::UtcNow -lt $until)
-        if ($t -and $t.State -eq 'Running') { Fail 'The connection task is still running.' }
+        do { Start-Sleep -Milliseconds 250; $t = Get-OwnTask } while ((Active-Task $t) -and [DateTime]::UtcNow -lt $until)
+        if (Active-Task $t) { Fail 'The connection task is still running.' }
     }
     $until = [DateTime]::UtcNow.AddSeconds(5)
     do {
@@ -79,13 +82,21 @@ function Stop-Connection {
     Wait-Helpers
 }
 function Start-Connection {
-    if (-not [IO.File]::Exists($profilePath)) { Fail 'Save a connection profile before connecting.' }
     Acquire-Launcher
     $t = Get-OwnTask
+    if (Active-Task $t) { Release-Launcher; return }
+    $p = Read-Profile
+    if (-not $p) { Fail 'Save a connection profile before connecting.' }
+    $p.key = $null
+    if (-not [IO.File]::Exists($idPath) -or [IO.File]::ReadAllText($idPath).Trim() -cne $p.tunnel) {
+        Fail 'The tunnel ID changed. Save the correct profile before connecting.'
+    }
     if (-not $t) { Register-Connection $false; $t = Get-OwnTask }
+    if (-not $t) { Fail 'Windows could not register the connection task.' }
     if ($t.State -eq 'Disabled') { Fail 'The Windows task is disabled. Enable it in Task Scheduler.' }
     Release-Launcher
     Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+    $script:started = $true
 }
 function Read-Profile {
     if (-not [IO.File]::Exists($profilePath)) { return $null }
@@ -93,6 +104,7 @@ function Read-Profile {
         $secure = [IO.File]::ReadAllText($profilePath).Trim() | ConvertTo-SecureString
         try { $p = ([Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json -ErrorAction Stop) } finally { $secure.Dispose() }
         if ($p.version -ne 1 -or $p.mode -cnotin @('review','routine') -or $p.tunnel -cnotmatch '^tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}$' -or [string]::IsNullOrWhiteSpace($p.key)) { throw 'Invalid profile.' }
+        if ($p.key -match '\s|^sk-admin-') { throw 'Invalid runtime key.' }
         return $p
     } catch { Fail 'The saved profile could not be opened. Enter a new runtime key to replace it.' }
 }
@@ -107,40 +119,88 @@ function Write-Atomic([string]$path, [string]$value) {
         } else { [IO.File]::Move($temp,$path) }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
+function Test-LocalReady([string]$session) {
+    # Each restart uses a new endpoint. Never fall back to an older attempt.
+    try {
+        $file = Get-ChildItem -LiteralPath $session -File -Filter 'health-*.url' |
+            Where-Object Name -CMatch '^health-[1-9][0-9]{0,8}\.url$' |
+            Sort-Object { [int]$_.BaseName.Substring(7) } -Descending | Select-Object -First 1
+        if (-not $file -or $file.Length -gt 128 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $address = [IO.File]::ReadAllText($file.FullName).Trim()
+        if ($address -cnotmatch '^http://127\.0\.0\.1:([1-9][0-9]{0,4})$' -or [int]$Matches[1] -gt 65535) { return $false }
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $handler.UseProxy = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        try {
+            $client.Timeout = [TimeSpan]::FromMilliseconds(1500)
+            $reply = $client.GetAsync("$address/readyz",[Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try { return $reply.IsSuccessStatusCode } finally { $reply.Dispose() }
+        } finally { $client.Dispose() }
+    } catch { return $false }
+}
+function Get-AutoConnect {
+    try {
+        $file = [IO.FileInfo]::new($preferencePath)
+        return $file.Exists -and $file.Length -eq 2 -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($preferencePath) -ceq 'on'
+    } catch { return $false }
+}
 function Status {
     $t = Get-OwnTask
     $saved = [IO.File]::Exists($profilePath)
     $mode = ''
-    if ($saved) { try { $p = Read-Profile; $mode = [string]$p.mode; $p.key = $null } catch { $mode = 'unavailable' } }
+    $profileId = ''
+    if ($saved) { try { $p = Read-Profile; $mode = [string]$p.mode; $profileId = $p.tunnel; $p.key = $null } catch { $mode = 'unavailable' } }
     $id = if ([IO.File]::Exists($idPath)) { [IO.File]::ReadAllText($idPath).Trim() } else { '' }
     if ($id -cnotmatch '^tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}$') { $id = '' }
     try { $available = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $available = $true }
     if ($available) { $mutex.ReleaseMutex() }
     $running = -not $available
-    $taskRunning = $t -and $t.State -eq 'Running'
-    $remaining = (-not $running -and -not $taskRunning -and @(Remaining-Helpers).Count -gt 0)
-    $state = if ($taskRunning) { 'Starting / running' } elseif ($running) { 'Manual connection running' } elseif ($remaining) { 'Previous host still running' } else { 'Disconnected' }
-    $detail = if ($taskRunning) { 'Waiting for local tunnel status.' } elseif ($running -or $remaining) { 'Close the original launcher to disconnect.' } else { 'Connect when ready.' }
-    if ($taskRunning) {
-        $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\'
-        $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
-        if ($session -and $session.CreationTimeUtc -ge $info.LastRunTime.ToUniversalTime().AddSeconds(-2)) {
+    $taskRunning = Active-Task $t
+    $helpers = @(Remaining-Helpers)
+    $remaining = $helpers.Count -gt 0
+    $ready = $failed = $false
+    $valid = $saved -and $id -and $profileId -ceq $id
+    $state = if ($taskRunning) { 'Connecting…' } elseif ($running) { 'Manual connection running' } elseif ($remaining) { 'Previous host still running' } else { 'Disconnected' }
+    $detail = if ($taskRunning) { 'Waiting for the local tunnel.' }
+        elseif ($running -or $remaining) { 'Close the original launcher to disconnect.' }
+        elseif (-not $saved) { 'Save a profile below to connect.' }
+        elseif ($mode -eq 'unavailable') { 'The saved profile could not be opened. Enter a new runtime key.' }
+        elseif (-not $valid) { 'The tunnel ID changed. Save the correct profile before connecting.' }
+        else { 'Connect with your saved profile. This window closes when the tunnel is ready.' }
+    if ($taskRunning -and $t.State -eq 'Running' -and $running -and $helpers.Count -eq 1) {
+        # A log entry can outlive a connection or be stale after the log fills.
+        # Use only a session created by this run, and verify its live health.
+        $since = $helpers[0].StartTime.ToUniversalTime()
+        $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.CreationTimeUtc -ge $since -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+        if ($session) {
+            $ready = Test-LocalReady $session.FullName
             $log = Join-Path $session.FullName 'events.log'
-            if ([IO.File]::Exists($log)) {
-                $last = Select-String -LiteralPath $log -Pattern '^[^ ]+ (tunnel\.(?:ready|waiting|still_waiting|exited|reconnecting|restart_limit|readiness_timeout|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(?:\s|$)' | Select-Object -Last 1
-                if ($last) {
-                    $event = $last.Matches[0].Groups[1].Value
-                    if ($event -eq 'tunnel.ready') { $state = 'Tunnel ready'; $detail = 'Local tunnel reports ready. Check ChatGPT with a tool call.' }
-                    elseif ($event -in @('doctor.failed','tunnel.restart_limit','tunnel.integrity_failed','tunnel.stop_timeout','bridge.stopped')) { $state = 'Connection interrupted'; $detail = 'Check the key, tunnel association and installation.' }
-                    else { $state = 'Connecting / retrying'; $detail = 'Check your network and runtime key if this persists.' }
-                }
+            if ($ready) {
+                $state = 'Tunnel ready'; $detail = 'You can close this window and stay connected.'
+            } elseif ([IO.File]::Exists($log)) {
+                $events = Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue
+                $failed = [bool]($events -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
+                if ($failed) { $state = 'Connection interrupted'; $detail = 'Check the key, tunnel association and installation.' }
+                else { $detail = 'Waiting for the tunnel. If this continues, check your network and runtime key.' }
             }
         }
     }
-    return @{saved=$saved;mode=$mode;tunnel=$id;running=([bool]($running -or $taskRunning -or $remaining));managed=([bool]$taskRunning);startup=([bool]($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1));state=$state;detail=$detail;version=([IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFrom-Json).version;settings=[IO.File]::ReadAllText($settingsPath)}
+    return @{
+        saved=$saved; valid=$valid; mode=$mode; tunnel=$id
+        running=($running -or $taskRunning -or $remaining); managed=$taskRunning
+        ready=$ready; failed=$failed; started=$script:started; autoConnect=(Get-AutoConnect)
+        startup=($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1)
+        state=$state; detail=$detail
+        version=([IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFrom-Json).version
+        settings=[IO.File]::ReadAllText($settingsPath)
+    }
 }
 $mutex = $null
 $script:locked = $false
+$script:started = $false
 $result = $null
 try {
     if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Fail 'Open Private Desktop as your normal, non-elevated Windows user.' }
@@ -163,15 +223,21 @@ try {
         $root = [IO.Path]::GetFullPath([string]$request.root).TrimEnd('\')
         if (-not (IsInstallation $root)) { Fail 'Select the existing Private Desktop installation folder.' }
         $runtime = Join-Path $root '.runtime'
+        $preferencePath = Join-Path $runtime ('connect-on-open-' + $identity.User.Value + '.txt')
         $profilePath = Join-Path $runtime 'connection-profile.dpapi'
         $idPath = Join-Path $runtime 'tunnel.id'
         $settingsPath = Join-Path $root 'settings.json'
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant())))
         $mutex = [Threading.Mutex]::new($false,"Local\PrivatePC-$hash")
-        $t = Get-OwnTask
+        if ($request.action -ne 'status') { $t = Get-OwnTask }
         switch ($request.action) {
             'status' {}
-            'start' { if (-not ($t -and $t.State -eq 'Running')) { Start-Connection } }
+            'start' { if (-not (Active-Task $t)) { Start-Connection } }
+            'autoConnect' {
+                if ($request.enabled -isnot [bool]) { Fail 'Choose whether to connect on open.' }
+                $preference = if ($request.enabled) { 'on' } else { 'off' }
+                Write-Atomic $preferencePath $preference
+            }
             'stop' { Stop-Connection; Release-Launcher }
             'startup' {
                 Acquire-Launcher
@@ -196,13 +262,17 @@ try {
                     $key = [string]$old.key
                     $old.key = $null
                 }
-                if ($key.Length -lt 20 -or $key.Length -gt 3000 -or $key -match '\s') { Fail 'Enter a runtime key without spaces or line breaks.' }
+                if ($key.Length -lt 20 -or $key.Length -gt 3000 -or $key -match '\s|^sk-admin-') { Fail 'Enter a restricted runtime key without spaces or line breaks.' }
                 $profile = @{version=1;mode=$mode;tunnel=$id;key=$key}
                 try {
                     $secure = ConvertTo-SecureString -String ($profile | ConvertTo-Json -Compress) -AsPlainText -Force
                     try { $cipher = $secure | ConvertFrom-SecureString } finally { $secure.Dispose() }
                 } finally { $profile.key = $null; $key = $null }
-                if ($request.reconnect -eq $true) { Stop-Connection } else { Acquire-Launcher }
+                if ($request.reconnect -eq $true -and $request.replaceRunning -eq $true) { Stop-Connection }
+                else {
+                    Acquire-Launcher
+                    if (Active-Task (Get-OwnTask)) { Fail 'A connection started while you were editing. Refresh before saving.' }
+                }
                 $previousId = if ([IO.File]::Exists($idPath)) { [IO.File]::ReadAllText($idPath) } else { $null }
                 $idChanged = $null -eq $previousId -or $previousId.Trim() -cne $id
                 if ($idChanged) { Write-Atomic $idPath $id }

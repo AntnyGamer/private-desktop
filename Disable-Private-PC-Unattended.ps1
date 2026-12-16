@@ -9,4 +9,6 @@ if($task){Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue;U
 if(Test-Path -LiteralPath $keyPath -PathType Leaf){Remove-Item -LiteralPath $keyPath}
 $profilePath=Join-Path $PSScriptRoot '.runtime\connection-profile.dpapi'
 if(Test-Path -LiteralPath $profilePath -PathType Leaf){Remove-Item -LiteralPath $profilePath}
-Write-Host 'Startup and saved key removed. Revoke the dedicated key in Platform if no longer needed.'
+$preferencePath=Join-Path $PSScriptRoot ('.runtime\connect-on-open-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + '.txt')
+if(Test-Path -LiteralPath $preferencePath -PathType Leaf){Remove-Item -LiteralPath $preferencePath}
+Write-Host 'Startup, connect on open and saved key removed. Revoke the dedicated key in Platform if no longer needed.'

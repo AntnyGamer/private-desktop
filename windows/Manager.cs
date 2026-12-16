@@ -26,15 +26,19 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox();
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
     private readonly Label profileState = new Label(), startupState = new Label();
     private readonly TabControl tabs = new TabControl();
-    private readonly Button connect, disconnect, startup, saveProfile, saveReconnect, saveSettings, saveAdvanced;
+    private readonly Button connect, disconnect, refresh, startup, saveProfile, saveReconnect, saveSettings, saveAdvanced;
     private readonly List<Button> actionButtons = new List<Button>();
-    private readonly Timer timer = new Timer { Interval = 12000 };
-    private string root, original;
-    private bool running, managed, autoStart, saved, busy, dirty, updating;
+    private const int NormalPoll = 12000, ConnectingPoll = 1000;
+    private readonly Timer timer = new Timer { Interval = NormalPoll };
+    private readonly Stopwatch connecting = new Stopwatch();
+    private string root, original, savedTunnel;
+    private int savedMode, revision;
+    private bool running, managed, autoStart, valid, busy, dirty, updating, refreshing, confirming, statusUnavailable;
     private Dictionary<string, object> settings;
 
     private static string Resource(string name)
@@ -224,7 +228,7 @@ internal sealed class PrivateDesktopManager : Form
     {
         Text = "Private Desktop"; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10); ForeColor = Ink; BackColor = Background;
-        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(800, 665); MinimumSize = new Size(720, 560);
+        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(800, 700); MinimumSize = new Size(720, 560);
         StartPosition = FormStartPosition.CenterScreen;
         var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 86, ColumnCount = 2, RowCount = 2, Padding = new Padding(22, 12, 22, 10), BackColor = Background };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -237,22 +241,37 @@ internal sealed class PrivateDesktopManager : Form
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
         var connection = Page(tabs, "Connection");
         SetLabel(state, "Loading connection…", 17); Add(connection, state);
-        detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0); Add(connection, detail);
-        connect = ButtonOf("Connect", async () => await Run("start"), true);
+        detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0);
+        detail.Margin = new Padding(3, 2, 3, 12); Add(connection, detail);
+        connect = ButtonOf("Connect", async () => {
+            if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
+            await Run("start");
+        }, true);
         disconnect = ButtonOf("Disconnect", async () => { if (Confirm("Disconnect and stop active Private Desktop work?")) await Run("stop"); });
-        startup = ButtonOf("Enable startup", async () => {
+        startup = ButtonOf("Enable Windows startup", async () => {
             if (autoStart || Confirm("Allow this reviewed connection to start when you sign in to Windows?")) { var r = Request("startup"); r["enabled"] = !autoStart; await Execute(r, false); }
         });
-        Add(connection, Row(connect, disconnect, ButtonOf("Refresh", async () => await RefreshStatus(false)), startup));
+        refresh = ButtonOf("Refresh", async () => {
+            if (string.IsNullOrEmpty(root)) await Initialize(false);
+            else await RefreshStatus(false);
+        });
+        Add(connection, Row(connect, disconnect, refresh, startup));
+        Check(connectOnOpen, "Connect when I open Private Desktop");
+        connectOnOpen.AutoCheck = false;
+        connectOnOpen.Click += async delegate {
+            var request = Request("autoConnect");
+            request["enabled"] = !connectOnOpen.Checked;
+            await Execute(request, false);
+        };
+        Add(connection, connectOnOpen);
         profileState.AutoSize = startupState.AutoSize = true;
         profileState.ForeColor = startupState.ForeColor = Muted;
         profileState.Margin = startupState.Margin = new Padding(0, 3, 8, 6);
         Add(connection, Row(profileState, startupState));
-        Add(connection, LabelOf("Connection profile", true));
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(connection, "Tunnel ID", tunnel);
         Field(connection, "New API key", key);
-        Add(connection, LabelOf("Leave blank to keep the saved key. Keys are encrypted for your Windows account and never displayed."));
+        Add(connection, LabelOf("Leave blank to keep your saved key. Windows encrypts it for your account."));
         mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Routine — ordinary authorized actions", "Review — individual approvals"});
         mode.SelectedIndex = 1; Field(connection, "Approval mode", mode);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
@@ -260,7 +279,7 @@ internal sealed class PrivateDesktopManager : Form
         Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
 
         var general = Page(tabs, "Settings");
-        Add(general, LabelOf("Disconnect before saving settings; reconnect to apply changes."));
+        Add(general, LabelOf("Disconnect before saving settings. Reconnect to apply changes."));
         LineBox(workspace); LineBox(drives); Field(general, "Default workspace", workspace);
         Add(general, Row(ButtonOf("Browse workspace", () => {
             using (var dialog = new FolderBrowserDialog { Description = "Choose a dedicated local workspace", ShowNewFolderButton = true }) {
@@ -288,16 +307,25 @@ internal sealed class PrivateDesktopManager : Form
         foreach (CheckBox b in new[]{writable, review, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
         Controls.Add(tabs); Controls.Add(notice); Controls.Add(header);
-        timer.Tick += async delegate { if (!busy && !IsDisposed) await RefreshStatus(false); };
-        Shown += async delegate { await Initialize(); };
+        timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
+        Shown += async delegate { await Initialize(true); };
         FormClosing += delegate(object sender, FormClosingEventArgs args) {
             if (busy) { args.Cancel = true; return; }
-            if ((dirty || key.TextLength > 0) && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
-            key.Clear(); timer.Stop();
+            if (HasEdits() && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
+            revision++; key.Clear(); timer.Stop();
         };
+        FormClosed += delegate { timer.Dispose(); };
         UpdateButtons();
     }
-    private bool Confirm(string text) { return MessageBox.Show(this, text, "Private Desktop", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
+    private bool ProfileEdited() {
+        return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text != savedTunnel || mode.SelectedIndex != savedMode));
+    }
+    private bool HasEdits() { return dirty || ProfileEdited(); }
+    private bool Confirm(string text) {
+        confirming = true;
+        try { return MessageBox.Show(this, text, "Private Desktop", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
+        finally { confirming = false; }
+    }
     private void Open(string url) { try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { ShowError("Could not open your browser."); } }
     private void SetDrives(bool removable)
     {
@@ -329,68 +357,144 @@ internal sealed class PrivateDesktopManager : Form
             settings = cfg; original = json; dirty = false;
         } finally { updating = false; }
     }
-    private void ApplyStatus(Dictionary<string,object> data, bool reload)
+    private void ApplyStatus(Dictionary<string,object> data, bool reload, bool loadProfile = false)
     {
-        running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); saved = Flag(data,"saved");
+        if (statusUnavailable) { statusUnavailable = false; notice.Text = ""; notice.ForeColor = Muted; }
+        running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); valid = Flag(data,"valid");
+        connectOnOpen.Checked = Flag(data,"autoConnect");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
-        state.ForeColor = state.Text == "Tunnel ready" ? Color.FromArgb(22,112,75) : state.Text == "Connection interrupted" ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
-        version.Text = "Server " + TextValue(data,"version"); profileState.Text = saved ? "Profile saved" : "No saved profile";
-        startupState.Text = autoStart ? "  •  Windows startup enabled" : "  •  Windows startup disabled";
-        if (reload) {
-            tunnel.Text = TextValue(data,"tunnel");
-            mode.SelectedIndex = TextValue(data,"mode") == "routine" ? 0 : 1;
-            LoadSettings(TextValue(data,"settings"));
+        state.ForeColor = Flag(data,"ready") ? Color.FromArgb(22,112,75) : Flag(data,"failed") ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
+        version.Text = "Version " + TextValue(data,"version");
+        profileState.Text = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
+        startupState.Text = autoStart ? "  •  Connects at Windows sign-in" : "  •  Windows startup off";
+        if (loadProfile) {
+            savedTunnel = tunnel.Text = TextValue(data,"tunnel");
+            savedMode = mode.SelectedIndex = TextValue(data,"mode") == "routine" ? 0 : 1;
+        }
+        if (reload) LoadSettings(TextValue(data,"settings"));
+    }
+    private void EndWait()
+    {
+        connecting.Reset();
+        timer.Interval = NormalPoll;
+    }
+    // Only the window that initiated a new connection should close. Reopening
+    // the manager while connected always leaves Disconnect and settings available.
+    private void CheckConnection(Dictionary<string,object> data)
+    {
+        if (Flag(data,"started")) {
+            connecting.Restart();
+            timer.Interval = ConnectingPoll;
+        }
+        if (!connecting.IsRunning) return;
+        if (Flag(data,"failed") || (!managed && connecting.Elapsed.TotalSeconds >= 8)) {
+            EndWait();
+            ShowError("The connection stopped. Check your network and saved profile, then try again.");
+        } else if (connecting.Elapsed.TotalSeconds >= 60) {
+            EndWait();
+            ShowError("The tunnel took longer than expected. This window will stay open while you check its status.");
+        } else if (managed && Flag(data,"ready")) {
+            EndWait();
+            if (!HasEdits()) { Close(); return; }
+            notice.Text = "Connected. This window stayed open because you have unsaved changes.";
+        } else {
+            if (!managed) { state.Text = "Connecting…"; detail.Text = "Waiting for Windows to start the connection."; }
+            notice.Text = "This window will close when the tunnel is ready.";
+            notice.ForeColor = Muted;
         }
     }
     private void UpdateButtons()
     {
-        bool ready = !busy && !string.IsNullOrEmpty(root);
+        bool loaded = !string.IsNullOrEmpty(root);
+        bool ready = !busy && loaded && !statusUnavailable;
         foreach (var button in actionButtons) button.Enabled = ready;
-        connect.Enabled = ready && saved && !running; disconnect.Enabled = ready && managed;
-        startup.Enabled = ready && !running && (autoStart || saved); startup.Text = autoStart ? "Disable startup" : "Enable startup"; startup.AccessibleName = startup.Text;
-        saveProfile.Enabled = ready && !running; saveReconnect.Enabled = ready && (!running || managed);
-        saveSettings.Enabled = saveAdvanced.Enabled = ready && !running && settings != null;
-        // Disable actual actions while busy without graying the whole interface.
-        tabs.Enabled = !string.IsNullOrEmpty(root);
+        refresh.Text = loaded ? "Refresh" : "Try again";
+        refresh.AccessibleName = refresh.Text;
+        refresh.Enabled = !busy && !refreshing;
+        bool idle = ready && !connecting.IsRunning && !running;
+        connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
+        startup.Enabled = idle && (autoStart || valid); startup.Text = autoStart ? "Disable Windows startup" : "Enable Windows startup"; startup.AccessibleName = startup.Text;
+        saveProfile.Enabled = idle; saveReconnect.Enabled = idle || (ready && managed && !connecting.IsRunning);
+        saveSettings.Enabled = saveAdvanced.Enabled = idle && settings != null;
+        tabs.Enabled = !busy;
+        tabs.TabPages[1].Enabled = tabs.TabPages[2].Enabled = loaded;
+        tunnel.Enabled = key.Enabled = mode.Enabled = loaded;
+        connectOnOpen.Enabled = ready;
         UseWaitCursor = busy;
     }
     private void ShowError(string message)
     {
         notice.Text = message; notice.ForeColor = Color.FromArgb(160,40,40);
     }
-    private async Task Initialize()
+    private async Task Initialize(bool onLaunch)
     {
+        bool skipAutoConnect = !onLaunch || (ModifierKeys & Keys.Shift) != 0;
         busy = true; UpdateButtons();
+        state.Text = "Loading connection…"; detail.Text = ""; notice.Text = "";
         try {
             root = Path.GetDirectoryName(Application.ExecutablePath);
             var found = await Call(Request("discover"));
             root = TextValue(found,"root");
             if (string.IsNullOrEmpty(root)) {
                 using (var picker = new FolderBrowserDialog { Description = "Select your existing Private Desktop installation", ShowNewFolderButton = false }) {
-                    if (picker.ShowDialog(this) != DialogResult.OK) { root = ""; ShowError("Reopen the app and select your installation."); return; }
+                    if (picker.ShowDialog(this) != DialogResult.OK) { root = ""; state.Text = "No installation selected"; ShowError("Choose Try again to select your installation."); return; }
                     root = picker.SelectedPath;
                 }
             }
-            ApplyStatus(await Call(Request("status")), true);
-            notice.Text = "Local installation loaded."; notice.ForeColor = Muted; timer.Start();
-        } catch (Exception ex) { root = ""; ShowError(ex.Message); }
+            ApplyStatus(await Call(Request("status")), true, true);
+            notice.Text = skipAutoConnect && connectOnOpen.Checked ? "Skipped automatic connection for this launch." : "";
+            notice.ForeColor = Muted; timer.Start();
+        } catch (Exception ex) { root = ""; state.Text = "Status unavailable"; detail.Text = "Choose Try again to reload the connection manager."; ShowError(ex.Message); return; }
         finally { busy = false; UpdateButtons(); }
+        if (!skipAutoConnect && connectOnOpen.Checked && valid && !running) await Run("start");
     }
     private async Task RefreshStatus(bool reload)
     {
-        if (busy || string.IsNullOrEmpty(root)) return;
-        busy = true;
-        try { ApplyStatus(await Call(Request("status")), reload); }
-        catch (Exception ex) { state.Text = "Status unavailable"; ShowError(ex.Message); }
-        finally { busy = false; UpdateButtons(); }
+        if (busy || (refreshing && !reload) || string.IsNullOrEmpty(root)) return;
+        // Passive polling must not swallow a click or overwrite a newer action.
+        int current = revision;
+        if (reload) { busy = true; current = ++revision; UpdateButtons(); }
+        else { refreshing = true; refresh.Enabled = false; }
+        try {
+            var data = await Call(Request("status"));
+            if (IsDisposed || current != revision || confirming) return;
+            ApplyStatus(data, reload);
+            if (!reload) CheckConnection(data);
+        } catch (Exception ex) {
+            if (IsDisposed || current != revision) return;
+            // A missed poll says nothing about whether the launcher succeeded.
+            // Retry the status check only, never the operation that started it.
+            statusUnavailable = true;
+            if (connecting.Elapsed.TotalSeconds >= 60) EndWait();
+            state.Text = "Status unavailable"; state.ForeColor = Ink;
+            detail.Text = connecting.IsRunning ? "Checking again shortly. The connection may still be starting."
+                : "Status will refresh automatically. You can also choose Refresh.";
+            ShowError(ex.Message);
+        } finally {
+            if (reload) busy = false; else refreshing = false;
+            if (!IsDisposed) UpdateButtons();
+        }
     }
     private async Task Execute(Dictionary<string, object> request, bool reload)
     {
         if (busy) return;
-        busy = true; UpdateButtons(); notice.Text = "Applying…"; notice.ForeColor = Muted;
-        try { ApplyStatus(await Call(request), reload); notice.Text = "Done."; }
-        catch (Exception ex) { ShowError(ex.Message); }
+        string action = TextValue(request,"action");
+        revision++;
+        if (action == "stop") EndWait();
+        busy = true; UpdateButtons();
+        notice.Text = action == "start" ? "Connecting…" : action == "stop" ? "Disconnecting…" : "Saving…";
+        notice.ForeColor = Muted;
+        Dictionary<string,object> data;
+        try {
+            data = await Call(request);
+            ApplyStatus(data, reload, action == "saveProfile");
+            notice.Text = action == "autoConnect" ? (connectOnOpen.Checked ? "Private Desktop will connect the next time you open it." : "Connect on open is off.")
+                : action == "stop" ? "Disconnected." : action == "start" ? "" : "Changes saved.";
+        }
+        catch (Exception ex) { ShowError(ex.Message); return; }
         finally { busy = false; UpdateButtons(); }
+        CheckConnection(data);
+        if (!IsDisposed) UpdateButtons();
     }
     private async Task Run(string operation) { await Execute(Request(operation),false); }
     private async Task SaveProfile(bool reconnect)
@@ -398,6 +502,7 @@ internal sealed class PrivateDesktopManager : Form
         if (running && !Confirm("Disconnect the current connection, save the new profile and start it again? Active work will stop.")) return;
         if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits ordinary authorized file reads and edits without repeated local approval. Sensitive operations remain reviewed. Continue?")) return;
         var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 0 ? "routine" : "review"; r["reconnect"] = reconnect;
+        r["replaceRunning"] = reconnect && managed;
         key.Clear(); await Execute(r,false);
     }
     private async Task ReloadSettings()
