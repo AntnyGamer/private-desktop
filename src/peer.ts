@@ -48,8 +48,8 @@ export async function peerRequest(device:string,request:object,signal:AbortSigna
   if(!Array.isArray(content))reject("Invalid peer response.");
   const texts=content.filter((v:any)=>v.type==="text"&&typeof v.text==="string").map((v:any)=>v.text);
   const images=content.filter((v:any)=>v.type==="image");
-  if(images.length===1 && images[0].mimeType==="image/jpeg" && typeof images[0].data==="string" && images[0].data.length<=120000)
-    return new ImageResult({device:peer.id,output:texts,peerMeta:result.result?._meta},images[0].data);
+  if(images.length===1 && ["image/jpeg","image/png"].includes(images[0].mimeType) && typeof images[0].data==="string" && images[0].data.length<=120000)
+    return new ImageResult({device:peer.id,output:texts,peerMeta:result.result?._meta},images[0].data,images[0].mimeType);
   if(images.length)reject("Unsupported peer image result.");
   return {device:peer.id,output:texts,peerMeta:result.result?._meta};
 }

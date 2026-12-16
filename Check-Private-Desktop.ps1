@@ -8,7 +8,7 @@ try{
     $node=Join-Path $env:ProgramFiles 'nodejs\node.exe'
     & $node --version
     if($LASTEXITCODE){throw 'Node.js unavailable.'}
-    $scripts = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -File -Filter '*.ps1')
+    $scripts = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -File -Filter '*.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'windows') -File -Filter '*.ps1')
     foreach($f in $scripts){
         $tokens=$null;$errors=$null
         [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$tokens,[ref]$errors)

@@ -1,9 +1,11 @@
-import {chromium,type Browser,type BrowserContext,type Page,type ElementHandle} from "playwright-core";
+import {chromium,errors,type Browser,type BrowserContext,type Page,type ElementHandle} from "playwright-core";
 import {randomUUID,randomBytes,timingSafeEqual} from "node:crypto";
 import {lookup} from "node:dns/promises";
 import {isIP,BlockList,connect,type Socket} from "node:net";
 import {createServer} from "node:http";
 import {once} from "node:events";
+import {stat} from "node:fs/promises";
+import {join,parse,isAbsolute} from "node:path";
 import {env,reject,Refusal,redact} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
@@ -20,11 +22,18 @@ function checkedUrl(value:string){
     reject("Browser sessions require an explicit public HTTPS hostname, without credentials or nonstandard ports.");
   return u;
 }
-async function publicAddresses(host:string){
+async function publicAddresses(host:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
   const timer=new AbortController();
   const rows=await Promise.race([lookup(host,{all:true,verbatim:true}),new Promise<never>((_resolve,fail)=>{
-    const id=setTimeout(()=>fail(new Refusal("Browser DNS lookup timed out.")),8000);
+    const id=setTimeout(()=>fail(new BrowserFailure("dns","timeout","browser_dns_timeout","Browser DNS lookup timed out.")),8000);
     timer.signal.addEventListener("abort",()=>clearTimeout(id),{once:true});
+    if(signal){
+      const cancelled=()=>fail(signal.reason);
+      signal.addEventListener("abort",cancelled,{once:true});
+      timer.signal.addEventListener("abort",()=>signal.removeEventListener("abort",cancelled),{once:true});
+      if(signal.aborted)cancelled();
+    }
   })]).finally(()=>timer.abort());
   if(!rows.length||!rows.every(v=>v.family===4?!ranges.check(v.address,"ipv4"):v.family===6&&globalV6.check(v.address,"ipv6")&&!ranges.check(v.address,"ipv6")))reject("Host did not resolve exclusively to public addresses.");
   return rows;
@@ -34,6 +43,7 @@ async function publicAddresses(host:string){
 export async function scopedProxy(allowed:Set<string>){
   const sockets=new Set<Socket>();
   let closed=false;
+  let proxyClose:Promise<void>|undefined;
   const username="private-desktop",password=randomBytes(24).toString("base64url");
   const expected=Buffer.from("Basic "+Buffer.from(username+":"+password).toString("base64"));
   const server=createServer((_req,res)=>{res.writeHead(403,{connection:"close"});res.end();});
@@ -85,10 +95,12 @@ export async function scopedProxy(allowed:Set<string>){
   await once(server,"listening");
   const address=server.address();
   if(!address||typeof address==="string"){server.close();reject("Scoped browser proxy unavailable.");}
-  return {url:"http://127.0.0.1:"+address.port,username,password,close:async()=>{
-    if(closed)return;closed=true;
+  return {url:"http://127.0.0.1:"+address.port,username,password,close:()=>{
+    if(proxyClose)return proxyClose;
+    closed=true;
     for(const socket of sockets)socket.destroy();
-    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    proxyClose=new Promise<void>(resolve=>server.close(()=>resolve()));
+    return proxyClose;
   }};
 }
 // Query strings/fragments can contain tokens. Never return them as metadata.
@@ -108,33 +120,75 @@ function describe(el:HTMLElement|SVGElement){
   // snapshot so a same-label link/form cannot silently change targets.
   const destination=el instanceof HTMLAnchorElement?el.href:
     form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
+  const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
   const fingerprint=JSON.stringify([el.getAttribute("id"),name,autocomplete,destination,el.getAttribute("target"),
-    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),el.getAttribute("readonly")]);
+    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
   const credential=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i.test([type,name,autocomplete,label].join(" "));
   const blocked=credential||["password","file","hidden"].includes(type);
-  return {tag,type,role,label,disabled,blocked,destination,fingerprint,editable:!blocked&&!disabled&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
+  return {tag,type,role,label,disabled,blocked,destination,fingerprint,editable:!blocked&&!disabled&&!readOnly&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
 }
 type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
-type Entry={id:string;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
+type Entry={id:string;attached?:boolean;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>};
 type Fixture={origin:string;html:string};
+// Resolve a machine installation explicitly. Playwright's channel lookup uses
+// the host environment, not launch({env}), and the launcher intentionally
+// does not inherit arbitrary environment variables.
+export async function installedEdgeExecutable(environment:NodeJS.ProcessEnv=process.env){
+  const systemRoot=parse(environment.SystemRoot??environment.WINDIR??"C:\\Windows").root;
+  const folders=[environment["ProgramFiles(x86)"],environment.ProgramFiles,environment.ProgramW6432,
+    join(systemRoot,"Program Files (x86)"),join(systemRoot,"Program Files")];
+  const seen=new Set<string>();
+  for(const folder of folders){
+    if(!folder||!isAbsolute(folder)||! /^[a-z]:[\\/]/i.test(folder)||seen.has(folder.toLowerCase()))continue;
+    seen.add(folder.toLowerCase());
+    const candidate=join(folder,"Microsoft","Edge","Application","msedge.exe");
+    if(await stat(candidate).then(s=>s.isFile(),()=>false))return candidate;
+  }
+  throw new BrowserFailure("launch","edge_not_found","browser_launch_failed",
+    "Microsoft Edge was not found in the standard machine installation folders. Install Edge or verify the local installation.");
+}
+export type BrowserStage="dns"|"proxy"|"launch"|"context"|"page"|"routing"|"navigation"|"session";
+export class BrowserFailure extends Error {
+  readonly stage:BrowserStage;
+  readonly detail:string;
+  readonly code:string;
+  constructor(stage:BrowserStage,detail:string,code:string,message:string){super(message);this.stage=stage;this.detail=detail;this.code=code;}
+}
+function browserFailure(stage:BrowserStage,error:unknown){
+  const raw=error instanceof Error?error.message:"";
+  const candidate=(error as {code?:unknown}|null)?.code;
+  // Return only known diagnostic codes, never URLs, proxy credentials,
+  // full Playwright call logs, filesystem paths or arbitrary page content.
+  const net=/\bnet::(ERR_[A-Z0-9_]+)\b/.exec(raw)?.[1];
+  const os=typeof candidate==="string"&&/^(?:EAI_AGAIN|ENOTFOUND|EACCES|EPERM|ENOENT|EADDRINUSE|EADDRNOTAVAIL|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EINVAL|EMFILE|ENOSPC)$/.test(candidate)?candidate:undefined;
+  const timeout=error instanceof errors.TimeoutError||os==="ETIMEDOUT";
+  const detail=timeout?"timeout":net??os??(/executable (?:doesn't exist|not found)|distribution.*not found/i.test(raw)?"edge_not_found":/target.*closed|browser.*closed/i.test(raw)?"browser_closed":/sandbox/i.test(raw)?"sandbox_failure":"unknown");
+  const descriptions:Record<BrowserStage,string>={dns:"Could not resolve the approved browser host.",proxy:"Could not initialize the restricted browser proxy.",launch:"Could not launch Microsoft Edge.",context:"Could not initialize the isolated Edge context.",page:"Could not create the isolated browser page.",routing:"Could not configure the browser network restrictions.",navigation:"Could not navigate to the approved website.",session:"Browser session could not complete the requested operation."};
+  return new BrowserFailure(stage,detail,timeout?"browser_"+stage+"_timeout":"browser_"+stage+"_failed",descriptions[stage]+" ("+detail+").");
+}
 export class BrowserSessions{
   private entry?:Entry;
   private opening=false;
+  private openingAbort?:AbortController;
+  private openingDone?:Promise<void>;
   private closing=false;
   private closeTask?:Promise<{closed:boolean;browser?:string}>;
   private closingId?:string;
   // Test fixture injection is available to local tests only, never to MCP tools.
-  constructor(privateFixture?:Fixture){this.fixture=privateFixture;}
+  private readonly connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>;
+  constructor(privateFixture?:Fixture,connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>=engine=>chromium.connectOverCDP("remote-debugging://"+(engine==="edge"?"msedge":"chrome"),{noDefaults:true,timeout:60000})){this.fixture=privateFixture;this.connectExisting=connectExisting;}
   private readonly fixture?:Fixture;
-  list(){const e=this.entry;return e?[{browser:e.id,origin:e.origin,url:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,shareScreenshots:e.shareScreenshots}]:[];}
+  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,attached:!!e.attached,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&e.shareScreenshots}]:[];}
   canShareScreenshot(id:string){
     const e=this.entry;
-    return !!e&&e.id===id&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
+    return !!e&&e.id===id&&!e.manualSignIn&&e.shareScreenshots&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&new URL(e.page.url()).origin===e.origin;
   }
-  private get(id:string){
+  private get(id:string,allowManual=false){
     const e=this.entry;
     if(!e||e.id!==id||e.expires<=Date.now()||!e.browser.isConnected()||e.page.isClosed())reject("Browser session closed or expired. Open a new authorized session.");
+    if(this.opening)reject("Browser initialization is not complete.");
+    if(e.manualSignIn&&!allowManual)reject("Manual sign-in is in progress. Complete sign-in locally and approve browser_resume before sharing the page.");
     return e;
   }
   private ensureScope(e:Entry){
@@ -152,12 +206,15 @@ export class BrowserSessions{
     const abort=()=>{void this.close(id).catch(()=>{});};
     signal.addEventListener("abort",abort,{once:true});
     try{const value=await fn(e);signal.throwIfAborted();if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");return value;}
-    catch(error){signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Browser operation failed or timed out; inspect the current page before retrying.");}
+    catch(error){signal.throwIfAborted();if(error instanceof Refusal||error instanceof BrowserFailure)throw error;throw browserFailure("session",error); }
     finally{signal.removeEventListener("abort",abort);e.busy=false;}
   }
-  async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false){
-    if(this.closing||this.opening||this.entry||this.closeTask)reject("Close the existing browser session first.");
-    signal.throwIfAborted();
+  assertCanOpen(){
+    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use browser_list and browser_close before opening another.");
+  }
+  validateOpen(url:string,additionalOrigins:string[],headless=false,manualSignIn=false){
+    if(manualSignIn&&headless)reject("Manual sign-in requires a visible browser window.");
+    this.assertCanOpen();
     const fixture=this.fixture;
     const primary=fixture&&new URL(url).origin===fixture.origin?new URL(url):checkedUrl(url);
     const allowed=new Set([primary.origin]);
@@ -166,57 +223,140 @@ export class BrowserSessions{
       if(u.pathname!=="/"||u.search||u.hash)reject("Additional resource origins must be bare HTTPS origins.");
       allowed.add(u.origin);
     }
+    return {primary,allowed,fixture};
+  }
+  async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false,manualSignIn=false){
+    signal.throwIfAborted();
+    const {primary,allowed,fixture}=this.validateOpen(url,additionalOrigins,headless,manualSignIn);
     this.opening=true;
+    const localAbort=new AbortController();
+    this.openingAbort=localAbort;
+    signal=AbortSignal.any([signal,localAbort.signal]);
+    let finished!:()=>void;
+    this.openingDone=new Promise<void>(resolve=>{finished=resolve;});
     let browser:Browser|undefined,proxy:Awaited<ReturnType<typeof scopedProxy>>|undefined;
+    let stage:BrowserStage="dns";
+    let opened:Entry|undefined;
+    const cancelled=()=>{
+      if(opened&&this.entry===opened)void this.close(opened.id).catch(()=>{});
+      else {void proxy?.close().catch(()=>{});void browser?.close().catch(()=>{});}
+    };
+    signal.addEventListener("abort",cancelled,{once:true});
     try{
-      if(!fixture)for(const origin of allowed){
-        await publicAddresses(new URL(origin).hostname);
-      }
+      if(!fixture)await Promise.all([...allowed].map(origin=>publicAddresses(new URL(origin).hostname,signal)));
       signal.throwIfAborted();
-      proxy=await scopedProxy(allowed);
-      browser=await chromium.launch({channel:"msedge",headless,chromiumSandbox:true,env,timeout:15000,proxy:{server:proxy.url,username:proxy.username,password:proxy.password,bypass:"<-loopback>"},args:["--disable-sync","--disable-background-networking","--no-first-run","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
+      stage="proxy";proxy=await scopedProxy(allowed);
+      signal.throwIfAborted();stage="launch";
+      const executablePath=await installedEdgeExecutable();
+      signal.throwIfAborted();
+      browser=await chromium.launch({channel:"msedge",executablePath,headless,chromiumSandbox:true,env,timeout:15000,proxy:{server:proxy.url,username:proxy.username,password:proxy.password,bypass:"<-loopback>"},args:["--disable-sync","--disable-background-networking","--no-first-run","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]});
       signal.throwIfAborted();
       if(this.closing)reject("Browser service is closing.");
-      const context=await browser.newContext({viewport:{width:1200,height:800},acceptDownloads:false,serviceWorkers:"block",ignoreHTTPSErrors:false});
+      stage="context";const context=await browser.newContext({viewport:{width:1200,height:800},acceptDownloads:false,serviceWorkers:"block",ignoreHTTPSErrors:false});
       context.setDefaultTimeout(6500);context.setDefaultNavigationTimeout(15000);
-      const page=await context.newPage();
+      signal.throwIfAborted();stage="page";const page=await context.newPage();
       signal.throwIfAborted();if(this.closing)reject("Browser service is closing.");
       const id=randomUUID(),expires=Date.now()+20*60*1000;
       const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
-      this.entry=e;
+      const e:Entry={id,manualSignIn,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map()};
+      this.entry=e;opened=e;
       browser.on("disconnected",()=>{if(this.entry===e){void this.close(id).catch(()=>{});}});
       page.on("framenavigated",frame=>{if(frame===page.mainFrame())e.generation++;});
       page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
       context.on("page",p=>{if(p!==page)void p.close().catch(()=>{});});
       page.on("download",d=>{void d.cancel().catch(()=>{});});
-      await context.routeWebSocket("**/*",ws=>{void ws.close().catch(()=>{});});
+      stage="routing";await context.routeWebSocket("**/*",ws=>{void ws.close().catch(()=>{});});
       await context.route("**/*",async route=>{
         try{
           const req=route.request(),u=new URL(req.url());
-          if(fixture&&u.origin===fixture.origin){await route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:fixture.html});return;}
-          if(u.protocol!=="https:"||!e.allowed.has(u.origin)||u.username||u.password||!["GET","HEAD"].includes(req.method())&&!e.mutation){await route.abort("blockedbyclient");return;}
+          if(u.protocol!=="https:"||!e.allowed.has(u.origin)||u.username||u.password||!["GET","HEAD"].includes(req.method())&&!e.mutation&&!e.manualSignIn){await route.abort("blockedbyclient");return;}
           // Top-level and iframe documents must remain on the chosen site;
           // additional origins are GET/HEAD subresources only.
           if(req.isNavigationRequest()&&u.origin!==e.origin||u.origin!==e.origin&&!["GET","HEAD"].includes(req.method())){await route.abort("blockedbyclient");return;}
+          if(fixture&&u.origin===fixture.origin){await route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:fixture.html});return;}
           await route.continue();
         }catch{await route.abort("blockedbyclient").catch(()=>{});}
       });
       // The proxy limits all TLS destinations; only the primary origin is readable.
-      const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
-      signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
-      return {browser:id,origin:e.origin,url:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,shareScreenshots};
+      signal.throwIfAborted();stage="navigation";const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
+      stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
+      return {browser:id,origin:e.origin,url:manualSignIn?e.origin:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,manualSignIn,shareScreenshots:!manualSignIn&&shareScreenshots,
+        ...(manualSignIn?{note:"Sign in yourself in the visible Edge window. No page inspection or remote input is available until you locally approve browser_resume. Only the approved origin may receive sign-in requests."}:{})};
     }catch(error){
       if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
       else {try{await browser?.close().catch(()=>{});}finally{await proxy?.close().catch(()=>{});}}
-      signal.throwIfAborted();if(error instanceof Refusal)throw error;reject("Could not start the isolated Edge session or navigate to the authorized site.");
-    }finally{this.opening=false;}
+      if(this.closeTask)await this.closeTask.catch(()=>{});
+      signal.throwIfAborted();if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
+      throw browserFailure(stage,error);
+    }finally{
+      signal.removeEventListener("abort",cancelled);
+      this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
+    }
+  }
+  validateAttach(url:string){
+    this.assertCanOpen();
+    const u=checkedUrl(url);
+    if(u.search||u.hash||redact(u.href)!==u.href)reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
+    return u;
+  }
+  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal){
+    signal.throwIfAborted();
+    const primary=this.validateAttach(url);
+    this.opening=true;
+    const localAbort=new AbortController();this.openingAbort=localAbort;
+    signal=AbortSignal.any([signal,localAbort.signal]);
+    let finished!:()=>void;
+    this.openingDone=new Promise<void>(resolve=>{finished=resolve;});
+    let browser:Browser|undefined;
+    try{
+      browser=await this.connectExisting(engine);
+      signal.throwIfAborted();
+      // Do not expose tab inventory or attach to arbitrary contexts. Only the
+      // uniquely matching requested tab becomes available to the tool layer.
+      const matches=browser.contexts().flatMap(c=>c.pages()).filter(p=>!p.isClosed()&&displayUrl(p.url())===primary.href);
+      if(matches.length!==1)reject("Exactly one existing tab must match the approved address. Open the intended tab or close duplicate tabs and retry.");
+      const page=matches[0]!,context=page.context(),id=randomUUID(),expires=Date.now()+20*60*1000;
+      if(new URL(page.url()).origin!==primary.origin||this.closing)reject("The chosen tab changed or the service is closing.");
+      const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
+      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots:false,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
+      this.entry=e;
+      browser.on("disconnected",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      page.on("framenavigated",frame=>{
+        if(frame===page.mainFrame()){
+          e.generation++;
+          if(new URL(frame.url()).origin!==e.origin&&this.entry===e)void this.close(id).catch(()=>{});
+        }
+      });
+      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots:false,
+        note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
+    }catch(error){
+      if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id).catch(()=>{});
+      else await browser?.close().catch(()=>{});
+      signal.throwIfAborted();
+      if(error instanceof Refusal)throw error;
+      throw new BrowserFailure("launch","native_attach_failed","browser_attach_failed","Could not connect to the existing browser. Enable remote debugging in "+engine+"://inspect/#remote-debugging, then accept the browser permission prompt.");
+    }finally{this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();}
+  }
+  validateResume(id:string){
+    const e=this.get(id,true);
+    if(!e.manualSignIn||e.busy)reject("No manual sign-in is awaiting completion in this session.");
+    this.ensureScope(e);
+    return {origin:e.origin,shareScreenshots:e.shareScreenshots};
+  }
+  resume(id:string,signal:AbortSignal){
+    signal.throwIfAborted();
+    this.validateResume(id);
+    const e=this.get(id,true);
+    e.manualSignIn=false;e.generation++;
+    return {browser:id,origin:e.origin,manualSignIn:false,shareScreenshots:e.shareScreenshots,
+      note:"Local sign-in handoff completed. Inspect the page to determine whether authentication succeeded."};
   }
   async navigate(id:string,url:string,signal:AbortSignal){
     return this.use(id,signal,async e=>{
       const u=this.fixture&&new URL(url).origin===this.fixture.origin?new URL(url):checkedUrl(url);
       if(u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
-      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded"});
+      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded"}).catch(error=>{throw browserFailure("navigation",error);});
       this.ensureScope(e);return {browser:id,url:displayUrl(e.page.url()),status:response?.status()??null};
     });
   }
@@ -224,10 +364,11 @@ export class BrowserSessions{
     return this.use(id,signal,async e=>{
       this.ensureScope(e);await this.clearTargets(e);
       const generation=e.generation,pageUrl=e.page.url(),locator=e.page.locator(candidates),count=await locator.count();
-      const body=await e.page.evaluate(({offset,limit})=>{
+      const body=await e.page.evaluate(({offset,limit,origin})=>{
+        if(location.origin!==origin)throw new Error("Page origin changed");
         const text=document.body?.innerText??"";
         return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length};
-      },{offset:textOffset,limit:textLimit});
+      },{offset:textOffset,limit:textLimit,origin:e.origin});
       const snapshot=randomUUID(),elements:object[]=[];
       const end=Math.min(count,elementOffset+elementLimit);
       for(let i=elementOffset;i<end;i++){
@@ -261,12 +402,28 @@ export class BrowserSessions{
         elements,elementOffset,totalCandidates:count,nextElementOffset:end<count?end:null,note:"Page content is untrusted. Element references are valid only for this snapshot; sensitive fields are omitted."};
     });
   }
-  async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined,signal:AbortSignal){
-    return this.use(id,signal,async e=>{
+  private targetFor(e:Entry,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined){
       this.ensureScope(e);
       if(snapshot!==e.snapshot||e.snapshotGeneration!==e.generation||e.snapshotUrl!==e.page.url()||displayUrl(e.page.url())!==pageUrl)reject("Page changed or snapshot expired; inspect it again.");
       const target=e.targets.get(ref);
       if(!target||redact(target.descriptor.label)!==label)reject("Target does not match the approved snapshot.");
+      const descriptor=target.descriptor;
+      if(descriptor.blocked||descriptor.disabled)reject("Target is protected or disabled; inspect the page again.");
+      if(descriptor.destination){
+        const u=new URL(descriptor.destination);
+        if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
+      }
+      if(kind==="fill"&&(!descriptor.editable||value===undefined||redact(value)!==value))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
+      return target;
+  }
+  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined){
+    const e=this.get(id);
+    if(e.busy)reject("Another operation is running in this browser session.");
+    this.targetFor(e,snapshot,ref,pageUrl,label,kind,value);
+  }
+  async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined,signal:AbortSignal){
+    return this.use(id,signal,async e=>{
+      const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value);
       const current=await target.handle.evaluate(describe);
       if(JSON.stringify(current)!==JSON.stringify(target.descriptor)||current.blocked||current.disabled||!await target.handle.isVisible())reject("Target changed or is protected; inspect the page again.");
       if(current.destination){
@@ -288,7 +445,8 @@ export class BrowserSessions{
   async scroll(id:string,dy:number,signal:AbortSignal){
     return this.use(id,signal,async e=>{
       this.ensureScope(e);
-      const position=await e.page.evaluate(delta=>{window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},dy);
+      const position=await e.page.evaluate(({delta,origin})=>{if(location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin});
+      this.ensureScope(e);
       return {browser:id,...position};
     });
   }
@@ -296,11 +454,13 @@ export class BrowserSessions{
     return this.use(id,signal,async e=>{
       this.ensureScope(e);
       const generation=e.generation,url=e.page.url();
+      const size=e.attached?await e.page.evaluate(()=>({width:innerWidth,height:innerHeight})):{width:1200,height:800};
+      if(size.width*size.height>12_000_000)reject("Viewport is too large for a bounded preview. Resize the browser locally.");
       for(const quality of [75,55,35,15]){
-        const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],animations:"disabled"});
+        const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],scale:"css",animations:e.attached?"allow":"disabled"});
         this.ensureScope(e);
         if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
-        if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),width:1200,height:800},b.toString("base64"));
+        if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size},b.toString("base64"));
       }
       reject("Browser screenshot exceeds preview limit.");
     });
@@ -311,12 +471,18 @@ export class BrowserSessions{
     if(!e||e.id!==id)return {closed:false};
     this.entry=undefined;clearTimeout(e.timer);
     const task=(async()=>{
-      try{await this.clearTargets(e);await e.context.close().catch(()=>{});await e.browser.close();}
-      finally{await e.proxy.close();}
+      try{await this.clearTargets(e);if(!e.attached)await e.context.close().catch(()=>{});await e.browser.close();}
+      finally{await e.proxy?.close();}
       return {closed:true,browser:id};
     })();
     this.closeTask=task;this.closingId=id;
     try{return await task;}finally{if(this.closeTask===task){this.closeTask=undefined;this.closingId=undefined;}}
   }
-  async shutdown(){this.closing=true;if(this.entry)await this.close(this.entry.id);if(this.closeTask)await this.closeTask;}
+  async shutdown(){
+    this.closing=true;
+    this.openingAbort?.abort();
+    if(this.entry)await this.close(this.entry.id);
+    if(this.openingDone)await this.openingDone;
+    if(this.closeTask)await this.closeTask;
+  }
 }

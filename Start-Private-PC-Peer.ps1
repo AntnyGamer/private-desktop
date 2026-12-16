@@ -10,8 +10,20 @@ $env:PRIVATE_PC_GRANT=if($grant -ceq 'TRUST'){'trusted'}else{'review'}
 $installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
 $mutex=[Threading.Mutex]::new($false,"Local\PrivatePC-$installHash")
 $acquired=$false
-try {try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
+$previousEncoding=[Console]::OutputEncoding
+try {
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
 if(-not $acquired){throw 'This installation already has a launcher running.'}
+$hostPath=Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe'
+$until=[DateTime]::UtcNow.AddSeconds(5)
+do {
+    $remaining=@(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    if($remaining.Count){Start-Sleep -Milliseconds 200}
+} while($remaining.Count -and [DateTime]::UtcNow -lt $until)
+if($remaining.Count){throw 'Previous Private Desktop helper is still running. Close its launcher before reconnecting.'}
+
 if($Unattended){$env:PRIVATE_PC_UNATTENDED='1'}else{Remove-Item Env:PRIVATE_PC_UNATTENDED -ErrorAction SilentlyContinue}
-& (Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe') peer;exit $LASTEXITCODE}
-finally {Remove-Item Env:PRIVATE_PC_GRANT,Env:PRIVATE_PC_UNATTENDED -ErrorAction SilentlyContinue;if($acquired){$mutex.ReleaseMutex()};$mutex.Dispose()}
+$launcherTicks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+& (Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe') peer ([string]$PID) ([string]$launcherTicks);exit $LASTEXITCODE}
+finally {try{[Console]::OutputEncoding=$previousEncoding}finally{Remove-Item Env:PRIVATE_PC_GRANT,Env:PRIVATE_PC_UNATTENDED -ErrorAction SilentlyContinue;if($acquired){$mutex.ReleaseMutex()};$mutex.Dispose()}}

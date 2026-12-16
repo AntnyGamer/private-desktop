@@ -1,28 +1,15 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import { z } from "zod";
+import { blocked, validateSettings } from "./settings-policy.ts";
 
 export const base = fileURLToPath(new URL("../", import.meta.url));
 export const helper = join(base, ".runtime", "PrivatePC-v2.exe");
-export const policy = z.strictObject({
-  root: z.string().min(1), ordinaryDrives:z.array(z.string().regex(/^[A-Z]$/)).max(26).default([]), additionalRoots:z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),z.string().min(1)).default({}), writable: z.boolean(),
-  shells: z.array(z.enum(["powershell","cmd","ssh"])),
-  blockedTerms: z.array(z.string().min(1)), sshHosts: z.array(z.string()),
-  sessionMinutes: z.int().min(1).max(30000), maxSessions: z.int().min(1).max(64),
-  outputKiB: z.int().min(16).max(65536), editMiB: z.int().min(1).max(64),
-  reviewOutput: z.boolean()
-}).parse(JSON.parse(readFileSync(join(base, "settings.json"), "utf8")));
-export const root = resolve(base, policy.root);
-const app = resolve(base).toLowerCase();
-if (!/^[a-z]:\\/i.test(root) || root.length < 4 || /[\r\n]/.test(root)
-  || !statSync(root).isDirectory() || realpathSync.native(root).toLowerCase() !== root.toLowerCase()
-  || (app + "\\").startsWith(root.toLowerCase() + "\\")
-  || (root.toLowerCase().startsWith(app + "\\") && root.toLowerCase() !== join(app, "workspace"))) {
-  throw new Error("Choose a dedicated local folder outside the installation or use Workspace.");
-}
+const {policy,root,roots}=validateSettings(base,JSON.parse(readFileSync(join(base,"settings.json"),"utf8")));
+export {policy,root};
+const app=resolve(base).toLowerCase();
 export const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
   USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMP: process.env.TMP,
   LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: join(process.env.USERPROFILE!, "AppData", "Roaming"),
@@ -30,6 +17,9 @@ export const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WIN
   ComSpec: "C:\\Windows\\System32\\cmd.exe", PATHEXT: ".COM;.EXE;.BAT;.CMD",
   PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\OpenSSH;C:\\Program Files\\PowerShell\\7;C:\\Program Files\\Git\\cmd;C:\\Program Files\\nodejs"
 };
+// Extra executable directories are chosen locally; never inherit the host's
+// complete environment or apply additional PATH entries to the bridge/helpers.
+export const terminalEnv={...env,PATH:[env.PATH,...policy.terminalPath].join(";")};
 export function reject(message: string): never { throw new Refusal(message); }
 export class Refusal extends Error {}
 export class ApprovalFailure extends Refusal {
@@ -53,27 +43,45 @@ export async function approve(action: string, data: unknown, signal: AbortSignal
   busy = true;
   try {
     const dialog = spawn(join(base,".runtime","PrivatePC-review.exe"), ["review"],
-      { ...options, windowsHide:false, signal, timeout:43000 });
-    let shown=false;
-    dialog.stdout.setEncoding("utf8");
-    let notice="";
-    dialog.stdout.on("data",chunk=>{notice=(notice+chunk).slice(-256);if(!shown && notice.includes("review.shown\n")){shown=true;try{onShown?.();}catch{/* Diagnostics must not affect consent. */}}});
-    dialog.stderr.resume();
-    dialog.stdin.on("error", () => {});
-    let failed=false;
-    const done=new Promise<number|null>(resolve=>{
+      { ...options, windowsHide:false, signal });
+    const decision=waitForApprovalDialog(dialog,signal,onShown);
+    dialog.stdin.end(payload);
+    await decision;
+  } finally { busy = false; }
+}
+// The startup watchdog and decision watchdog are independent. The helper
+// itself enforces the 60-second decision limit; the outer watchdog only
+// handles a helper that fails to start or finish.
+export async function waitForApprovalDialog(dialog:ChildProcessWithoutNullStreams,signal:AbortSignal,onShown?:()=>void,startupMs=10000,decisionMs=65000){
+  let shown=false,failed=false,watchdogExpired=false;
+  let notice="";
+  const expire=()=>{watchdogExpired=true;dialog.kill();};
+  let timer=setTimeout(expire,startupMs);
+  dialog.stdout.setEncoding("utf8");
+  dialog.stdout.on("data",chunk=>{
+    notice=(notice+chunk).slice(-256);
+    if(!shown&&!watchdogExpired&&notice.includes("review.shown\n")){
+      shown=true;
+      clearTimeout(timer);
+      timer=setTimeout(expire,decisionMs);
+      try{onShown?.();}catch{/* Diagnostics must not affect consent. */}
+    }
+  });
+  dialog.stderr.resume();
+  dialog.stdin.on("error",()=>{});
+  try{
+    const code=await new Promise<number|null>(resolve=>{
       dialog.on("error",()=>{failed=true;});
       dialog.once("close",resolve);
     });
-    dialog.stdin.end(payload);
-    const code=await done;
-    if(failed)throw new ApprovalFailure(signal.aborted?"cancelled":"unavailable",signal.aborted?"Approval cancelled.":"Could not launch or communicate with the local approval interface.");
-    if (signal.aborted) throw new ApprovalFailure("cancelled","Approval cancelled or request deadline reached.");
-    if (code === 3 && shown) throw new ApprovalFailure("expired","Local approval window expired without approval.");
-    if (code === 1 && shown) throw new ApprovalFailure("declined","Local approval declined or closed.");
-    if (code !== 0 || !shown) throw new ApprovalFailure("unavailable","Local approval interface did not complete. Check the interactive Windows session and restart Private Desktop.");
+    if(signal.aborted)throw new ApprovalFailure("cancelled","Approval cancelled or request deadline reached.");
+    if(watchdogExpired)throw new ApprovalFailure(shown?"expired":"unavailable",shown?"Local approval did not finish before its deadline.":"Local approval window did not start.");
+    if(failed)throw new ApprovalFailure("unavailable","Could not launch or communicate with the local approval interface.");
+    if(code===3&&shown)throw new ApprovalFailure("expired","Local approval window expired without approval.");
+    if(code===1&&shown)throw new ApprovalFailure("declined","Local approval declined or closed.");
+    if(code!==0||!shown)throw new ApprovalFailure("unavailable","Local approval interface did not complete. Check the interactive Windows session and restart Private Desktop.");
     signal.throwIfAborted();
-  } finally { busy = false; }
+  }finally{clearTimeout(timer);}
 }
 export async function guard<T>(paths: string[], operation: () => Promise<T>) {
   const lock = spawn(helper, ["guard"], { ...options });
@@ -104,21 +112,6 @@ export async function guard<T>(paths: string[], operation: () => Promise<T>) {
   }
 }
 
-const blocked = /^(?:\.|.*(?:credentials?|passwords?|secrets?|private[_-]?key)|id_(?:rsa|dsa|ed25519|ecdsa)|oracle_a1|appdata$|windows$|programdata$|system volume information$|recovery$|users$|ntuser|authorized_keys|known_hosts)|\.(?:pem|key|ppk|p12|pfx|kdbx|jks|ovpn|rdp|lnk|url|cer|crt|dpapi)$/i;
-// Extra roots are configured locally in settings.json, never by a remote tool.
-const roots=new Map<string,string>([["workspace",root]]);
-for(const [alias,configured] of Object.entries(policy.additionalRoots)){
-  if(alias==="workspace"||roots.size>=9)throw new Error("Invalid or excessive additional roots.");
-  if(!/^[a-z]:\\/i.test(configured))throw new Error("Additional root must be an absolute local path.");
-  const value=resolve(configured),lower=value.toLowerCase();
-  if(value.length<4||/[\r\n]/.test(value)||!statSync(value).isDirectory()||realpathSync.native(value).toLowerCase()!==lower||
-     lower===app||app.startsWith(lower+"\\")||lower.startsWith(app+"\\")||
-     lower===process.env.USERPROFILE?.toLowerCase()||process.env.USERPROFILE?.toLowerCase().startsWith(lower+"\\")||
-     value.slice(3).split("\\").some(v=>blocked.test(v)&&v.toLowerCase()!=="users")||
-     Array.from(roots.values()).some(v=>{const a=v.toLowerCase();return a===lower||a.startsWith(lower+"\\")||lower.startsWith(a+"\\");}))
-    throw new Error("Additional root must be a distinct dedicated local directory outside protected or installation paths.");
-  roots.set(alias,value);
-}
 const driveSet=new Set(policy.ordinaryDrives);
 const profile=process.env.USERPROFILE?resolve(process.env.USERPROFILE).toLowerCase():"";
 const systemDrive=resolve(process.env.SystemRoot??"C:\\Windows").slice(0,2).toLowerCase();
@@ -127,10 +120,13 @@ export function authorizedFolders(){
   return [...Array.from(roots.keys(),alias=>({alias,path:alias==="workspace"?".":"@"+alias})),
     ...Array.from(driveSet,drive=>({alias:"ordinary-"+drive.toLowerCase(),path:drive+":\\"}))];
 }
-// Ordinary source-control ignore files are not credential stores or execution hooks.
-const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep"]);
+// Ordinary project configuration files and repository metadata folders.
+const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep",".prettierrc",".prettierrc.json",".eslintrc",".eslintrc.json",".stylelintrc",".stylelintrc.json",".browserslistrc",".flake8",".pylintrc",".coveragerc",".yamllint",".prettierrc.yaml",".prettierrc.yml",".prettierrc.toml",".eslintrc.yaml",".eslintrc.yml",".markdownlint.json",".markdownlint.yaml",".markdownlint.yml",".nvmrc",".node-version",".python-version",".tool-versions",".git-blame-ignore-revs",".mailmap",".yarnignore"]);
+// Recognized project metadata, not arbitrary hidden directories or credential stores.
+const ordinaryProjectDirectories=new Set([".github",".vscode",".well-known",".devcontainer",".changeset",".storybook",".husky"]);
+export const ordinaryHiddenDirectory=(name:string)=>ordinaryProjectDirectories.has(name.toLowerCase());
 function validComponent(part:string){
-  return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
+  return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
     !/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.|$)/i.test(part);
 }
 function ordinaryAbsolute(name:string,directory:boolean){
@@ -148,13 +144,14 @@ function ordinaryAbsolute(name:string,directory:boolean){
   const profilePath=parts[0]?.toLowerCase()==="users";
   for(const [i,part] of parts.entries()){
     if(i===0 && profilePath && full.slice(0,2).toLowerCase()===systemDrive)continue;
-    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&i<parts.length-1))reject("Invalid or protected path.");
+    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
   }
   if(profilePath){
     if(full.slice(0,2).toLowerCase()!==systemDrive)reject("Other profile locations are protected.");
     if(parts.length===1 && directory)return full;
-    if(!profile||!(lower===profile||lower.startsWith(profile+"\\")))reject("Other user profiles are protected.");
-    if(lower===profile&&!directory)reject("User profile root cannot be modified.");
+    const shared=systemDrive+"\\users\\public";
+    if(!(profile&&(lower===profile||lower.startsWith(profile+"\\")))&&!(lower===shared||lower.startsWith(shared+"\\")))reject("Other user profiles are protected.");
+    if((lower===profile||lower===shared)&&!directory)reject("User profile root cannot be modified.");
   }
   if(!directory && (lower===app||app.startsWith(lower+"\\")||Array.from(roots.values()).some(v=>{const r=v.toLowerCase();return r===lower||r.startsWith(lower+"\\");})))
     reject("Authorized roots and installation ancestors cannot be modified.");
@@ -213,7 +210,7 @@ export function file(name: string, directory = false) {
   if(alias){selected=roots.get(alias[1]!)??reject("Unknown authorized folder alias.");name=name.slice(alias[0].length)||".";}
   if (directory && name === ".") return selected;
   const parts = name.split(/[\\/]/);
-  for (const [i,part] of parts.entries()) if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&i<parts.length-1))reject("Invalid or protected path.");
+  for (const [i,part] of parts.entries()) if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
   const full = resolve(selected, ...parts);
   if (!full.startsWith(selected + "\\") || dirname(full) === full) reject("Outside workspace.");
   return full;

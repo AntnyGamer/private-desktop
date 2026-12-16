@@ -1,5 +1,6 @@
 #Requires -Version 7.0
-param([switch]$ManualOnly)
+param([switch]$ManualOnly,[switch]$StartupOnly)
+if($ManualOnly -and $StartupOnly){throw "Choose one setup mode."}
 $ErrorActionPreference='Stop'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
@@ -12,6 +13,23 @@ $id=[IO.File]::ReadAllText($idFile).Trim()
 if($id -cnotmatch '^tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}$'){throw 'Invalid tunnel ID.'}
 if(Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Startup')) 'Private PC.lnk')){throw 'Remove the old interactive startup shortcut first.'}
 if(Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){throw 'Disable the existing startup task first.'}
+function Register-PrivateStartup {
+    $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+    $script=Join-Path $PSScriptRoot 'Start-Probe.ps1'
+    $action=New-ScheduledTaskAction -Execute $exe -Argument ('-NoLogo -NoProfile -File "'+$script+'" -Desktop -Unattended') -WorkingDirectory $PSScriptRoot
+    $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    $principal=New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
+    $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Private PC: saved encrypted restricted key, scoped approvals, current-user sign-in only' | Out-Null
+}
+if($StartupOnly){
+    if(-not (Test-Path -LiteralPath $keyPath -PathType Leaf)){throw 'Save a connection profile before registering automatic startup.'}
+    if((Read-Host 'Type ENABLE to start your already saved reviewed connection at sign-in') -cne 'ENABLE'){return}
+    Register-PrivateStartup
+    Write-Host 'Automatic startup registered using the existing encrypted profile; the key and approval mode were not changed.'
+    return
+}
+
 if((Test-Path -LiteralPath $keyPath) -or (Test-Path -LiteralPath $oldPath)){throw 'A saved credential already exists. Disable the old setup first.'}
 Write-Host 'One-time setup: remember your private tunnel key and approval preference.'
 Write-Host 'REVIEW: approve each action locally.'
@@ -37,13 +55,7 @@ try {
 finally{$key.Dispose()}
 try {
     if(-not $ManualOnly){
-        $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-        $script=Join-Path $PSScriptRoot 'Start-Probe.ps1'
-        $action=New-ScheduledTaskAction -Execute $exe -Argument ('-NoLogo -NoProfile -File "'+$script+'" -Desktop -Unattended') -WorkingDirectory $PSScriptRoot
-        $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-        $principal=New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
-        $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Private PC: saved encrypted restricted key, scoped approvals, current-user sign-in only' | Out-Null
+        Register-PrivateStartup
     }
 }catch{Remove-Item -LiteralPath $keyPath -ErrorAction SilentlyContinue;throw}
 if($ManualOnly){Write-Host 'Saved. Start-Private-PC.cmd now connects without startup prompts.'}

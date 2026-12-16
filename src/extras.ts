@@ -13,16 +13,20 @@ const python=join(base,".runtime","formats-env","Scripts","python.exe");
 export class ImageResult {
   readonly metadata:object;
   readonly data:string;
-  constructor(metadata:object,data:string){this.metadata=metadata;this.data=data;}
+  readonly mimeType:"image/jpeg"|"image/png";
+  constructor(metadata:object,data:string,mimeType:"image/jpeg"|"image/png"="image/jpeg"){this.metadata=metadata;this.data=data;this.mimeType=mimeType;}
 }
-export async function formatOp(path:string,format:string,op:string,args:object,signal:AbortSignal,expected?:string) {
+export async function formatOp(path:string,format:string,op:string,args:object,signal:AbortSignal,expected?:string,outputPath?:string) {
   const ext=extname(path).toLowerCase();
-  if(format==="image"?![".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff"].includes(ext):ext!=="."+format)
+  if(format==="image"?![".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff",".ico",".avif"].includes(ext):ext!=="."+format)
     reject("File extension does not match format.");
+  if(outputPath && (format!=="pdf" || op!=="edit" || extname(outputPath).toLowerCase()!==".pdf"))
+    reject("A separate output path must be a new PDF for an edit.");
   let data="";
   let sha:string|undefined;
   if(op!=="create") {
-    const {b}=await binary(path,0,cap,true);
+    const readCap=(format==="pdf"&&(op==="read"||op==="render")||format==="image")?Math.max(cap,32*1024*1024):cap;
+    const {b}=await binary(path,0,readCap,true);
     data=b.toString("base64");
     sha=createHash("sha256").update(b).digest("hex");
     if(expected && expected!==sha) reject("File changed.");
@@ -51,14 +55,25 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
   signal.throwIfAborted();
   if(op==="create" || op==="edit") {
     if(typeof result.data!=="string") reject("Missing document output.");
-    return putBinary(path,Buffer.from(result.data,"base64"),op==="edit"?sha:expected,signal);
+    const written=await putBinary(outputPath??path,Buffer.from(result.data,"base64"),outputPath?undefined:op==="edit"?sha:expected,signal);
+    return outputPath?{...written,sourcePath:path,sourceSha256:sha}:written;
   }
   if(format==="image" || op==="render") {
-    const {image,...metadata}=result;
-    if(typeof image!=="string" || image.length>120000) reject("Invalid image preview.");
-    return new ImageResult({path,sha256:sha,...metadata},image);
+    const {image,mimeType="image/jpeg",...metadata}=result;
+    if(typeof image!=="string" || image.length>120000 || !["image/jpeg","image/png"].includes(mimeType)) reject("Invalid image preview.");
+    return new ImageResult({path,sha256:sha,...metadata},image,mimeType);
   }
   return {path,sha256:sha,...result};
+}
+
+export async function pdfSource(path:string,expected:string,remaining:number,signal:AbortSignal){
+  if(extname(path).toLowerCase()!==".pdf")reject("Inserted source must be a PDF.");
+  if(remaining<=0)reject("Combined source PDF size exceeds the limit.");
+  signal.throwIfAborted();
+  const {b}=await binary(path,0,remaining,true);
+  if(createHash("sha256").update(b).digest("hex")!==expected)reject("Inserted source PDF changed.");
+  signal.throwIfAborted();
+  return b;
 }
 
 type Search={id:string;resultLimit:number;controller:AbortController;rows:object[];done:boolean;truncated:boolean;error?:string;created:number;stats:ScanStats;changed:EventEmitter};
@@ -141,9 +156,9 @@ export async function killReviewedProcess(pid:number,name:string,started:string,
   return {pid,exited:stdout.trim().toLowerCase()==="true"};
 }
 let editingConfig=false;
-export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions",value:number) {
-  const max={outputKiB:65536,editMiB:64,maxSessions:64}[key];
-  const min={outputKiB:16,editMiB:1,maxSessions:1}[key];
+export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"sessionMinutes",value:number) {
+  const max={outputKiB:65536,editMiB:64,maxSessions:64,sessionMinutes:30000}[key];
+  const min={outputKiB:16,editMiB:1,maxSessions:1,sessionMinutes:1}[key];
   if(!Number.isInteger(value)||value<min||value>max)reject("Setting outside allowed range.");
   if(editingConfig)reject("Another config change is pending.");
   editingConfig=true;

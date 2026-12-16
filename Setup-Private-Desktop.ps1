@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('FixedDrives','Workspace')][string]$Scope,
+    [ValidateSet('FixedDrives','AllLocalDrives','Workspace')][string]$Scope,
     [switch]$ConfigureOnly,
     [switch]$FullTests
 )
@@ -18,18 +18,23 @@ try {
     if (-not (Test-Path -LiteralPath 'settings.json')) {
         $settings = Get-Content -LiteralPath 'settings.example.json' -Raw | ConvertFrom-Json
         $drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [IO.DriveType]::Fixed -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0,1).ToUpperInvariant() } | Sort-Object -Unique)
+        $localDrives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in @([IO.DriveType]::Fixed,[IO.DriveType]::Removable) -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0,1).ToUpperInvariant() } | Sort-Object -Unique)
         if (-not $Scope) {
             Write-Host "Recommended: ordinary file access on fixed local drives ($($drives -join ', '))."
             Write-Host 'This allows reading and changing ordinary personal files within Windows permissions. Credential stores, protected paths and security settings remain restricted.'
-            Write-Host 'Choose WORKSPACE to restrict file operations to the dedicated workspace instead. Shell commands are not sandboxed.'
-            $choice = Read-Host 'Type ENABLE to authorize fixed drives, WORKSPACE for workspace only, or press Enter to cancel'
+            Write-Host "Choose ALL to additionally authorize currently connected removable drives ($($localDrives -join ', ')), or WORKSPACE for workspace only. Drive authorization follows the letters even if removable devices change. Shell commands are not sandboxed."
+            $choice = Read-Host 'Type ENABLE for fixed drives, ALL for fixed and removable drives, WORKSPACE for workspace only, or Enter to cancel'
             if ($choice -ceq 'ENABLE') { $Scope = 'FixedDrives' }
+            elseif ($choice -ceq 'ALL') { $Scope = 'AllLocalDrives' }
             elseif ($choice -ceq 'WORKSPACE') { $Scope = 'Workspace' }
             else { Write-Host 'Setup cancelled; no settings created.'; return }
         }
         if ($Scope -eq 'FixedDrives') {
             if ($drives.Count -eq 0) { throw 'No ready fixed local drives found.' }
             $settings.ordinaryDrives = $drives
+        } elseif ($Scope -eq 'AllLocalDrives') {
+            if ($localDrives.Count -eq 0) { throw 'No ready local drives found.' }
+            $settings.ordinaryDrives = $localDrives
         } else {
             $settings.ordinaryDrives = @()
         }
@@ -69,8 +74,9 @@ try {
     & '.\.runtime\formats-env\Scripts\python.exe' -m pip install -r formats-requirements.txt
     if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
     & (Join-Path $PSScriptRoot 'Build-Private-PC-Helpers.ps1')
+    & (Join-Path $PSScriptRoot 'Build-Private-Desktop-App.ps1') -CreateShortcuts
     & (Join-Path $PSScriptRoot 'Check-Private-Desktop.ps1') -FullTests:$FullTests
-    Write-Host 'Setup complete. Follow README.md to create your own tunnel and connect ChatGPT.'
+    Write-Host 'Setup complete. Open Private Desktop.exe or the Private Desktop desktop shortcut.'
 } finally {
     Pop-Location
 }

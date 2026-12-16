@@ -15,6 +15,7 @@ test("configured drives and aliases allow ordinary absolute paths but protect se
   await mkdir(join(app,"src"),{recursive:true});await mkdir(join(app,"Workspace"));await mkdir(extra);
   t.after(()=>rm(dir,{recursive:true,force:true}));
   await copyFile(join(base,"src","local.ts"),join(app,"src","local.ts"));
+  await copyFile(join(base,"src","settings-policy.ts"),join(app,"src","settings-policy.ts"));
   const drive=dir[0]!.toUpperCase();
   await writeFile(join(app,"settings.json"),JSON.stringify({...policy,root:"Workspace",ordinaryDrives:[drive],additionalRoots:{extra}}));
   const m=await import(pathToFileURL(join(app,"src","local.ts")).href);
@@ -36,6 +37,10 @@ test("configured drives and aliases allow ordinary absolute paths but protect se
   assert.throws(()=>m.file("@extra/.gitignore/hidden.txt"));
   assert.throws(()=>m.file("@extra/.env"));
   assert.throws(()=>m.file("@extra/.git/config"));
+  assert.equal(m.file("@extra/.github/workflows/ci.yml"),join(extra,".github","workflows","ci.yml"));
+  assert.equal(m.file("@extra/.prettierrc.json"),join(extra,".prettierrc.json"));
+  assert.throws(()=>m.file("@extra/.github/.env"));
+  assert.throws(()=>m.file("@extra/.github/.ssh/id_rsa"));
   assert.throws(()=>m.file(drive+":\\foo\\..\\bar.txt"));
   assert.throws(()=>m.file("Z:\\test.txt"));
   assert.equal(m.file(m.workspacePath(join(extra,"a.txt"))),join(extra,"a.txt"));
@@ -62,14 +67,20 @@ test("routine batch editing and safe process diagnostics need no local dialog",a
   assert.equal(await readFile(join(root,dir,"a.txt"),"utf8"),"new");
   await call("write_file",{path:dir+"/.gitignore",mode:"create",content:"node_modules/\\n"});
   assert.equal((await call("read_file",{path:dir+"/.gitignore"})).text,"node_modules/\\n");
+  await call("create_directory",{path:dir+"/.github"});
+  await call("write_file",{path:dir+"/.github/README.md",mode:"create",content:"ordinary repository metadata"});
+  assert.equal((await call("read_file",{path:dir+"/.github/README.md"})).text,"ordinary repository metadata");
+  await call("write_file",{path:dir+"/.prettierrc.json",mode:"create",content:"{}"});
+  assert.equal((await call("read_file",{path:dir+"/.prettierrc.json"})).text,"{}");
+  assert.equal((await call("list_directory",{path:dir})).results.some((v:any)=>v.path.endsWith(".github")),true);
   const hidden=await client.callTool({name:"create_directory",arguments:{path:dir+"/.editorconfig"}});
   assert.equal(hidden.isError,true);
   assert.equal((await call("list_directory",{path:dir})).results.some((v:any)=>v.path.endsWith(".gitignore")),true);
   assert.ok((await call("list_processes",{limit:2})).total>0);
   assert.equal((await call("process_info",{pid:process.pid})).pid,process.pid);
-  const refused=await client.callTool({name:"start_process",arguments:{shell:"powershell",share_text_output:true}});
+  const refused=await client.callTool({name:"start_process",arguments:{shell:"ssh",host:"example.invalid",share_text_output:true}});
   assert.equal(refused.isError,true);
-  assert.match((refused.content as {text:string}[])[0]!.text,/one-shot local commands/);
+  assert.match((refused.content as {text:string}[])[0]!.text,/local shells and commands/);
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 });
 

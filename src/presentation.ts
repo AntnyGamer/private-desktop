@@ -1,0 +1,96 @@
+// Human-readable MCP presentation; tool identifiers and result schemas stay stable.
+import {readFileSync} from "node:fs";
+const icon=readFileSync(new URL("../assets/private-desktop.png",import.meta.url)).toString("base64");
+export const serverIcon={src:"data:image/png;base64,"+icon,mimeType:"image/png",sizes:["128x128"]};
+const presentation:Record<string,[string,string,string]>={
+  file_info:["📋","File information","Inspecting file information"],
+  read_files:["📄","Read files","Reading files"],
+  list_directory:["📂","List directory","Listing directory"],
+  search_files:["🔎","Search files","Searching files"],
+  write_file:["📝","Write file","Writing file"],
+  edit_block:["✏️","Edit text block","Editing text block"],
+  edit_blocks:["✏️","Edit text blocks","Editing text blocks"],
+  edit_files:["📝","Edit multiple files","Processing file edits"],
+  create_directory:["📁","Create directory","Creating directory"],
+  move_file:["📦","Move file","Moving file"],
+  start_process:["💻","Start process","Starting process"],
+  read_process_output:["📟","Read terminal output","Reading terminal output"],
+  send_input:["⌨️","Send terminal input","Sending terminal input"],
+  resize_terminal:["🖥️","Resize terminal","Resizing terminal"],
+  list_sessions:["📋","List terminal sessions","Listing terminal sessions"],
+  list_processes:["⚙️","List processes","Listing processes"],
+  stop_process:["🛑","Stop process","Stopping process"],
+  read_file:["📄","Read file","Reading file"],
+  read_file_lines:["📄","Read file lines","Reading file lines"],
+  read_file_sections:["📄","Read file sections","Reading file sections"],
+  read_multiple_files:["📄","Read multiple files","Reading multiple files"],
+  get_file_info:["📋","File details","Inspecting file details"],
+  hash_file:["🔐","Hash file","Calculating file hash"],
+  copy_file:["📋","Copy file","Copying file"],
+  delete_file:["🗑️","Delete file","Processing deletion request"],
+  read_binary:["📦","Read binary file","Reading binary file"],
+  write_binary:["📦","Write binary file","Processing binary write"],
+  read_document:["📄","Read document","Reading document"],
+  read_docx_xml:["📄","Read DOCX XML","Reading document XML"],
+  write_docx:["📝","Create DOCX","Creating document"],
+  edit_docx:["✏️","Edit DOCX","Editing document"],
+  write_pdf:["📄","Create PDF","Creating PDF"],
+  read_spreadsheet:["📊","Read spreadsheet","Reading spreadsheet"],
+  write_spreadsheet:["📊","Create spreadsheet","Creating spreadsheet"],
+  edit_spreadsheet:["📊","Edit spreadsheet","Editing spreadsheet"],
+  edit_legacy_spreadsheet:["📊","Edit legacy spreadsheet","Processing legacy spreadsheet edit"],
+  edit_macro_spreadsheet:["📊","Edit macro-enabled workbook","Processing workbook edit"],
+  render_pdf_page:["🖼️","Render PDF page","Rendering PDF page"],
+  read_image:["🖼️","Read image","Reading image preview"],
+  start_search:["🔎","Start search","Starting search"],
+  get_more_search_results:["🔎","Read search results","Retrieving search results"],
+  list_searches:["🔎","List searches","Listing searches"],
+  stop_search:["🛑","Stop search","Stopping search"],
+  interact_with_process:["⌨️","Interact with process","Sending terminal input"],
+  force_terminate:["🛑","Terminate owned process","Terminating owned process"],
+  list_devices:["🖥️","List devices","Listing devices"],
+  device_status:["🖥️","Device status","Checking device status"],
+  device_call:["🔗","Call peer device","Calling peer device"],
+  system_info:["🖥️","System information","Reading system information"],
+  who_am_i:["👤","Session identity","Checking session identity"],
+  get_config:["⚙️","Configuration","Reading configuration"],
+  get_usage_stats:["📊","Usage statistics","Reading usage statistics"],
+  get_recent_tool_calls:["📋","Recent tool calls","Reading recent tool calls"],
+  list_remote_tool_calls:["📋","Tool call history","Listing tool calls"],
+  get_tool_result:["📋","Recover tool result","Retrieving tool result"],
+  read_url:["🌐","Read public URL","Fetching public URL"],
+  browser_open:["🌐","Open browser","Opening isolated browser"],
+  browser_attach:["🔗","Attach existing tab","Connecting to existing browser"],
+  browser_resume:["🔐","Resume browser","Requesting signed-in page access"],
+  browser_list:["🌐","List browser sessions","Listing browser sessions"],
+  browser_navigate:["🌐","Navigate browser","Navigating browser"],
+  browser_snapshot:["📄","Inspect webpage","Reading webpage"],
+  browser_click:["🖱️","Click browser element","Processing browser click"],
+  browser_fill:["⌨️","Fill browser field","Processing browser field edit"],
+  browser_scroll:["🌐","Scroll browser","Scrolling browser"],
+  browser_screenshot:["📸","Browser screenshot","Capturing browser screenshot"],
+  browser_close:["🌐","Close browser","Closing isolated browser"],
+  get_local_help:["ℹ️","Help","Reading help"],
+  list_local_drives:["💽","List drives","Checking drive capacity"],
+  get_capabilities:["ℹ️","Capabilities","Checking capabilities"],
+  process_info:["⚙️","Process information","Inspecting process"],
+  kill_process:["🛑","Terminate process","Processing process termination"],
+  set_config_value:["⚙️","Update configuration","Processing configuration change"],
+  shutdown:["🔌","Disconnect","Processing disconnect request"]
+};
+export function toolPresentation(name:string){
+  const item=presentation[name];
+  if(!item)throw new Error("Missing presentation for "+name);
+  const [emoji,label,verb]=item;
+  return {title:emoji+" "+label,_meta:{"openai/toolInvocation/invoking":emoji+" "+verb+"…","openai/toolInvocation/invoked":emoji+" "+label+" · finished"}};
+}
+export function consoleSymbol(event:string){
+  const stage=/^tool\.[a-z0-9_]+\.([a-z_.]+) \|/.exec(event)?.[1];
+  if(stage==="failed"||event.startsWith("request.failed")||event.startsWith("tunnel.exited")||event.startsWith("doctor.failed"))return "⚠️";
+  if(stage==="approval.waiting"||stage==="approval.shown")return "🔐";
+  if(stage==="returned"||stage==="approval.granted"||event==="tunnel.ready"||event==="doctor.passed")return "✅";
+  if(stage==="execution.started")return "⚙️";
+  if(event==="tunnel.waiting")return "⏳";
+  if(event==="bridge.stopped")return "🔌";
+  return "ℹ️";
+}

@@ -2,7 +2,7 @@ import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { promisify } from "node:util";
-import { helper, env, root, guard, policy, reject, redact, file, base } from "./local.ts";
+import { helper, env, terminalEnv, root, guard, policy, reject, redact, file, base } from "./local.ts";
 import {join} from "node:path";
 import { getProcessWaitLimit } from "../vendor/desktop-commander/wait.ts";
 
@@ -15,10 +15,21 @@ const capacity=policy.outputKiB*1024;
 const powershell="C:\\Program Files\\PowerShell\\7\\pwsh.exe";
 const ssh="C:\\Windows\\System32\\OpenSSH\\ssh.exe";
 type WaitFor="output"|"exit"|"prompt";
-function resemblesPrompt(s:Session){
-  const last=s.text.slice(-512).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/\r?\n/).at(-1)??"";
-  return !s.done && /^(?:PS [^\r\n]{0,200}>|[A-Za-z]:\\[^\r\n]{0,200}>|>>>|\.\.\.|[$#>])\s*$/.test(last);
+export function detectPrompt(text:string){
+  // Inspect the tail only. Ignore terminal color, title and other control sequences.
+  const last=text.slice(-2048).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g,"")
+    .replace(/\x1b\[\d*(?:;1)?[Hf]/g,"\n")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]/).at(-1)?.trim()??"";
+  if(!last||last.length>512)return undefined;
+  if(/^(?:PS [^<>]{1,400}>|[A-Za-z]:\\[^<>]{0,400}>)$/i.test(last))return "shell";
+  if(/^(?:>>>|\.\.\.|In \[\d+\]:|\.\.\.+:|R>|irb(?:\([^)]*\))?:\d+:\d+>|js>|>)$/.test(last))return "repl";
+  if(/^(?:sqlite>|mysql>|MariaDB \[[^\]]+\]>|[A-Za-z0-9_.-]+(?:=>|=#|->|-#))$/.test(last))return "database";
+  if(/^(?:[$#]|\[[^\]]{1,160}\]\s*[$#]|[^\s@]+@[^\s:]+:[^\r\n]{1,300}[$#])$/.test(last))return "shell";
+  if(/(?:\[(?:y\/n|yes\/no|Y\/n|y\/N)\]|\((?:y\/n|yes\/no)\))\s*[:?]?$/i.test(last))return "confirmation";
+  if(/(?:password|passphrase|verification code|one.time code)\s*:\s*$/i.test(last))return "sensitive_input";
+  return undefined;
 }
+const promptQuietMs=150;
 function permitted(text:string) {
   if (/[\0]/.test(text) || policy.blockedTerms.some(t=>text.toLowerCase().includes(t.toLowerCase()))
       || /(?:\.ssh[\\/](?:id_|oracle_a1)|\.aws[\\/]credentials|-----BEGIN .*PRIVATE KEY|sk-(?:proj|admin)-|CONTROL_PLANE_API_KEY|PRIVATE_PC_TOKEN)/i.test(text)) {
@@ -26,6 +37,38 @@ function permitted(text:string) {
   }
 }
 
+// Never retry an ambiguous write. If delivery stalls or is cancelled, stop
+// the owned process tree rather than leave queued input to execute later.
+async function writeInput(s:Session,text:string,signal:AbortSignal){
+  signal.throwIfAborted();
+  const deadline=AbortSignal.timeout(10000);
+  const pending=AbortSignal.any([signal,deadline]);
+  await new Promise<void>((resolve,fail)=>{
+    let finished=false;
+    const complete=(error?:unknown)=>{
+      if(finished)return;
+      finished=true;pending.removeEventListener("abort",cancel);
+      if(error)fail(error);else resolve();
+    };
+    const stopUnconfirmed=()=>{
+      s.shareOutput=false;
+      if(!s.done){s.stopReason="cancelled";try{s.child.kill();}catch{/* Delivery is uncertain; refuse further input. */}}
+    };
+    const cancel=()=>{
+      stopUnconfirmed();
+      complete(signal.aborted?signal.reason:new Error("Terminal input delivery timed out; termination of the owned session was requested because delivery could not be confirmed."));
+    };
+    const failed=()=>{
+      if(finished)return;
+      stopUnconfirmed();
+      complete(new Error("Terminal input delivery failed; further input is refused because delivery could not be confirmed."));
+    };
+    pending.addEventListener("abort",cancel,{once:true});
+    if(pending.aborted){cancel();return;}
+    try{s.child.stdin.write(text,error=>error?failed():complete());}
+    catch{failed();}
+  });
+}
 export class Sessions {
   entries = new Map<string,Session>();
   closing=false;
@@ -43,12 +86,15 @@ export class Sessions {
   isLocal(id:string){const s=this.entries.get(id);return !!s&&s.mode!=="ssh";}
   async resize(id:string,cols:number,rows:number,signal:AbortSignal){
     const s=this.get(id);
-    if(s.done||!s.native)reject("Resize requires an active native terminal.");
+    if(s.done||s.stopReason||!s.native)reject("Resize requires an active native terminal.");
+    if(s.inputBusy)reject("Another input operation is pending for this session.");
     signal.throwIfAborted();
-    await new Promise<void>((resolve,fail)=>s.child.stdin.write(JSON.stringify({type:"resize",cols,rows})+"\n",e=>e?fail(e):resolve()));
+    s.inputBusy=true;
+    try{await writeInput(s,JSON.stringify({type:"resize",cols,rows})+"\n",signal);}
+    finally{s.inputBusy=false;}
     return {session:id,cols,rows,requested:true};
   }
-  async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
+  validateStart(mode:Mode,command:string|undefined,host:string|undefined,cwd?:string,terminal:"pipe"|"native"="pipe") {
     if (!policy.shells.includes(mode)) reject("Shell disabled by settings.");
     permitted(command ?? "");
     const native=terminal==="native";
@@ -71,12 +117,17 @@ export class Sessions {
     }
     if (args.length>30000) reject("Command too long. Use a reviewed script file.");
     const directory=cwd===undefined?root:file(cwd,true);
+    if(this.closing||this.list().filter(x=>!x.done).length>=policy.maxSessions)reject("Session capacity reached.");
+    return {native,bin,args,directory};
+  }
+  async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30) {
+    const {native,bin,args,directory}=this.validateStart(mode,command,host,cwd,terminal);
     const s=await guard([directory],async()=>{
       signal.throwIfAborted();
       if (this.closing || this.list().filter(x=>!x.done).length>=policy.maxSessions) reject("Session capacity reached.");
-      const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env,windowsHide:true});
+      const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env:mode==="ssh"?env:terminalEnv,windowsHide:true});
       const record:Session={id:randomUUID(),mode,child,created:Date.now(),text:"",dropped:0,
-        done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&!!command&&mode!=="ssh",changed:new EventEmitter()};
+        done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&mode!=="ssh",changed:new EventEmitter()};
       this.entries.set(record.id,record);
       const append=(data:string)=>{
         record.firstOutput??=Date.now();record.lastOutput=Date.now();
@@ -99,7 +150,7 @@ export class Sessions {
       const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
       child.once("close",code=>{
         clearTimeout(timer);
-        record.done=true;record.status=code;if(native&&code===125)record.launchFailed=true;record.finished=Date.now();record.changed.emit("output");
+        record.done=true;record.status=code;record.finished=Date.now();record.changed.emit("output");
         setTimeout(()=>this.entries.delete(record.id),10*60000).unref();
         const finished=Array.from(this.entries.values()).filter(x=>x.done);
         if(finished.length>policy.maxSessions) this.entries.delete(finished[0]!.id);
@@ -109,15 +160,25 @@ export class Sessions {
     try { return await this.output(s.id,0,wait,signal,waitFor); }
     catch(e) { s.stopReason="cancelled";s.child.kill(); throw e; }
   }
-  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=32000,tailChars?:number) {
+  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=32000,tailChars?:number,requireFreshPrompt=false) {
     const s=this.get(id);
     const {waitMs}=getProcessWaitLimit(wait,20000);
     if(tailChars===undefined && cursor>s.dropped+s.text.length)reject("Output cursor is beyond available data. Use the latest next cursor from this session.");
-    if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
-      const timeout=AbortSignal.timeout(waitMs);
-      const waiting=AbortSignal.any([timeout,signal]);
-      do{await once(s.changed,"output",{signal:waiting}).catch(()=>{});}
-      while(!s.done&&!waiting.aborted&&(waitFor==="exit"||waitFor==="prompt"&&!resemblesPrompt(s)));
+    // The input cursor is fixed even if the response later uses tail pagination.
+    // Require new prompt text, not merely new ANSI bytes after the previous prompt.
+    const promptCursor=cursor;
+    const candidate=()=>!s.done&&!s.stopReason?detectPrompt(requireFreshPrompt?s.text.slice(Math.max(0,promptCursor-s.dropped)):s.text):undefined;
+    const readyPrompt=()=>!!candidate()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
+    if(!s.done && waitMs>0 && (waitFor==="exit"||waitFor==="prompt"&&!readyPrompt()||waitFor==="output"&&cursor===s.dropped+s.text.length)) {
+      const waiting=AbortSignal.any([AbortSignal.timeout(waitMs),signal]);
+      while(!s.done&&!waiting.aborted){
+        if(waitFor==="prompt"&&readyPrompt())break;
+        const quiet=waitFor==="prompt"&&candidate()&&s.lastOutput!==undefined
+          ?Math.max(1,promptQuietMs-(Date.now()-s.lastOutput)):undefined;
+        const wake=quiet===undefined?waiting:AbortSignal.any([waiting,AbortSignal.timeout(quiet)]);
+        await once(s.changed,"output",{signal:wake}).catch(()=>{});
+        if(waitFor==="output")break;
+      }
     }
     signal.throwIfAborted();
     if(tailChars!==undefined)cursor=s.dropped+Math.max(0,s.text.length-Math.min(tailChars,maxChars));
@@ -141,31 +202,36 @@ export class Sessions {
     }
     const next=s.dropped+end;
     // A prompt is only a heuristic; shell output can resemble a prompt.
-    const possiblePrompt=resemblesPrompt(s);
+    const promptKind=readyPrompt()?candidate():undefined;
+    const promptDetected=promptKind!==undefined;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
       state:s.done?(s.launchFailed?"launch_failed":s.stopReason||s.status===null?"terminated":s.status===0?"completed":"failed"):"running",
-      possiblePrompt,waitFor,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
+      possiblePrompt:promptDetected,promptKind,waitFor,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
       elapsedMs:(s.finished??Date.now())-s.created,
       note:s.done?(s.launchFailed?"Process launch failed.":s.stopReason?"Process ended after "+s.stopReason+".":s.status===0?"Process exited successfully.":s.status===null?"Process terminated without an exit code.":"Process returned a nonzero exit code."):
-        possiblePrompt?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
+        promptKind==="sensitive_input"?"Output resembles a sensitive-input prompt. Do not send credentials or verification codes.":promptDetected?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
   }
-  async input(id:string,text:string,end:boolean,wait:number,signal:AbortSignal,share=false,waitFor:WaitFor="output") {
+  validateInput(id:string,text:string,end:boolean){
     const s=this.get(id);
-    if(s.done || !s.child.stdin.writable) reject("Session input closed.");
+    if(s.done || s.stopReason || !s.child.stdin.writable) reject("Session input closed.");
     if(s.native&&end)reject("Native terminals do not support close_input; use exit or stop_process.");
     if(s.inputBusy)reject("Another input operation is pending for this session.");
     permitted(text);
+    return s;
+  }
+  async input(id:string,text:string,end:boolean,wait:number,signal:AbortSignal,share=false,waitFor:WaitFor="output") {
+    const s=this.validateInput(id,text,end);
     signal.throwIfAborted();
     const cursor=s.dropped+s.text.length;
     s.shareOutput=false;
     s.inputBusy=true;
     try{
-      await new Promise<void>((resolve,fail)=>s.child.stdin.write(s.native?JSON.stringify({type:"input",text})+"\n":text,e=>e?fail(e):resolve()));
+      await writeInput(s,s.native?JSON.stringify({type:"input",text})+"\n":text,signal);
       if(end)s.child.stdin.end();
       signal.throwIfAborted();
       s.shareFrom=cursor;s.shareOutput=share&&s.mode!=="ssh";
-      return await this.output(id,cursor,wait,signal,waitFor);
+      return await this.output(id,cursor,wait,signal,waitFor,32000,undefined,true);
     }finally{s.inputBusy=false;}
   }
   stop(id:string) {
