@@ -2,7 +2,8 @@ import { lstat, open, opendir, realpath, mkdir, rename, unlink, link, type FileH
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "../vendor/desktop-commander/replace.ts";
-import { file, guard, root, policy, reject, env, Refusal, workspacePath, ordinaryHiddenDirectory } from "./local.ts";
+import { file, guard, root, policy, reject, env, Refusal, workspacePath, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable } from "./local.ts";
+import {setImmediate as yieldIO} from "node:timers/promises";
 import {spawn} from "node:child_process";
 import {regexMatches,verifyRipgrep} from "./regex.ts";
 
@@ -15,8 +16,8 @@ async function checked(p: string) {
       (await realpath(p)).toLowerCase() !== p.toLowerCase()) reject("Linked or special path refused.");
   return s;
 }
-async function bytes(p: string, offset: number, size: number, whole = false) {
-  const s = await checked(p);
+async function bytes(p: string, offset: number, size: number, whole = false, prior?:Awaited<ReturnType<typeof checked>>,signal?:AbortSignal) {
+  const s = prior??await checked(p);
   if (!s.isFile() || (whole && s.size > BigInt(size))) reject("Expected a regular file within the editing limit.");
   const h = await open(p,"r");
   try {
@@ -27,7 +28,8 @@ async function bytes(p: string, offset: number, size: number, whole = false) {
     const b = Buffer.alloc(Math.min(size,n - start));
     let bytesRead=0;
     while(bytesRead<b.length) {
-      const part=await h.read(b,bytesRead,b.length-bytesRead,start+bytesRead);
+      signal?.throwIfAborted();
+      const part=await h.read(b,bytesRead,Math.min(1024*1024,b.length-bytesRead),start+bytesRead);
       if(!part.bytesRead)break;
       bytesRead+=part.bytesRead;
     }
@@ -44,9 +46,12 @@ function decode(b: Buffer) {
 }
 export async function readText(path: string, offset: number, length: number, known?: string) {
   const p = file(path);
-  return guard([dirname(p)], async () => {
-    const { b, start, n, stamp } = await bytes(p, offset, length);
-    if (known === stamp) return {path, unchanged:true, stamp};
+  return guard([dirname(p)],()=>readGuarded(p,path,offset,length,known));
+}
+async function readGuarded(p:string,path:string,offset:number,length:number,known?:string){
+    const prior=known?await checked(p):undefined;
+    if(prior?.isFile() && stampOf(prior)===known)return {path,unchanged:true,stamp:known};
+    const { b, start, n, stamp } = await bytes(p, offset, length,false,prior);
     let a = 0, end = b.length;
     if (start > 0) while (a < end && (b[a]! & 192) === 128) a++;
     if (start + end < n && end) {
@@ -66,7 +71,6 @@ export async function readText(path: string, offset: number, length: number, kno
     }
     return { path, stamp, size:n, next: start+end<n ? start+end : null, text,
       sha256:start===0 && end===n ? sha(b) : undefined };
-  });
 }
 const lineScanLimit=256*1024*1024;
 const stampOf=(s:{dev:bigint;ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint})=>[s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join("-");
@@ -173,11 +177,61 @@ export async function readLines(path:string,offset:number,limit:number,budget=90
 }
 export async function info(path: string) {
   const p = file(path,true);
-  return guard([p===root ? root : dirname(p)], async () => {
+  return guard([p===root ? root : dirname(p)],()=>metadata(p,path));
+}
+async function metadata(p:string,path:string){
     const s=await checked(p);
     return { path, type:s.isDirectory() ? "directory" : "file", bytes:Number(s.size),
-      modified:s.mtime.toISOString(), created:s.birthtime.toISOString() };
-  });
+      modified:s.mtime.toISOString(), created:s.birthtime.toISOString(),stamp:stampOf(s) };
+}
+function fileError(e:unknown){
+  if(e instanceof Refusal)return e.message;
+  const messages:Record<string,string>={
+    ENOENT:"File not found.", EACCES:"Access denied by Windows.", EPERM:"Operation not permitted by Windows.",
+    ENOTDIR:"A path component is not a folder.", EEXIST:"Destination already exists.", EBUSY:"File in use. Close it and retry.",
+    ENAMETOOLONG:"Path is too long. Shorten the name or use an alias.", ENOSPC:"Drive is full."
+  };
+  return messages[(e as NodeJS.ErrnoException)?.code??""]??"File operation failed. Check its path and permissions.";
+}
+// Group siblings under one lock, retain request order and bound read fan-out.
+export async function readBatch(paths:string[],signal:AbortSignal,partial:boolean,read?:{offset:number;length:number;stamp?:string}){
+  if(JSON.stringify(paths).length>60000)reject("Paths exceed the batch response budget. Split this request into smaller batches.");
+  const entries=new Map<string,{p:string;path:string;i:number}[]>();
+  const results:object[]=new Array(paths.length);
+  const failure=(i:number,e:unknown)=>{
+    signal.throwIfAborted();
+    if(!partial)throw e;
+    results[i]={path:paths[i],error:fileError(e)};
+  };
+  for(const [i,path] of paths.entries()){
+    try{
+      const p=file(path,!read);
+      const dir=p===root?root:dirname(p);
+      const group=entries.get(dir)??[];
+      group.push({p,path,i});entries.set(dir,group);
+    }catch(e){failure(i,e);}
+  }
+  const reader=directoryReader(signal);
+  try{
+    for(const [dir,group] of entries){
+      try{
+        await reader.use(dir,async()=>{
+          for(let i=0;i<group.length;i+=8){
+            signal.throwIfAborted();
+            const batch=group.slice(i,i+8);
+            const pages=await Promise.allSettled(batch.map(({p,path})=>read?
+              readGuarded(p,path,read.offset,read.length,read.stamp):metadata(p,path)));
+            for(const [j,page] of pages.entries()){
+              const index=batch[j]!.i;
+              if(page.status==="fulfilled")results[index]=page.value;
+              else failure(index,page.reason);
+            }
+          }
+        });
+      }catch(e){for(const item of group)if(!results[item.i])failure(item.i,e);}
+    }
+  }finally{reader.close();}
+  return results;
 }
 async function missing(p: string) {
   try { await lstat(p); return false; }
@@ -310,6 +364,30 @@ export async function editFiles(files:FileEdits[],apply:boolean,signal:AbortSign
   }
   return {status:"completed",committed};
 }
+export async function makeTree(path:string,signal:AbortSignal){
+  const target=file(path.replace(/[\\/]+$/,""));
+  const pending:string[]=[];
+  let dir=target;
+  while(await missing(dir)){
+    signal.throwIfAborted();
+    if(dirname(dir)===dir)reject("Destination drive unavailable.");
+    if(basename(dir).startsWith(".")&&!ordinaryHiddenDirectory(basename(dir)))reject("Protected folder name.");
+    pending.push(dir);dir=dirname(dir);
+  }
+  const reader=directoryReader(signal);
+  try{
+    let count=0;
+    await reader.use(dir,async()=>{if(!(await checked(dir)).isDirectory())reject("A file blocks the folder path.");});
+    for(const folder of pending.reverse()){
+      await reader.use(dirname(folder),async()=>{
+        signal.throwIfAborted();
+        try{await mkdir(folder);count++;}
+        catch(e:any){if(e.code!=="EEXIST"||!(await checked(folder)).isDirectory())throw e;}
+      });
+    }
+    return {path,createdCount:count,alreadyExists:count===0};
+  }finally{reader.close();}
+}
 export async function organize(path:string, destination?:string,signal?:AbortSignal) {
   const p=file(path);
   const to=destination ? file(destination) : null;
@@ -324,6 +402,11 @@ export async function organize(path:string, destination?:string,signal?:AbortSig
     await moveNoReplace(p,to,s.isDirectory(),signal);
     return {moved:path,destination};
   });
+}
+
+function canSkipDirectory(error:unknown){
+  return error instanceof DirectoryUnavailable ||
+    ["ENOENT","EACCES","EPERM","ENOTDIR","EBUSY"].includes((error as NodeJS.ErrnoException)?.code??"");
 }
 
 export async function browse(path:string, query:string|undefined, contents:boolean, recursive:boolean,
@@ -343,41 +426,44 @@ export async function browse(path:string, query:string|undefined, contents:boole
     seen++;results.push(row);
     if(results.length>=limit)pageFull=true;
   };
-  while (dirs.length) {
-    const {dir,depth}=dirs.shift()!;
-    const more=await guard([dir], async()=>{
-      signal.throwIfAborted();
-      await checked(dir);
-      for await (const entry of await opendir(dir)) {
+  const reader=directoryReader(signal);
+  try{
+    for(let index=0;index<dirs.length;index++){
+      const {dir,depth}=dirs[index]!;
+      const more=await reader.use(dir, async()=>{
         signal.throwIfAborted();
-        if (++scanned>50000 || Date.now()>deadline) reject("Narrow the search to a subdirectory.");
-        try {
-          const name=workspacePath(join(dir,entry.name));
-          const p=file(name,true);
-          const s=await checked(p);
-          if ((recursive||maxDepth!==undefined) && depth+1<(maxDepth??Infinity) && s.isDirectory()) dirs.push({dir:p,depth:depth+1});
-          if (!contents) {
-            if (!needle || name.toLowerCase().includes(needle)) add({path:name,folder:s.isDirectory(),bytes:Number(s.size)});
-          } else if (s.isFile() && needle) {
-            const {b}=await bytes(p,0,maxEdit,true);
-            const lines=decode(b).split(/\r?\n/);
-            for (let i=0;i<lines.length;i++) {
-              if (lines[i]!.toLowerCase().includes(needle)) add({path:name,line:i+1,text:lines[i]!.slice(0,350)});
-              if (pageFull) break;
+        await checked(dir);
+        for await (const entry of await opendir(dir,{bufferSize:128})) {
+          signal.throwIfAborted();
+          if (++scanned>50000 || Date.now()>deadline) reject("Narrow the search to a subdirectory.");
+          try {
+            const name=workspacePath(join(dir,entry.name));
+            const p=file(name,true);
+            const s=await checked(p);
+            if ((recursive||maxDepth!==undefined) && depth+1<(maxDepth??Infinity) && s.isDirectory()) dirs.push({dir:p,depth:depth+1});
+            if (!contents) {
+              if (!needle || name.toLowerCase().includes(needle)) add({path:name,folder:s.isDirectory(),bytes:Number(s.size)});
+            } else if (s.isFile() && needle) {
+              const {b}=await bytes(p,0,maxEdit,true,s,signal);
+              const lines=decode(b).split(/\r?\n/);
+              for (let i=0;i<lines.length;i++) {
+                if (lines[i]!.toLowerCase().includes(needle)) add({path:name,line:i+1,text:lines[i]!.slice(0,350)});
+                if (pageFull) break;
+              }
             }
-          }
-        } catch(e) { if(signal.aborted)throw e; skipped++; }
-        if (pageFull) return true;
-      }
-      return false;
-    }).catch(e=>{
-      if(signal.aborted||dir===initial||!(e instanceof Refusal&&e.message==="Directory unavailable, linked, or could not be locked.")&& !["ENOENT","EACCES","EPERM","ENOTDIR","EBUSY"].includes(e?.code))throw e;
-      skipped++;
-      return false;
-    });
-    if (more) return {results,next:seen,skipped,scanned,complete:false};
-  }
-  return {results,next:null,skipped,scanned,complete:true};
+          } catch(e) { if(signal.aborted)throw e; skipped++; }
+          if (pageFull) return true;
+        }
+        return false;
+      }).catch(e=>{
+        if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
+        skipped++;
+        return false;
+      });
+      if (more) return {results,next:seen,skipped,scanned,complete:false};
+    }
+    return {results,next:null,skipped,scanned,complete:true};
+  }finally{reader.close();}
 }
 
 
@@ -487,11 +573,37 @@ export async function removeRegular(path:string,expected:string,signal?:AbortSig
     return {removed:path};
   });
 }
-export type ScanStats={scanned:number;skipped:number;oversize:number;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number};
+export type Transfer={path:string;destination:string};
+export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSignal){
+  const paths=items.map(({path,destination})=>[path,destination]);
+  if(JSON.stringify(paths).length>95000)reject("Paths exceed the transfer receipt budget. Split this request into smaller batches.");
+  const destinations=new Set<string>();
+  const sources=new Set(items.map(item=>file(item.path).toLowerCase()));
+  if(move&&sources.size!==items.length)reject("A source can be moved only once per batch.");
+  for(const item of items){
+    const target=file(item.destination).toLowerCase();
+    if(destinations.has(target)||sources.has(target))reject("Batch destinations must be distinct and cannot be source paths.");
+    destinations.add(target);
+  }
+  const completed:object[]=[];
+  for(const [index,item] of items.entries()){
+    signal.throwIfAborted();
+    try{
+      const result=move?await organize(item.path,item.destination,signal):await copyRegular(item.path,item.destination,signal);
+      completed.push({index,...result});
+    }catch(e){
+      signal.throwIfAborted();
+      return {status:"partial_or_failed",completed,failedIndex:index,error:fileError(e),unattempted:items.length-index-1,
+        note:"Check the failed destination before retrying. Completed items are retained."};
+    }
+  }
+  return {status:"completed",completed};
+}
+export type ScanStats={scanned:number;skipped:number;oversize:number;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
 type NativeRow={line:number;column:number};
 type SearchFile={name:string;data:Buffer;text:string};
 export async function scanMatches(path:string,query:string,contents:boolean,signal:AbortSignal,
-  stats:ScanStats, filters:{extensions?:string[];excludeDirectories?:string[];caseSensitive?:boolean;alternatives?:string[];regex?:boolean;globs?:string[];contextLines?:number;maxFileMiB?:number;resultLimit?:number}, onMatch:(row:object)=>boolean) {
+  stats:ScanStats, filters:{extensions?:string[];excludeDirectories?:string[];caseSensitive?:boolean;alternatives?:string[];regex?:boolean;globs?:string[];excludeGlobs?:string[];nameOnly?:boolean;depth?:number;contextLines?:number;maxFileMiB?:number;resultLimit?:number}, onMatch:(row:object)=>boolean) {
   const initial=file(path,true),dirs=[initial];
   const needles=[query,...(filters.alternatives??[])];
   const maxMatches=Math.min(3001,(filters.resultLimit??3000)+1);
@@ -502,13 +614,16 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     return regexMatches(data,needles,!!filters.caseSensitive,signal,maxMatches);
   }
   if(filters.regex){
-    if(!contents)reject("Native regex currently supports content searches only.");
     await verifyRipgrep();
     await native(Buffer.alloc(0));
   }
   const fileCap=(filters.maxFileMiB??16)*1024*1024;
   const context=filters.contextLines??0;
-  const matchesGlob=(p:string)=>!filters.globs?.length || filters.globs.some(g=>posix.matchesGlob(relative(initial,p).replaceAll("\\","/"),g)||posix.matchesGlob(basename(p),g));
+  const glob=(p:string,patterns?:string[])=>{
+    if(!patterns?.length)return false;
+    const name=relative(initial,p).replaceAll("\\","/"),leaf=basename(p);
+    return patterns.some(g=>posix.matchesGlob(name,g)||posix.matchesGlob(leaf,g));
+  };
   const patterns=filters.caseSensitive?[]:needles.map(needle=>new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"iu"));
   const matchAt=(value:string)=>{
     let at=-1;
@@ -518,12 +633,13 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     }
     return at;
   };
-  function publish(name:string,text:string,matches?:NativeRow[]){
+  async function publish(name:string,text:string,matches?:NativeRow[]){
     if(matches?.length===0)return true;
+    if(!matches && matchAt(text)<0)return true;
     let matchIndex=0,lineNumber=1;
     const before:string[]=[];
     for(let pos=0;pos<text.length;){
-      if(lineNumber%256===0)signal.throwIfAborted();
+      if(lineNumber%4096===0){await yieldIO();signal.throwIfAborted();}
       const nl=text.indexOf("\n",pos),end=nl<0?text.length:nl;
       const line=text.slice(pos,end).replace(/\r$/,"");
       const at=matches?(matches[matchIndex]?.line===lineNumber?matches[matchIndex++]!.column-1+(lineNumber===1&&text.startsWith("\ufeff")?1:0):-1):matchAt(line);
@@ -588,7 +704,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
       const range=ranges[index];
       if(range&&row.line>=range.start)range.rows.push({line:row.line-range.start+1,column:row.column});
     }
-    for(const range of ranges)if(!publish(range.file.name,range.file.text,range.rows))return false;
+    for(const range of ranges)if(!await publish(range.file.name,range.file.text,range.rows))return false;
     // Reaching the per-batch cap is not exhaustive if the caller accepted all
     // these rows. Never hide the fact that the engine stopped early.
     if(result.rows.length>=maxMatches)stats.regexTruncated=(stats.regexTruncated??0)+1;
@@ -596,49 +712,100 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   }
   const extensions=new Set(filters.extensions?.map(v=>v.toLowerCase())??[]);
   const excluded=new Set(filters.excludeDirectories?.map(v=>v.toLowerCase())??[]);
-  for(let di=0;di<dirs.length;di++){
-    signal.throwIfAborted();
-    const dir=dirs[di]!;
-    const completed=await guard([dir],async()=>{
+  // Filename regexes run over validated names, never file contents. Retain
+  // per-file semantics for \A and \z. Only matched entries need a stat call.
+  const pendingNames:{path:string;full:string;value:string}[]=[];
+  async function flushNames(){
+    if(!pendingNames.length)return true;
+    const names=pendingNames.splice(0);
+    const result=await native(Buffer.from(names.map(n=>n.value).join("\n")));
+    if(result.truncated)stats.regexTruncated=(stats.regexTruncated??0)+1;
+    for(const row of result.rows){
       signal.throwIfAborted();
-      await checked(dir);
-      for await(const entry of await opendir(dir)) {
-        signal.throwIfAborted();
-        if(++stats.scanned>250000) reject("Search scan limit reached. Narrow the path.");
-        try {
-          const name=workspacePath(join(dir,entry.name));
-          const p=file(name,true), st=await checked(p);
-          if(st.isDirectory() && !excluded.has(entry.name.toLowerCase())) dirs.push(p);
-          if(st.isDirectory() && excluded.has(entry.name.toLowerCase()))continue;
-          if(extensions.size && (st.isDirectory() || !extensions.has(extname(entry.name).toLowerCase())))continue;
-          if(!contents && matchesGlob(p) && matchAt(name)>=0 && !onMatch({path:name,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
-          if(contents && st.isFile() && matchesGlob(p)) {
-            if(st.size>BigInt(fileCap)){stats.oversize++;continue;}
-            const {b}=await bytes(p,0,fileCap,true);
-            const text=decode(b);
-            if(!filters.regex){if(!publish(name,text))return false;continue;}
-            if(!b.length)continue;
-            const f={name,data:b,text};
-            // BOMs, whole-file anchors and large inputs retain individual
-            // ripgrep semantics. Small ordinary files share an input batch.
-            if(isolated||text.startsWith("\ufeff")||b.length>maxBatch){
-              if(!await flush()||!await single(f))return false;
-            }else{
-              if(batch.length>=64||batchBytes+b.length+1>maxBatch){
-                if(!await flush())return false;
-              }
-              batch.push(f);batchBytes+=b.length+1;
-            }
-          }
-        } catch(e) {if(signal.aborted) throw e;stats.skipped++;}
-      }
-      return true;
-    }).catch(e=>{
-      if(signal.aborted||dir===initial||!(e instanceof Refusal&&e.message==="Directory unavailable, linked, or could not be locked.")&& !["ENOENT","EACCES","EPERM","ENOTDIR","EBUSY"].includes(e?.code))throw e;
-      stats.skipped++;
-      return true;
-    });
-    if(!completed)return false;
+      const item=names[row.line-1];
+      if(!item)continue;
+      try{
+        const st=await checked(item.full);
+        if(!onMatch({path:item.path,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
+      }catch(e){if(signal.aborted)throw e;stats.skipped++;}
+    }
+    return true;
   }
-  return flush();
+  const reader=directoryReader(signal);
+  let lastFlush=performance.now();
+  try{
+    for(let di=0;di<dirs.length;di++){
+      signal.throwIfAborted();
+      const dir=dirs[di]!;
+      const completed=await reader.use(dir,async()=>{
+        signal.throwIfAborted();
+        await checked(dir);
+        stats.directories=(stats.directories??0)+1;
+        const depth=dir===initial?1:relative(initial,dir).split("\\").length+1;
+        const descend=filters.depth===undefined||depth<filters.depth;
+        for await(const entry of await opendir(dir,{bufferSize:128})) {
+          signal.throwIfAborted();
+          // Slow disks should not collapse batching into one native process per file.
+          if(batch.length>=40 && performance.now()-lastFlush>=250){
+            if(!await flush())return false;
+            lastFlush=performance.now();
+          }
+          if(++stats.scanned>2000000) reject("Search scan limit reached. Narrow the path or use directory exclusions.");
+          if(entry.isSymbolicLink()){stats.skipped++;continue;}
+          if(entry.isDirectory()&&excluded.has(entry.name.toLowerCase()))continue;
+          if(entry.isFile()&&extensions.size&&!extensions.has(extname(entry.name).toLowerCase()))continue;
+          try {
+            const full=join(dir,entry.name);
+            if(glob(full,filters.excludeGlobs))continue;
+            const included=!filters.globs?.length||glob(full,filters.globs);
+            if(!included && !entry.isDirectory())continue;
+            const name=workspacePath(full);
+            const value=filters.nameOnly?entry.name:name;
+            const found=!contents&&included&&(filters.regex||matchAt(value)>=0);
+            if(!entry.isDirectory()&&!contents&&!found)continue;
+            const p=file(name,true);
+            if(entry.isDirectory()){
+              if(descend)dirs.push(p);
+              if(!found||extensions.size)continue;
+            }
+            if(found&&filters.regex){
+              pendingNames.push({path:name,full:p,value});
+              if((isolated||pendingNames.length>=512)&&!await flushNames())return false;
+              continue;
+            }
+            const st=await checked(p);
+            if(found&&!onMatch({path:name,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
+            if(contents && st.isFile() && included) {
+              if(st.size>BigInt(fileCap)){stats.oversize++;continue;}
+              const {b}=await bytes(p,0,fileCap,true,st,signal);
+              stats.filesRead=(stats.filesRead??0)+1;
+              stats.bytesRead=(stats.bytesRead??0)+b.length;
+              const text=decode(b);
+              if(!filters.regex){if(!await publish(name,text))return false;continue;}
+              if(!b.length)continue;
+              const f={name,data:b,text};
+              // BOMs, whole-file anchors and large inputs retain individual
+              // ripgrep semantics. Small ordinary files share an input batch.
+              if(isolated||text.startsWith("\ufeff")||b.length>maxBatch){
+                if(!await flush()||!await single(f))return false;
+              }else{
+                if(batch.length>=64||batchBytes+b.length+1>maxBatch){
+                  if(!await flush())return false;
+                }
+                batch.push(f);batchBytes+=b.length+1;
+              }
+            }
+          } catch(e) {if(signal.aborted) throw e;stats.skipped++;}
+        }
+        return flushNames();
+      }).catch(e=>{
+        if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
+        pendingNames.length=0;
+        stats.skipped++;
+        return true;
+      });
+      if(!completed)return false;
+    }
+    return await flush();
+  }finally{reader.close();}
 }

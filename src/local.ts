@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { blocked, validateSettings } from "./settings-policy.ts";
 
 export const base = fileURLToPath(new URL("../", import.meta.url));
@@ -22,6 +23,9 @@ export const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WIN
 export const terminalEnv={...env,PATH:[env.PATH,...policy.terminalPath].join(";")};
 export function reject(message: string): never { throw new Refusal(message); }
 export class Refusal extends Error {}
+export class DirectoryUnavailable extends Refusal {
+  constructor(){super("Directory unavailable, linked, or could not be locked.");}
+}
 export class ApprovalFailure extends Refusal {
   readonly reason:"busy"|"expired"|"declined"|"unavailable"|"cancelled"|"payload_too_large";
   constructor(reason:ApprovalFailure["reason"],message:string){super(message);this.reason=reason;}
@@ -32,22 +36,49 @@ export function redact(value: string) {
     .replace(/((?:authorization|api[_-]?key|token|password|secret|cookie|bearer)["']?\s*[:=\s]\s*).*/gi,"$1[redacted]");
 }
 const options = { windowsHide: true, env, cwd: resolve(base) };
-let busy = false;
+// One dialog at a time. A queued request has its own cancellation and never
+// inherits another request's answer or consumes its decision window.
+let reviewing = false;
+const pendingReviews = new Set<()=>void>();
+async function takeReviewSlot(signal:AbortSignal) {
+  signal.throwIfAborted();
+  if(!reviewing){reviewing=true;return;}
+  if(pendingReviews.size>=8)throw new ApprovalFailure("busy","Approval queue full. Wait for the current requests to finish.");
+  await new Promise<void>((resolve,reject)=>{
+    const cleanup=()=>{
+      pendingReviews.delete(grant);
+      signal.removeEventListener("abort",cancel);
+      clearTimeout(timer);
+    };
+    const grant=()=>{cleanup();resolve();};
+    const cancel=()=>{cleanup();reject(new ApprovalFailure("cancelled","Cancelled while waiting for local approval."));};
+    const timer=setTimeout(()=>{
+      cleanup();
+      reject(new ApprovalFailure("busy","Another approval is still open. Check the pending window on the PC."));
+    },10000);
+    signal.addEventListener("abort",cancel,{once:true});
+    pendingReviews.add(grant);
+  });
+}
+function releaseReviewSlot(){
+  const next=pendingReviews.values().next().value;
+  if(next)next();else reviewing=false;
+}
 export async function approve(action: string, data: unknown, signal: AbortSignal, image?:string, onShown?:()=>void) {
-  if (busy) throw new ApprovalFailure("busy","Another local approval is pending. Wait for it to finish before retrying.");
   signal.throwIfAborted();
   const text = JSON.stringify(data, null, 2).replace(/[\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g,
     c => "\\u" + c.charCodeAt(0).toString(16).padStart(4,"0"));
   const payload=action+"\r\n\r\n"+(image?"PREVIEW:"+image+"\r\n":"")+text.replace(/\n/g,"\r\n");
   if(payload.length>250000)throw new ApprovalFailure("payload_too_large","Approval details exceed the local preview limit. Use a smaller operation or page.");
-  busy = true;
+  await takeReviewSlot(signal);
   try {
+    signal.throwIfAborted();
     const dialog = spawn(join(base,".runtime","PrivatePC-review.exe"), ["review"],
       { ...options, windowsHide:false, signal });
     const decision=waitForApprovalDialog(dialog,signal,onShown);
     dialog.stdin.end(payload);
     await decision;
-  } finally { busy = false; }
+  } finally { releaseReviewSlot(); }
 }
 // The startup watchdog and decision watchdog are independent. The helper
 // itself enforces the 60-second decision limit; the outer watchdog only
@@ -82,6 +113,37 @@ export async function waitForApprovalDialog(dialog:ChildProcessWithoutNullStream
     if(code!==0||!shown)throw new ApprovalFailure("unavailable","Local approval interface did not complete. Check the interactive Windows session and restart Private Desktop.");
     signal.throwIfAborted();
   }finally{clearTimeout(timer);}
+}
+// Each traversal owns a helper. Avoid a new process per directory without
+// passing raw filesystem paths to ripgrep or retaining a directory tree of locks.
+export function directoryReader(signal:AbortSignal) {
+  signal.throwIfAborted();
+  const child=spawn(helper,["guard-stream"],options);
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  child.stderr.resume();
+  child.stdin.on("error",()=>{});
+  child.on("error",()=>{});
+  return {
+    async use<T>(dir:string, operation:()=>Promise<T>){
+      signal.throwIfAborted();
+      if(/[\r\n\0]/.test(dir)||!child.stdin.writable)reject("Directory helper stopped. Restart the search.");
+      const cancel=()=>child.kill();
+      const timer=setTimeout(cancel,5000);
+      signal.addEventListener("abort",cancel,{once:true});
+      try{
+        child.stdin.write(dir+"\n");
+        const reply=await lines.next();
+        signal.throwIfAborted();
+        if(reply.done)reject("Directory helper stopped. Check the installation and retry.");
+        if(reply.value!=="ready")throw new DirectoryUnavailable();
+      }finally{
+        clearTimeout(timer);
+        signal.removeEventListener("abort",cancel);
+      }
+      return operation();
+    },
+    close(){child.stdin.end();}
+  };
 }
 export async function guard<T>(paths: string[], operation: () => Promise<T>) {
   const lock = spawn(helper, ["guard"], { ...options });
@@ -121,9 +183,25 @@ export function authorizedFolders(){
     ...Array.from(driveSet,drive=>({alias:"ordinary-"+drive.toLowerCase(),path:drive+":\\"}))];
 }
 // Ordinary project configuration files and repository metadata folders.
-const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep",".prettierrc",".prettierrc.json",".eslintrc",".eslintrc.json",".stylelintrc",".stylelintrc.json",".browserslistrc",".flake8",".pylintrc",".coveragerc",".yamllint",".prettierrc.yaml",".prettierrc.yml",".prettierrc.toml",".eslintrc.yaml",".eslintrc.yml",".markdownlint.json",".markdownlint.yaml",".markdownlint.yml",".nvmrc",".node-version",".python-version",".tool-versions",".git-blame-ignore-revs",".mailmap",".yarnignore"]);
-// Recognized project metadata, not arbitrary hidden directories or credential stores.
-const ordinaryProjectDirectories=new Set([".github",".vscode",".well-known",".devcontainer",".changeset",".storybook",".husky"]);
+const ordinaryDotFiles=new Set([
+  ".babelrc",".babelrc.json",".browserslistrc",".clang-format",".clang-tidy",".commitlintrc.json",
+  ".coveragerc",".cspell.json",".dockerfile",".dockerignore",".editorconfig",".eslintcache",
+  ".eslintignore",".eslintrc",".eslintrc.json",".eslintrc.yaml",".eslintrc.yml",".flake8",
+  ".gem-version",".git-blame-ignore-revs",".gitattributes",".gitignore",".gitkeep",".gitlab-ci.yml",
+  ".gitmodules",".ignore",".java-version",".keep",".lintstagedrc",".lintstagedrc.json",
+  ".mailmap",".markdownlint-cli2.jsonc",".markdownlint.json",".markdownlint.yaml",".markdownlint.yml",".markdownlintignore",
+  ".mocharc.json",".node-version",".npm-packlist",".npmignore",".nvmrc",".nycrc",
+  ".nycrc.json",".postcssrc",".postcssrc.json",".pre-commit-config.yaml",".prettierignore",".prettierrc",
+  ".prettierrc.json",".prettierrc.toml",".prettierrc.yaml",".prettierrc.yml",".pylintrc",".python-version",
+  ".rgignore",".ruby-version",".ruffignore",".rustfmt.toml",".stylelintignore",".stylelintrc",
+  ".stylelintrc.json",".tool-versions",".yamllint",".yarnclean",".yarnignore"
+]);
+const ordinaryProjectDirectories=new Set([
+  ".azuredevops",".changeset",".circleci",".devcontainer",".github",".gitlab",
+  ".husky",".idea",".mvn",".mypy_cache",".next",".nuxt",
+  ".parcel-cache",".pytest_cache",".ruff_cache",".storybook",".svelte-kit",".turbo",
+  ".vite",".vscode",".well-known"
+]);
 export const ordinaryHiddenDirectory=(name:string)=>ordinaryProjectDirectories.has(name.toLowerCase());
 function validComponent(part:string){
   return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
@@ -169,6 +247,7 @@ export function workspacePath(p:string){
   return ordinaryAbsolute(p,true);
 }
 export function file(name: string, directory = false) {
+  if(name.length>8192)reject("Path exceeds 8192 characters. Use a shorter folder alias.");
   // Accept common Windows path spellings without accepting UNC/device paths,
   // drive-relative paths or parent traversal. Validate every remaining segment.
   if(/^[\\/]/.test(name))reject("Use an authorized drive, workspace or folder alias.");

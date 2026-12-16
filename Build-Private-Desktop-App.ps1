@@ -11,10 +11,11 @@ $target = Join-Path $PSScriptRoot 'Private Desktop.exe'
 $source = Join-Path $PSScriptRoot 'windows\Manager.cs'
 $controller = Join-Path $PSScriptRoot 'windows\Manager.ps1'
 $validator = Join-Path $PSScriptRoot 'src\settings-policy.ts'
+$devices = Join-Path $PSScriptRoot 'src\peer-policy.ts'
 $icon = Join-Path $PSScriptRoot 'assets\private-desktop.ico'
 $temp = Join-Path $PSScriptRoot ('.manager-' + [Guid]::NewGuid().ToString('N') + '.exe')
 try {
-    & $csc /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ('/out:'+$temp) ('/win32icon:'+$icon) ('/resource:'+$controller+',Manager.ps1') ('/resource:'+$validator+',settings-policy.ts') $source
+    & $csc /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ('/out:'+$temp) ('/win32icon:'+$icon) ('/resource:'+$controller+',Manager.ps1') ('/resource:'+$validator+',settings-policy.ts') ('/resource:'+$devices+',peer-policy.ts') $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temp -PathType Leaf)) { throw 'Could not compile Private Desktop.exe.' }
     if (Test-Path -LiteralPath $target) { [IO.File]::Move($temp,$target,$true) } else { [IO.File]::Move($temp,$target) }
 } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }

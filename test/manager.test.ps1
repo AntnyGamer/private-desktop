@@ -36,7 +36,7 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
     $controller = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
     [IO.File]::WriteAllText("$dir\Fixture.ps1",$fixture + [Environment]::NewLine + $controller)
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
     & "$dir\test.exe"
     if ($LASTEXITCODE) { throw 'Manager tests failed.' }

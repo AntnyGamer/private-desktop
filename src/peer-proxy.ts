@@ -2,12 +2,14 @@
 import {readFile} from "node:fs/promises";
 import {descriptor,unprotect} from "./peer.ts";
 import {z} from "zod";
+import pkg from "../package.json" with {type:"json"};
 const inputSchema=z.union([z.strictObject({status:z.literal(true)}),z.strictObject({
   tool:z.string().regex(/^[a-z][a-z0-9_]{0,70}$/).refine(n=>!["device_call","device_status","list_devices"].includes(n)),
   args:z.record(z.string(),z.unknown())
 })]);
 try{
-  let input="";for await(const chunk of process.stdin){input+=chunk.toString();if(Buffer.byteLength(input)>480000)throw new Error("Input too large");}
+  process.stdin.setEncoding("utf8");
+  let input="";for await(const chunk of process.stdin){input+=chunk;if(Buffer.byteLength(input)>480000)throw new Error("Input too large");}
   const req=inputSchema.parse(JSON.parse(input));
   const endpoint=z.strictObject({url:z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/mcp$/),secret:z.string().regex(/^[A-Za-z0-9_-]{43}$/)})
     .parse(JSON.parse(await unprotect(await readFile(descriptor,"utf8"),AbortSignal.timeout(3000))));
@@ -20,6 +22,6 @@ try{
   const result=JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if("status" in req){
     if(!Array.isArray(result.result?.tools))throw new Error("Invalid tool list");
-    console.log(JSON.stringify({tools:result.result.tools.map((t:any)=>t.name)}));
+    console.log(JSON.stringify({version:pkg.version,tools:result.result.tools.map((t:any)=>t.name)}));
   }else console.log(JSON.stringify(result));
 }catch{console.log(JSON.stringify({error:"Peer not running, refused, or request unavailable."}));process.exitCode=1;}

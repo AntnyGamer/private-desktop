@@ -68,6 +68,11 @@ internal static class ManagerTests
     {
         Open();
         Check(!Field<CheckBox>("connectOnOpen").Checked && !Field<Button>("connect").Enabled,"Unsafe defaults.");
+        var tabs = Field<TabControl>("tabs");
+        tabs.SelectedIndex = 3;
+        Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");
+        Check(Field<string>("originalDevices")=="[]","Expected empty device list.");
+        tabs.SelectedIndex = 0;
         Toggle();
         Check(!File.Exists(Started),"Checking the option must not launch a task.");
         app.Close();

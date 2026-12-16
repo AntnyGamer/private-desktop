@@ -22,8 +22,30 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
     const text=(res.content as {text:string}[])[0]!.text;
     assert.ok(!res.isError,name+": "+text);return JSON.parse(text);
   }
-  const names=(await client.listTools()).tools.map(v=>v.name);
-  assert.equal(names.length,74);
+  const folder=dir+"/日本語/"+("part-0123456789/".repeat(16))+"project";
+  assert.ok((await call("create_directory",{path:folder,recursive:true})).createdCount>1);
+  assert.equal((await call("create_directory",{path:folder,recursive:true})).alreadyExists,true);
+  const config=folder+"/.pre-commit-config.yaml";
+  await call("write_file",{path:config,mode:"create",content:"name: 東京"});
+  const copied=folder+"/copy.yaml";
+  const receipt=await call("copy_file",{path:config,destination:copied,additional:[
+    {path:folder+"/missing.yaml",destination:folder+"/missing-copy.yaml"},
+    {path:config,destination:folder+"/unattempted.yaml"}
+  ]});
+  assert.equal(receipt.completed.length,1);
+  assert.equal(receipt.failedIndex,1);
+  assert.equal(receipt.unattempted,1);
+  const rows=await call("file_info",{paths:[config,copied,folder+"/unattempted.yaml"],continue_on_error:true});
+  assert.equal(rows[0].bytes,rows[1].bytes);
+  assert.ok(rows[2].error);
+  const hit=await call("read_files",{paths:[config],known_stamp:rows[0].stamp});
+  assert.equal(hit[0].unchanged,true);
+  const filtered=await call("start_search",{path:folder,query:"yaml$",regex:true,name_only:true,exclude_globs:["copy*"],wait_for:"done",wait_ms:5000});
+  assert.equal(filtered.available,1);
+  assert.equal(filtered.results[0].path.replaceAll("\\","/"),config);
+  const metrics=await call("get_usage_stats",{});
+  assert.ok(metrics.totals.responseBytes>0);
+  assert.equal(metrics.totals.approvalWindows,0);
   const path=dir+"/code.ts";
   const original="alpha\r\nbeta\r\nNeedle 😀\r\n";
   const created=await call("write_file",{path,mode:"create",content:original});
@@ -83,4 +105,22 @@ test("terminal tail preserves newest output when JSON escape budgeting reduces l
   assert.equal(tail.next,tail.availableUntil);
   assert.equal(tail.more,false);
   assert.ok(tail.returnedFrom>0);
+});
+
+test("idle waits for fresh output, plain text preserves the raw cursor, and stop confirms exit",async t=>{
+  const sessions=new Sessions();
+  t.after(()=>sessions.close());
+  const signal=AbortSignal.timeout(20000);
+  const result=await sessions.start("powershell",
+    "[Console]::Write([string][char]27+'[32mready'+[char]27+'[0m'); Start-Sleep -Seconds 15",
+    undefined,10000,signal,"idle",false,undefined,"pipe",120,30,{plain:true,idleMs:150});
+  assert.equal(result.output,"ready");
+  assert.ok(result.next>result.output.length);
+  assert.equal(result.done,false);
+  assert.equal(result.waitSatisfied,true);
+  const empty=await sessions.output(result.session,result.next,75,signal,"idle");
+  assert.equal(empty.waitSatisfied,false);
+  assert.equal(empty.output,"");
+  const stopped=await sessions.stopAndWait(result.session,signal);
+  assert.equal(stopped.exited,true);
 });

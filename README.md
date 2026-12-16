@@ -4,6 +4,25 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome tabs. It does not use the Desktop Commander hosted service.
 
+## Version 1.7.0
+
+Open **Devices** to register Windows peers. Enter a unique device ID, a friendly name, an existing OpenSSH alias and the absolute installation folder on that machine. Edit a name in place or select a row and press Delete to remove it. Choose **Save devices** to apply changes to the next call. Keep SSH keys out of this table. Each remote PC needs a running peer launcher and an already trusted SSH host key. Status checks return a version and response time for available devices.
+
+| Task | Suggested call |
+| --- | --- |
+| Collect a command result | Use `start_process` with `wait_for=exit` and `wait_ms` up to 60000. If the process is still running, pass its session and `next` cursor to `read_process_output`. |
+| Work in a REPL | Use `terminal=native` with `wait_for=prompt` or `wait_for=idle` and optional `idle_ms`. A quiet interval starts after new output. Only exit confirms process completion. `plain_text=true` removes terminal formatting. Reuse `next` even when displayed text is shorter. |
+| Inspect a project | Use `file_info` for up to 64 paths, `read_files` or `read_multiple_files` for up to 32 text files, and `create_directory` with `recursive=true` for parent folders. Reuse `stamp` as `known_stamp` on a single read. Edits still require the current hash. |
+| Transfer several files | Specify `path` and `destination` plus up to 31 `additional` pairs in `copy_file` or `move_file`. Targets must be distinct. The first failure stops the batch and reports the completed items. Completed items stay in place. |
+| Search a large tree | Use `start_search` with `depth`, `globs`, `exclude_globs`, `exclude_directories` or `name_only`. Use `wait_for=page` or `done`, then pass `search` and `next` to `get_more_search_results`. Pages reuse saved results. |
+| Recover after an interruption | Check `get_recent_tool_calls`, then `get_tool_result` with the call ID. Inspect the session, search or changed files before retrying. Eligible results stay in memory for up to 30 minutes and can be evicted sooner. A host restart clears them. |
+
+`get_usage_stats` reports requests, completed and failed calls, approval windows actually shown, successful response payload bytes, active work, cache usage and recent latency percentiles. The statistics call counts as pending until it returns. Counters cover one host process, exclude ChatGPT confirmations and impose no monthly limit.
+
+The review window handles one decision at a time. Up to eight more requests can wait ten seconds for a slot. Each decision timer starts when its dialog appears. A long gap in health checks gives the network a fresh recovery period before the supervisor restarts an unresponsive tunnel. The supervisor never replays commands.
+
+After updating, refresh the custom MCP server’s tools in ChatGPT if a client still shows an older schema. Verify the running version with `get_capabilities`.
+
 ## Windows app
 
 Open **Private Desktop** from your desktop or Start menu and choose **Connect**. The window closes when the local tunnel reports ready. The connection keeps running. Open the app again to disconnect or change settings. A failed connection, a wait longer than a minute, or unsaved edits keep the window open.
@@ -78,6 +97,10 @@ Use `browser_snapshot` for paginated visible text and element references, `brows
 Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `browser_list` to recover an active session before retrying. The local approval window allows 60 seconds from display; the approval helper has a separate bounded startup watchdog. Browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and output review has its own approval window. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
 
 The local authenticated CONNECT proxy restricts TLS destinations and checks resolved public addresses before connecting. The browser does not provide arbitrary JavaScript, credential extraction, file uploads or downloads. Restrictions may break multi-domain sites and login flows. Website scripts and GET navigation may have side effects; sensitive-field recognition and redaction are best-effort, not a complete security sandbox. Treat page content as untrusted.
+
+## Updating an existing installation
+
+Disconnect, close the manager and stop any peer launcher for this installation. Back up local source changes. Extract the reviewed source ZIP into the existing installation folder, with `package.json` at the same level as the old file. Run `Setup-Private-Desktop.cmd` and reopen the app. The ZIP excludes personal settings, peer registrations, saved profiles, workspaces and installed dependencies. Setup preserves existing configuration, verifies the pinned executables and reuses Node dependencies when the recorded lockfile and installed package versions match. Pass `-Repair` to the PowerShell setup script for a clean Node dependency reinstall or `-NoShortcuts` to leave shortcuts alone.
 
 ## Installation and checks
 

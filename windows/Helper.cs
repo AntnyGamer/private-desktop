@@ -37,29 +37,44 @@ class Helper {
 
     // Hold each ancestor against rename/deletion. Inspect the opened object itself,
     // including non-symlink reparse tags. The parent owns this process via stdin.
-    static int Guard() {
+    static bool HoldDirectory(string path, List<SafeFileHandle> held) {
+        if (path.Length < 3 || !Char.IsLetter(path[0]) || path[1] != ':' || path[2] != '\\') return false;
+        string p = @"\\?\" + path.Substring(0, 2);
+        foreach (string part in path.Substring(3).Split('\\')) {
+            if (part.Length == 0) continue;
+            if (part == "." || part == ".." || part.IndexOfAny(new[]{'/', ':', '\0'}) >= 0) return false;
+            p += "\\" + part;
+            var h = CreateFile(p, 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            held.Add(h);
+            Tag tag;
+            if (h.IsInvalid || !GetFileInformationByHandleEx(h, 9, out tag, 8)
+                || (tag.attributes & 0x410) != 0x10) return false;
+        }
+        return true;
+    }
+    static int Guard(bool sequential) {
         var held = new List<SafeFileHandle>();
         try {
             string line;
             while ((line = Console.ReadLine()) != null) {
+                // A scan has at most one directory in use. It sends the next
+                // path only after enumeration and all guarded reads finish.
+                if (sequential) {
+                    foreach (var handle in held) handle.Dispose();
+                    held.Clear();
+                    Console.WriteLine(HoldDirectory(line,held) ? "ready" : "unavailable");
+                    Console.Out.Flush();
+                    continue;
+                }
                 if (line == "") {
                     Console.WriteLine("ready");
                     Console.Out.Flush();
                     Console.ReadLine();
                     return 0;
                 }
-                string p = Path.GetPathRoot(line);
-                foreach (string part in line.Substring(p.Length).Split('\\')) {
-                    if (part.Length == 0) continue;
-                    p = Path.Combine(p, part);
-                    var h = CreateFile(p, 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
-                    held.Add(h);
-                    Tag tag;
-                    if (h.IsInvalid || !GetFileInformationByHandleEx(h, 9, out tag, 8)
-                        || (tag.attributes & 0x410) != 0x10) return 1;
-                }
+                if (!HoldDirectory(line,held)) return 1;
             }
-            return 1;
+            return sequential ? 0 : 1;
         } finally { foreach (var h in held) h.Dispose(); }
     }
 
@@ -243,7 +258,7 @@ class Helper {
             Console.InputEncoding = new UTF8Encoding(false);
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);
-            if (args[0] == "guard") return Guard();
+            if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
             if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts", args);
             if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop", args);
             if (args[0] == "session") return Run(args[1], args[2]);

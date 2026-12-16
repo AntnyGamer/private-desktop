@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Security.Principal;
@@ -27,6 +28,9 @@ internal sealed class PrivateDesktopManager : Form
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
     private readonly CheckBox connectOnOpen = new CheckBox();
+    private readonly DataGridView devices = new DataGridView();
+    private string originalDevices;
+    private bool devicesEdited;
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
     private readonly Label profileState = new Label(), startupState = new Label();
@@ -47,12 +51,22 @@ internal sealed class PrivateDesktopManager : Form
         using (var reader = new StreamReader(stream, Encoding.UTF8)) return reader.ReadToEnd();
     }
 
+    // Keep the embedded controller well within Windows' command line limit.
+    private static readonly Lazy<string> Controller = new Lazy<string>(() => {
+        using (var buffer = new MemoryStream()) {
+            byte[] bytes = Encoding.UTF8.GetBytes(Resource("Manager.ps1"));
+            using (var zip = new GZipStream(buffer,CompressionMode.Compress,true))
+                zip.Write(bytes,0,bytes.Length);
+            return "$b=[IO.MemoryStream]::new([Convert]::FromBase64String('" + Convert.ToBase64String(buffer.ToArray()) +
+                "'));$z=[IO.Compression.GZipStream]::new($b,[IO.Compression.CompressionMode]::Decompress);" +
+                "$r=[IO.StreamReader]::new($z);try{$source=$r.ReadToEnd()}finally{$r.Dispose()};& ([scriptblock]::Create($source))";
+        }
+    });
     private static async Task<Dictionary<string, object>> Call(Dictionary<string, object> request)
     {
         // The only process argument is fixed embedded controller code. User values
         // (especially the new key) are sent over a redirected private stdin pipe.
-        string code = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("Manager.ps1")));
-        string command = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + code + "'))))";
+        string command = Controller.Value;
         var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe"),
             "-NoLogo -NoProfile -NonInteractive -Command \"" + command + "\"") {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
@@ -303,6 +317,29 @@ internal sealed class PrivateDesktopManager : Form
         Field(advanced, "Blocked command terms (one per line)", blocked);
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
+        var peers = Page(tabs, "Devices");
+        Add(peers, LabelOf("Other Windows PCs",true));
+        Add(peers, LabelOf("Use an existing SSH alias and the Private Desktop folder on each PC. Start the peer launcher on that PC before connecting."));
+        devices.Height = 270;
+        devices.BackgroundColor = Color.White;
+        devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        devices.AllowUserToResizeRows = false;
+        devices.RowHeadersWidth = 36;
+        devices.Columns.Add("id","Device ID");
+        devices.Columns.Add("name","Name");
+        devices.Columns.Add("host","SSH alias");
+        devices.Columns.Add("install","Remote installation folder");
+        devices.Columns["install"].FillWeight=200;
+        devices.CellValueChanged += delegate { if(!updating)devicesEdited=true; };
+        devices.UserDeletedRow += delegate { if(!updating)devicesEdited=true; };
+        Add(peers,devices);
+        Add(peers,LabelOf(@"Type in the blank row to add a PC. Select a row and press Delete to remove it. Never enter passwords or keys."));
+        Add(peers,Row(ButtonOf("Save devices",async()=>await EditDevices(true),true),
+            ButtonOf("Reload",async()=>await EditDevices(false))));
+        tabs.SelectedIndexChanged += async delegate {
+            if (tabs.SelectedTab == peers.Parent && originalDevices == null && !busy && !string.IsNullOrEmpty(root))
+                await EditDevices(false);
+        };
         foreach (TextBox b in new[]{workspace, drives, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
         foreach (CheckBox b in new[]{writable, review, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
@@ -320,7 +357,7 @@ internal sealed class PrivateDesktopManager : Form
     private bool ProfileEdited() {
         return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text != savedTunnel || mode.SelectedIndex != savedMode));
     }
-    private bool HasEdits() { return dirty || ProfileEdited(); }
+    private bool HasEdits() { return dirty || ProfileEdited() || devicesEdited || devices.IsCurrentCellDirty; }
     private bool Confirm(string text) {
         confirming = true;
         try { return MessageBox.Show(this, text, "Private Desktop", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
@@ -418,6 +455,8 @@ internal sealed class PrivateDesktopManager : Form
         saveSettings.Enabled = saveAdvanced.Enabled = idle && settings != null;
         tabs.Enabled = !busy;
         tabs.TabPages[1].Enabled = tabs.TabPages[2].Enabled = loaded;
+        tabs.TabPages[3].Enabled = loaded;
+        devices.Enabled = !busy && loaded && originalDevices != null;
         tunnel.Enabled = key.Enabled = mode.Enabled = loaded;
         connectOnOpen.Enabled = ready;
         UseWaitCursor = busy;
@@ -509,6 +548,41 @@ internal sealed class PrivateDesktopManager : Form
     {
         if (dirty && !Confirm("Discard unsaved settings and reload?")) return;
         await RefreshStatus(true);
+    }
+    private async Task EditDevices(bool save)
+    {
+        if (busy || !devices.EndEdit()) return;
+        var request=Request(save?"saveDevices":"readDevices");
+        if(save) {
+            if(originalDevices==null) { ShowError("Reload the device list first."); return; }
+            var rows=new List<Dictionary<string,string>>();
+            foreach(DataGridViewRow row in devices.Rows){
+                if(row.IsNewRow)continue;
+                var item=new Dictionary<string,string>();
+                foreach(DataGridViewColumn col in devices.Columns)
+                    item[col.Name]=Convert.ToString(row.Cells[col.Index].Value).Trim();
+                rows.Add(item);
+            }
+            if(!Confirm("Save these SSH destinations for future device calls? Each remote PC keeps its own approval policy."))return;
+            request["devices"]=rows;
+            request["original"]=originalDevices;
+            request["validator"]=Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("peer-policy.ts")));
+        } else if(devicesEdited && !Confirm("Discard device changes and reload?"))return;
+        busy=true; revision++; UpdateButtons();
+        try{
+            var data=await Call(request);
+            string raw=TextValue(data,"devices");
+            var records=Json.Deserialize<List<Dictionary<string,string>>>(raw);
+            if(records==null || records.Any(x=>x==null || !new[]{"id","name","host","install"}.All(x.ContainsKey)))throw new InvalidOperationException("Check peers.json before reloading.");
+            updating=true;
+            devices.Rows.Clear();
+            foreach(var item in records)
+                devices.Rows.Add(item["id"],item["name"],item["host"],item["install"]);
+            originalDevices=raw; devicesEdited=false;
+            notice.ForeColor=Muted;
+            notice.Text=save?"Devices saved. Changes apply on the next device call.":"";
+        }catch(Exception ex){ShowError(ex.Message);}
+        finally{updating=false;busy=false;UpdateButtons();}
     }
     private async Task SaveSettings()
     {

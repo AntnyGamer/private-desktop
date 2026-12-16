@@ -47,6 +47,7 @@ export async function supervise(options:{
     child.once("error",()=>{audit("tunnel.process_error | attempt="+current);});
     child.once("close",(code,reason)=>{ended=true;exitCode=code;exitSignal=reason;closeResolve();});
     let readySince:number|undefined,unreadySince=performance.now(),last:boolean|undefined,waiting=0,shutdownFailed=false;
+    let lastCheck=Date.now();
     const wake=new AbortController();
     void closed.then(()=>wake.abort());
     const waitSignal=AbortSignal.any([signal,wake.signal]);
@@ -54,6 +55,14 @@ export async function supervise(options:{
       while(!waitSignal.aborted){
         const ok=await options.ready(current,waitSignal).catch(()=>false);
         if(waitSignal.aborted)break;
+        // A suspended PC has not had a chance to reconnect. Count time from
+        // the first fresh check, without discarding a healthy client or replaying work.
+        const checked=Date.now();
+        if(checked-lastCheck>45000){
+          unreadySince=performance.now();readySince=undefined;waiting=0;
+          audit("tunnel.check_gap | Rechecking readiness after a long pause.");
+        }
+        lastCheck=checked;
         if(ok!==last)audit(ok?"tunnel.ready":"tunnel.waiting");
         last=ok;
         if(ok){
