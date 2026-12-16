@@ -12,6 +12,14 @@ try {
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
 if(-not $acquired){throw 'This installation already has a launcher running.'}
+$hostPath=Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe'
+$until=[DateTime]::UtcNow.AddSeconds(5)
+do {
+    $remaining=@(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    if($remaining.Count){Start-Sleep -Milliseconds 200}
+} while($remaining.Count -and [DateTime]::UtcNow -lt $until)
+if($remaining.Count){throw 'Previous Private Desktop helper is still running. Close its launcher before reconnecting.'}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -66,6 +74,8 @@ $info = [Diagnostics.ProcessStartInfo]::new()
 if ($Desktop) {
     $info.FileName = Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe'
     $info.ArgumentList.Add('host')
+    $info.ArgumentList.Add([string]$PID)
+    $info.ArgumentList.Add([string]((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks))
 } else {
     $info.FileName = Join-Path $env:ProgramFiles 'nodejs\node.exe'
     $info.ArgumentList.Add('src/start.ts')

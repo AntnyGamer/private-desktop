@@ -42,10 +42,23 @@ function Register-Connection([bool]$startup) {
     if ($startup) { $options.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name }
     Register-ScheduledTask @options | Out-Null
 }
+function Remaining-Helpers {
+    $hostPath = Join-Path $root '.runtime\PrivatePC-v2.exe'
+    @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+}
+function Wait-Helpers {
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $remaining = @(Remaining-Helpers)
+        if ($remaining.Count) { Start-Sleep -Milliseconds 200 }
+    } while ($remaining.Count -and [DateTime]::UtcNow -lt $until)
+    if ($remaining.Count) { Fail 'A previous Private Desktop host is still running. Close its launcher before reconnecting.' }
+}
 function Acquire-Launcher {
     if ($script:locked) { return }
     try { $script:locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $script:locked = $true }
     if (-not $script:locked) { Fail 'A connection is running. Disconnect it before changing local configuration.' }
+    Wait-Helpers
 }
 function Release-Launcher {
     if ($script:locked) { $mutex.ReleaseMutex(); $script:locked = $false }
@@ -63,6 +76,7 @@ function Stop-Connection {
         try { $script:locked = $mutex.WaitOne(250) } catch [Threading.AbandonedMutexException] { $script:locked = $true }
     } while (-not $script:locked -and [DateTime]::UtcNow -lt $until)
     if (-not $script:locked) { Fail 'A manual connection is still active. Close its own launcher window first.' }
+    Wait-Helpers
 }
 function Start-Connection {
     if (-not [IO.File]::Exists($profilePath)) { Fail 'Save a connection profile before connecting.' }
@@ -104,8 +118,9 @@ function Status {
     if ($available) { $mutex.ReleaseMutex() }
     $running = -not $available
     $taskRunning = $t -and $t.State -eq 'Running'
-    $state = if ($taskRunning) { 'Starting / running' } elseif ($running) { 'Manual connection running' } else { 'Disconnected' }
-    $detail = if ($taskRunning) { 'Waiting for local tunnel status.' } elseif ($running) { 'Close the original launcher to disconnect.' } else { 'Connect when ready.' }
+    $remaining = (-not $running -and -not $taskRunning -and @(Remaining-Helpers).Count -gt 0)
+    $state = if ($taskRunning) { 'Starting / running' } elseif ($running) { 'Manual connection running' } elseif ($remaining) { 'Previous host still running' } else { 'Disconnected' }
+    $detail = if ($taskRunning) { 'Waiting for local tunnel status.' } elseif ($running -or $remaining) { 'Close the original launcher to disconnect.' } else { 'Connect when ready.' }
     if ($taskRunning) {
         $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\'
         $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
@@ -122,7 +137,7 @@ function Status {
             }
         }
     }
-    return @{saved=$saved;mode=$mode;tunnel=$id;running=([bool]($running -or $taskRunning));managed=([bool]$taskRunning);startup=([bool]($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1));state=$state;detail=$detail;version=([IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFrom-Json).version;settings=[IO.File]::ReadAllText($settingsPath)}
+    return @{saved=$saved;mode=$mode;tunnel=$id;running=([bool]($running -or $taskRunning -or $remaining));managed=([bool]$taskRunning);startup=([bool]($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1));state=$state;detail=$detail;version=([IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFrom-Json).version;settings=[IO.File]::ReadAllText($settingsPath)}
 }
 $mutex = $null
 $script:locked = $false

@@ -191,8 +191,35 @@ class Helper {
             offset += (int)written;
         }
     }
-    static int Run(string program, string args, bool diagnosticConsole = false) {
+    // A scheduled task may terminate PowerShell without running its finally
+    // block. Hold the actual launcher process handle, not just a recyclable PID.
+    static void WatchLauncher(string[] launch) {
+        int pid;
+        long ticks;
+        if (launch.Length != 3 || !int.TryParse(launch[1], out pid) || !long.TryParse(launch[2], out ticks))
+            throw new InvalidOperationException("Missing launcher identity.");
+        var parent = Process.GetProcessById(pid);
+        try {
+            // Reading Handle first retains a handle even if that process exits.
+            IntPtr handle = parent.Handle;
+            if (handle == IntPtr.Zero || parent.StartTime.ToUniversalTime().Ticks != ticks || parent.HasExited)
+                throw new InvalidOperationException("Launcher has exited or changed.");
+        } catch { parent.Dispose(); throw; }
+        var watcher = new System.Threading.Thread(delegate() {
+            try { parent.WaitForExit(); }
+            finally {
+                parent.Dispose();
+                // The helper owns a kill-on-close job containing all descendants.
+                Environment.Exit(0);
+            }
+        });
+        watcher.IsBackground = true;
+        watcher.Start();
+    }
+    static int Run(string program, string args, string[] launcher = null) {
         OwnJob();
+        if (launcher != null) WatchLauncher(launcher);
+        bool diagnosticConsole = launcher != null;
         var info = new ProcessStartInfo(program, args) {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
@@ -217,8 +244,8 @@ class Helper {
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);
             if (args[0] == "guard") return Guard();
-            if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts", true);
-            if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop", true);
+            if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts", args);
+            if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop", args);
             if (args[0] == "session") return Run(args[1], args[2]);
         } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
         return 2;
