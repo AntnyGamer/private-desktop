@@ -2,7 +2,7 @@
 // owned by that job. Only the parent session manager supplies this protocol.
 import {createInterface} from "node:readline";
 import pty from "node-pty";
-import {env} from "./local.ts";
+import {env,terminalEnv} from "./local.ts";
 import {z} from "zod";
 const shell=z.enum(["powershell","cmd"]);
 const launch=z.strictObject({shell,command:z.string().optional(),cols:z.int().min(20).max(300),rows:z.int().min(5).max(100)});
@@ -27,7 +27,7 @@ rl.on("line",line=>{
       const bin=ps?"C:\\Program Files\\PowerShell\\7\\pwsh.exe":env.ComSpec;
       const args=ps?["-NoLogo","-NoProfile",...(a.command?["-EncodedCommand",Buffer.from(a.command,"utf16le").toString("base64")]:[])]:
         a.command?["/D","/Q","/S","/C",a.command]:["/D","/Q"];
-      terminal=pty.spawn(bin,args,{cwd:process.cwd(),env:{...env,TERM:"xterm-256color"},name:"xterm-256color",cols:a.cols,rows:a.rows,useConpty:true});
+      terminal=pty.spawn(bin,args,{cwd:process.cwd(),env:{...terminalEnv,TERM:"xterm-256color"},name:"xterm-256color",cols:a.cols,rows:a.rows,useConpty:true});
       terminal.onData(data=>{if(!ended)process.stdout.write(data);});
       terminal.onExit(({exitCode})=>{
         if(ended)return;

@@ -11,6 +11,7 @@ export const policy = z.strictObject({
   root: z.string().min(1), ordinaryDrives:z.array(z.string().regex(/^[A-Z]$/)).max(26).default([]), additionalRoots:z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),z.string().min(1)).default({}), writable: z.boolean(),
   shells: z.array(z.enum(["powershell","cmd","ssh"])),
   blockedTerms: z.array(z.string().min(1)), sshHosts: z.array(z.string()),
+  terminalPath: z.array(z.string().max(1024).regex(/^[A-Za-z]:\\[^;\r\n\0]*$/)).max(32).default([]),
   sessionMinutes: z.int().min(1).max(30000), maxSessions: z.int().min(1).max(64),
   outputKiB: z.int().min(16).max(65536), editMiB: z.int().min(1).max(64),
   reviewOutput: z.boolean()
@@ -30,6 +31,9 @@ export const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WIN
   ComSpec: "C:\\Windows\\System32\\cmd.exe", PATHEXT: ".COM;.EXE;.BAT;.CMD",
   PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\OpenSSH;C:\\Program Files\\PowerShell\\7;C:\\Program Files\\Git\\cmd;C:\\Program Files\\nodejs"
 };
+// Extra executable directories are chosen locally; never inherit the host's
+// complete environment or apply additional PATH entries to the bridge/helpers.
+export const terminalEnv={...env,PATH:[env.PATH,...policy.terminalPath].join(";")};
 export function reject(message: string): never { throw new Refusal(message); }
 export class Refusal extends Error {}
 export class ApprovalFailure extends Refusal {
@@ -146,8 +150,10 @@ export function authorizedFolders(){
     ...Array.from(driveSet,drive=>({alias:"ordinary-"+drive.toLowerCase(),path:drive+":\\"}))];
 }
 // Ordinary project configuration files and repository metadata folders.
-const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep",".prettierrc",".prettierrc.json",".eslintrc",".eslintrc.json",".stylelintrc",".stylelintrc.json",".browserslistrc",".flake8",".pylintrc",".coveragerc",".yamllint"]);
-export const ordinaryHiddenDirectory=(name:string)=>name.toLowerCase()===".github";
+const ordinaryDotFiles=new Set([".gitignore",".gitattributes",".gitkeep",".editorconfig",".npmignore",".prettierignore",".eslintignore",".dockerignore",".ruffignore",".markdownlintignore",".keep",".prettierrc",".prettierrc.json",".eslintrc",".eslintrc.json",".stylelintrc",".stylelintrc.json",".browserslistrc",".flake8",".pylintrc",".coveragerc",".yamllint",".prettierrc.yaml",".prettierrc.yml",".prettierrc.toml",".eslintrc.yaml",".eslintrc.yml",".markdownlint.json",".markdownlint.yaml",".markdownlint.yml",".nvmrc",".node-version",".python-version",".tool-versions",".git-blame-ignore-revs",".mailmap",".yarnignore"]);
+// Recognized project metadata, not arbitrary hidden directories or credential stores.
+const ordinaryProjectDirectories=new Set([".github",".vscode",".well-known",".devcontainer",".changeset",".storybook",".husky"]);
+export const ordinaryHiddenDirectory=(name:string)=>ordinaryProjectDirectories.has(name.toLowerCase());
 function validComponent(part:string){
   return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
     !/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.|$)/i.test(part);
@@ -172,8 +178,9 @@ function ordinaryAbsolute(name:string,directory:boolean){
   if(profilePath){
     if(full.slice(0,2).toLowerCase()!==systemDrive)reject("Other profile locations are protected.");
     if(parts.length===1 && directory)return full;
-    if(!profile||!(lower===profile||lower.startsWith(profile+"\\")))reject("Other user profiles are protected.");
-    if(lower===profile&&!directory)reject("User profile root cannot be modified.");
+    const shared=systemDrive+"\\users\\public";
+    if(!(profile&&(lower===profile||lower.startsWith(profile+"\\")))&&!(lower===shared||lower.startsWith(shared+"\\")))reject("Other user profiles are protected.");
+    if((lower===profile||lower===shared)&&!directory)reject("User profile root cannot be modified.");
   }
   if(!directory && (lower===app||app.startsWith(lower+"\\")||Array.from(roots.values()).some(v=>{const r=v.toLowerCase();return r===lower||r.startsWith(lower+"\\");})))
     reject("Authorized roots and installation ancestors cannot be modified.");

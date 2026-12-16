@@ -48,7 +48,7 @@ async function main() {
       "bridge.stopped":"Local bridge stopped.",
       "tunnel.exited":"Tunnel client exited unexpectedly.",
       "request.failed":"HTTP/MCP request failed before a tool response.",
-      "mode.routine":"Saved ROUTINE mode: ordinary authorized file and diagnostic tools approved; sensitive operations require local review.",
+      "mode.routine":"ROUTINE mode: ordinary authorized file and diagnostic tools approved; sensitive operations require local review.",
       "mode.review":"REVIEW mode: actions require local approval.",
       "mode.trusted":"One-session TRUST mode; sensitive operations still require review.",
       "mode.probe":"Connection test only."

@@ -1,7 +1,8 @@
 #Requires -Version 7.0
-param([switch]$Desktop,[switch]$Unattended,[switch]$ManualReview)
+param([switch]$Desktop,[switch]$Unattended,[switch]$ManualReview,[switch]$TrustedSession)
 $ErrorActionPreference = 'Stop'
-if ($Unattended -and $ManualReview){throw 'Choose either saved automatic mode or a manual review session.'}
+if (($Unattended -and ($ManualReview -or $TrustedSession)) -or ($ManualReview -and $TrustedSession)){throw 'Choose one launch mode.'}
+if ($TrustedSession -and -not $Desktop){throw 'Trusted session is available only for the desktop launcher.'}
 if ($Unattended -and -not $Desktop) {throw 'Unattended mode is for the reviewed desktop only.'}
 $installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
 $mutex=[Threading.Mutex]::new($false,"Local\PrivatePC-$installHash")
@@ -24,14 +25,20 @@ if($useSaved){
 if ($Desktop) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'settings.json') -PathType Leaf)) { throw 'Run Setup-Private-Desktop.ps1 locally before starting Private Desktop.' }
     $settings = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'settings.json') | ConvertFrom-Json
-    if($useSaved){Write-Host ('Private PC | Saved '+$profile.mode+' approval mode. Close or stop the task to disconnect.')}elseif($Unattended){Write-Host 'Private PC | Automatic reviewed session. Close or stop the task to disconnect.'}else{Write-Host 'Private PC | Manual session. Close this window or press Ctrl+C to disconnect.'}
+    if($TrustedSession){Write-Host 'Private PC | One-time trusted session. Close this window or press Ctrl+C to disconnect.'}elseif($useSaved){Write-Host ('Private PC | Saved '+$profile.mode+' approval mode. Close or stop the task to disconnect.')}elseif($Unattended){Write-Host 'Private PC | Automatic reviewed session. Close or stop the task to disconnect.'}else{Write-Host 'Private PC | Manual session. Close this window or press Ctrl+C to disconnect.'}
     Write-Host "Default workspace: $($settings.root)"
     if($settings.ordinaryDrives){Write-Host ("Ordinary authorized drives: "+($settings.ordinaryDrives -join ", "))}
-    if($useSaved -or $Unattended){Write-Host 'Duration: until stopped.'}else{Write-Host "Session duration: $($settings.sessionMinutes) minutes"}
+    if(($useSaved -and -not $TrustedSession) -or $Unattended){Write-Host 'Duration: until stopped.'}else{Write-Host "Session duration: $($settings.sessionMinutes) minutes"}
     Write-Host 'TRUST allows callers on this tunnel to use many enabled tools without local review. Sensitive operations still require approval.'
     Write-Host 'Commands run as you. They can reach files, credentials and network resources outside the workspace.' -ForegroundColor Yellow
     Write-Host 'Use only on your private personal tunnel. ChatGPT may still request confirmation.'
-    $grant = if($useSaved){[string]$profile.mode}elseif($Unattended -or $ManualReview){''}else{Read-Host 'Type TRUST to grant this session once, or press Enter for individual reviews'}
+    $grant = if($TrustedSession){
+        if((Read-Host 'Type TRUST to authorize this session only (including shell commands); press Enter to cancel') -cne 'TRUST'){Write-Host 'Launch cancelled.';return}
+        'trusted'
+    }elseif($useSaved){[string]$profile.mode}elseif($Unattended -or $ManualReview){''}else{
+        $choice=Read-Host 'Type ROUTINE for ordinary actions, TRUST for this session only, or Enter for individual reviews'
+        if($choice -ceq 'TRUST'){'trusted'}elseif($choice -ceq 'ROUTINE'){'routine'}elseif($choice -ceq ''){''}else{throw 'Invalid approval preference.'}
+    }
 } else {
     Write-Host 'Private PC browser test for a dedicated personal OpenAI tunnel.'
     Write-Host 'Entering credentials authorizes one temporary receipt per surface for 30 minutes.'
@@ -66,9 +73,9 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
 $info.Environment.Clear()
-if ($Unattended -or $useSaved) { $info.Environment['PRIVATE_PC_UNATTENDED'] = '1' }
-if ($useSaved -and $grant -ceq 'routine') {$info.Environment['PRIVATE_PC_GRANT']='routine'}
-if ($Desktop -and -not $useSaved -and $grant -ceq 'TRUST') { $info.Environment['PRIVATE_PC_GRANT'] = 'trusted' }
+if ($Unattended -or ($useSaved -and -not $TrustedSession)) { $info.Environment['PRIVATE_PC_UNATTENDED'] = '1' }
+if ($Desktop -and $grant -ceq 'routine') {$info.Environment['PRIVATE_PC_GRANT']='routine'}
+if ($Desktop -and -not $Unattended -and $grant -ceq 'trusted') { $info.Environment['PRIVATE_PC_GRANT'] = 'trusted' }
 foreach ($name in @('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)','ProgramW6432')) {
     $info.Environment[$name] = [Environment]::GetEnvironmentVariable($name)
 }

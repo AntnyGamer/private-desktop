@@ -2,7 +2,7 @@ import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { promisify } from "node:util";
-import { helper, env, root, guard, policy, reject, redact, file, base } from "./local.ts";
+import { helper, env, terminalEnv, root, guard, policy, reject, redact, file, base } from "./local.ts";
 import {join} from "node:path";
 import { getProcessWaitLimit } from "../vendor/desktop-commander/wait.ts";
 
@@ -125,7 +125,7 @@ export class Sessions {
     const s=await guard([directory],async()=>{
       signal.throwIfAborted();
       if (this.closing || this.list().filter(x=>!x.done).length>=policy.maxSessions) reject("Session capacity reached.");
-      const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env,windowsHide:true});
+      const child=spawn(helper,native?["session","C:\\Program Files\\nodejs\\node.exe",'"'+join(base,"src","pty-worker.ts")+'"']:["session",bin,args],{cwd:directory,env:mode==="ssh"?env:terminalEnv,windowsHide:true});
       const record:Session={id:randomUUID(),mode,child,created:Date.now(),text:"",dropped:0,
         done:false,status:null,native,shareFrom:0,shareOutput:shareOutput&&mode!=="ssh",changed:new EventEmitter()};
       this.entries.set(record.id,record);
