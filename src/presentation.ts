@@ -104,6 +104,7 @@ export function consoleMessage(event:string, description?:string):string|undefin
   }
   const [,name,stage]=tool;
   const label=presentation[name!]?.[0] ?? name;
+  if(stage==="approval.card")return "🔐 "+label+" — review the request in ChatGPT.";
   if(stage==="approval.waiting")
     return "🔐 "+label+(event.includes("phase=output")?" — review the output in Windows.":" — waiting for your approval in Windows.");
   if(stage==="failed") return "⚠️ "+event;

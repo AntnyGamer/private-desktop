@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Security.Principal;
@@ -26,8 +27,12 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox connectOnOpen = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox(), chatReview = new CheckBox();
+    private readonly DataGridView devices = new DataGridView();
+    private string originalDevices;
+    private bool devicesEdited;
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
+    private readonly TextBox workspaceCommands = new TextBox();
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
     private readonly Label profileState = new Label(), startupState = new Label();
     private readonly TabControl tabs = new TabControl();
@@ -47,12 +52,22 @@ internal sealed class PrivateDesktopManager : Form
         using (var reader = new StreamReader(stream, Encoding.UTF8)) return reader.ReadToEnd();
     }
 
+    // Keep the embedded controller well within Windows' command line limit.
+    private static readonly Lazy<string> Controller = new Lazy<string>(() => {
+        using (var buffer = new MemoryStream()) {
+            byte[] bytes = Encoding.UTF8.GetBytes(Resource("Manager.ps1"));
+            using (var zip = new GZipStream(buffer,CompressionMode.Compress,true))
+                zip.Write(bytes,0,bytes.Length);
+            return "$b=[IO.MemoryStream]::new([Convert]::FromBase64String('" + Convert.ToBase64String(buffer.ToArray()) +
+                "'));$z=[IO.Compression.GZipStream]::new($b,[IO.Compression.CompressionMode]::Decompress);" +
+                "$r=[IO.StreamReader]::new($z);try{$source=$r.ReadToEnd()}finally{$r.Dispose()};& ([scriptblock]::Create($source))";
+        }
+    });
     private static async Task<Dictionary<string, object>> Call(Dictionary<string, object> request)
     {
         // The only process argument is fixed embedded controller code. User values
         // (especially the new key) are sent over a redirected private stdin pipe.
-        string code = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("Manager.ps1")));
-        string command = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + code + "'))))";
+        string command = Controller.Value;
         var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe"),
             "-NoLogo -NoProfile -NonInteractive -Command \"" + command + "\"") {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
@@ -290,12 +305,18 @@ internal sealed class PrivateDesktopManager : Form
         Add(general, LabelOf("Ordinary files on these drives are accessible. Protected paths and Windows permissions still apply."));
         Add(general, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
         Check(writable, "Allow file edits"); Check(review, "Review output when required"); Add(general, Row(writable, review));
+        Check(chatReview, "Review local terminal requests in ChatGPT (Routine mode)");
+        Add(general, Row(chatReview));
+        Add(general, LabelOf("Use only with a private, trusted ChatGPT connection that supports approval cards. Refresh the connector after changing this setting."));
         Check(ps, "PowerShell"); Check(cmd, "CMD"); Check(ssh, "SSH"); Add(general, LabelOf("Allowed shells", true)); Add(general, Row(ps, cmd, ssh));
         Limit(minutes, 1, 30000); Limit(sessions, 1, 64); Limit(output, 16, 65536); Limit(edit, 1, 64);
         Add(general, LabelOf("Resource limits", true)); Add(general, Row(LimitField("Session minutes", minutes), LimitField("Terminal sessions", sessions), LimitField("Output KiB", output), LimitField("Edit MiB", edit)));
         saveSettings = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(general, Row(saveSettings, ButtonOf("Reload", async () => await ReloadSettings())));
         var advanced = Page(tabs, "Advanced");
+        MultiBox(workspaceCommands);
+        Field(advanced, "Always allow these exact workspace commands in Routine mode", workspaceCommands);
+        Add(advanced, LabelOf("One per line. Begin each line with cmd or powershell and a space. Output is shared automatically. No wildcards or passwords."));
         MultiBox(roots); MultiBox(paths); MultiBox(hosts); MultiBox(blocked);
         Field(advanced, "Additional folders (alias=C:\\path, one per line)", roots);
         Field(advanced, "Extra terminal PATH directories (one per line)", paths);
@@ -303,8 +324,31 @@ internal sealed class PrivateDesktopManager : Form
         Field(advanced, "Blocked command terms (one per line)", blocked);
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
-        foreach (TextBox b in new[]{workspace, drives, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
-        foreach (CheckBox b in new[]{writable, review, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
+        var peers = Page(tabs, "Devices");
+        Add(peers, LabelOf("Other Windows PCs",true));
+        Add(peers, LabelOf("Use an existing SSH alias and the Private Desktop folder on each PC. Start the peer launcher on that PC before connecting."));
+        devices.Height = 270;
+        devices.BackgroundColor = Color.White;
+        devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        devices.AllowUserToResizeRows = false;
+        devices.RowHeadersWidth = 36;
+        devices.Columns.Add("id","Device ID");
+        devices.Columns.Add("name","Name");
+        devices.Columns.Add("host","SSH alias");
+        devices.Columns.Add("install","Remote installation folder");
+        devices.Columns["install"].FillWeight=200;
+        devices.CellValueChanged += delegate { if(!updating)devicesEdited=true; };
+        devices.UserDeletedRow += delegate { if(!updating)devicesEdited=true; };
+        Add(peers,devices);
+        Add(peers,LabelOf(@"Type in the blank row to add a PC. Select a row and press Delete to remove it. Never enter passwords or keys."));
+        Add(peers,Row(ButtonOf("Save devices",async()=>await EditDevices(true),true),
+            ButtonOf("Reload",async()=>await EditDevices(false))));
+        tabs.SelectedIndexChanged += async delegate {
+            if (tabs.SelectedTab == peers.Parent && originalDevices == null && !busy && !string.IsNullOrEmpty(root))
+                await EditDevices(false);
+        };
+        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
+        foreach (CheckBox b in new[]{writable, review, chatReview, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
         Controls.Add(tabs); Controls.Add(notice); Controls.Add(header);
         timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
@@ -320,7 +364,7 @@ internal sealed class PrivateDesktopManager : Form
     private bool ProfileEdited() {
         return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text != savedTunnel || mode.SelectedIndex != savedMode));
     }
-    private bool HasEdits() { return dirty || ProfileEdited(); }
+    private bool HasEdits() { return dirty || ProfileEdited() || devicesEdited || devices.IsCurrentCellDirty; }
     private bool Confirm(string text) {
         confirming = true;
         try { return MessageBox.Show(this, text, "Private Desktop", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
@@ -348,11 +392,13 @@ internal sealed class PrivateDesktopManager : Form
         try {
             workspace.Text = TextValue(cfg,"root"); drives.Text = string.Join(", ", Values(cfg,"ordinaryDrives"));
             writable.Checked = Flag(cfg,"writable"); review.Checked = Flag(cfg,"reviewOutput");
+            chatReview.Checked = Flag(cfg,"chatTerminalReview");
             string[] shells = Values(cfg,"shells");
             ps.Checked = shells.Contains("powershell"); cmd.Checked = shells.Contains("cmd"); ssh.Checked = shells.Contains("ssh");
             SetLimit(minutes,cfg,"sessionMinutes"); SetLimit(sessions,cfg,"maxSessions"); SetLimit(output,cfg,"outputKiB"); SetLimit(edit,cfg,"editMiB");
             object value; var extra = cfg.TryGetValue("additionalRoots",out value) ? value as Dictionary<string,object> : null;
             roots.Lines = extra == null ? new string[0] : extra.Select(pair => pair.Key + "=" + Convert.ToString(pair.Value)).ToArray();
+            workspaceCommands.Lines = Values(cfg,"workspaceCommands");
             paths.Lines = Values(cfg,"terminalPath"); hosts.Lines = Values(cfg,"sshHosts"); blocked.Lines = Values(cfg,"blockedTerms");
             settings = cfg; original = json; dirty = false;
         } finally { updating = false; }
@@ -418,6 +464,8 @@ internal sealed class PrivateDesktopManager : Form
         saveSettings.Enabled = saveAdvanced.Enabled = idle && settings != null;
         tabs.Enabled = !busy;
         tabs.TabPages[1].Enabled = tabs.TabPages[2].Enabled = loaded;
+        tabs.TabPages[3].Enabled = loaded;
+        devices.Enabled = !busy && loaded && originalDevices != null;
         tunnel.Enabled = key.Enabled = mode.Enabled = loaded;
         connectOnOpen.Enabled = ready;
         UseWaitCursor = busy;
@@ -510,6 +558,41 @@ internal sealed class PrivateDesktopManager : Form
         if (dirty && !Confirm("Discard unsaved settings and reload?")) return;
         await RefreshStatus(true);
     }
+    private async Task EditDevices(bool save)
+    {
+        if (busy || !devices.EndEdit()) return;
+        var request=Request(save?"saveDevices":"readDevices");
+        if(save) {
+            if(originalDevices==null) { ShowError("Reload the device list first."); return; }
+            var rows=new List<Dictionary<string,string>>();
+            foreach(DataGridViewRow row in devices.Rows){
+                if(row.IsNewRow)continue;
+                var item=new Dictionary<string,string>();
+                foreach(DataGridViewColumn col in devices.Columns)
+                    item[col.Name]=Convert.ToString(row.Cells[col.Index].Value).Trim();
+                rows.Add(item);
+            }
+            if(!Confirm("Save these SSH destinations for future device calls? Each remote PC keeps its own approval policy."))return;
+            request["devices"]=rows;
+            request["original"]=originalDevices;
+            request["validator"]=Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("peer-policy.ts")));
+        } else if(devicesEdited && !Confirm("Discard device changes and reload?"))return;
+        busy=true; revision++; UpdateButtons();
+        try{
+            var data=await Call(request);
+            string raw=TextValue(data,"devices");
+            var records=Json.Deserialize<List<Dictionary<string,string>>>(raw);
+            if(records==null || records.Any(x=>x==null || !new[]{"id","name","host","install"}.All(x.ContainsKey)))throw new InvalidOperationException("Check peers.json before reloading.");
+            updating=true;
+            devices.Rows.Clear();
+            foreach(var item in records)
+                devices.Rows.Add(item["id"],item["name"],item["host"],item["install"]);
+            originalDevices=raw; devicesEdited=false;
+            notice.ForeColor=Muted;
+            notice.Text=save?"Devices saved. Changes apply on the next device call.":"";
+        }catch(Exception ex){ShowError(ex.Message);}
+        finally{updating=false;busy=false;UpdateButtons();}
+    }
     private async Task SaveSettings()
     {
         if (running) { ShowError("Disconnect before saving settings."); return; }
@@ -523,6 +606,18 @@ internal sealed class PrivateDesktopManager : Form
         }
         c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.ToUpperInvariant()).Distinct().ToArray();
         c["writable"] = writable.Checked; c["reviewOutput"] = review.Checked;
+        if (chatReview.Checked && !Flag(settings,"chatTerminalReview") &&
+            !Confirm("Trust this connection to show terminal approvals in ChatGPT? A client that can read private tool metadata can approve commands. Only enable this for your own private ChatGPT connection. Other clients and shared tunnels are unsafe.")) return;
+        c["chatTerminalReview"] = chatReview.Checked;
+        var approved = Lines(workspaceCommands);
+        if (approved.Length > 32 || approved.Any(line => line.Length > 1024 ||
+            !(line.StartsWith("cmd ",StringComparison.Ordinal) || line.StartsWith("powershell ",StringComparison.Ordinal)))) {
+            ShowError("Enter up to 32 commands, each starting with cmd or powershell followed by a space."); return;
+        }
+        if (approved.Length > 0 && (!approved.SequenceEqual(Values(settings,"workspaceCommands")) ||
+            workspace.Text.Trim() != TextValue(settings,"root") || !Lines(paths).SequenceEqual(Values(settings,"terminalPath"))) &&
+            !Confirm("Allow these exact commands and share their output without prompting on every connection? Anyone with tunnel access can run them. Scripts, programs and workspace files can change. Avoid commands that run editable code, accept input, expose secrets or modify important data.")) return;
+        c["workspaceCommands"] = approved;
         var shells = new List<string>(); if(ps.Checked) shells.Add("powershell"); if(cmd.Checked) shells.Add("cmd"); if(ssh.Checked) shells.Add("ssh");
         c["shells"] = shells.ToArray(); c["sessionMinutes"] = (int)minutes.Value; c["maxSessions"] = (int)sessions.Value;
         c["outputKiB"] = (int)output.Value; c["editMiB"] = (int)edit.Value; c["additionalRoots"] = aliases;

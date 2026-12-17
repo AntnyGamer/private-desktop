@@ -1,9 +1,11 @@
 #Requires -Version 7.0
+[CmdletBinding()]
+param([string]$Archive)
 $ErrorActionPreference='Stop'
-$version='15.2.0'
+$version='16.0.0'
 $name="ripgrep-$version-x86_64-pc-windows-msvc"
-$archiveHash='71B2FEF860ABE467217A538FF31DE02F5258807C0129F771846F87BD029AAFC5'
-$exeHash='14231169855EC5205CF5A1B6F1DB358FF4AED4247C86B69CE8AAE647C77F6680'
+$archiveHash='F418AE83E63046A94A7B5F3A44BF3A169F66E689164856ECEE02547131C73931'
+$exeHash='A140AC0EC5346E6AA59E13BDB09F001237632BAFCEDE54C13B885E08EFCECF64'
 $runtime=Join-Path $PSScriptRoot '.runtime'
 $target=Join-Path $runtime "ripgrep-$version"
 $exe=Join-Path $target "$name\rg.exe"
@@ -18,8 +20,11 @@ New-Item -ItemType Directory -Path $runtime -Force | Out-Null
 $stage=Join-Path $runtime ('search-install-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 try{
-    $zip=Join-Path $stage 'release.zip'
-    Invoke-WebRequest -Uri "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.zip" -OutFile $zip -TimeoutSec 60
+    $zip=$Archive
+    if(!$zip){
+        $zip=Join-Path $stage 'release.zip'
+        Invoke-WebRequest -Uri "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.zip" -OutFile $zip -TimeoutSec 60
+    }
     if((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -cne $archiveHash){throw 'Archive SHA-256 mismatch.'}
     Expand-Archive -LiteralPath $zip -DestinationPath $stage
     $stagedExe=Join-Path $stage "$name\rg.exe"

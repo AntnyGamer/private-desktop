@@ -76,7 +76,10 @@ export async function pdfSource(path:string,expected:string,remaining:number,sig
   return b;
 }
 
-type Search={id:string;resultLimit:number;controller:AbortController;rows:object[];done:boolean;truncated:boolean;error?:string;created:number;stats:ScanStats;changed:EventEmitter};
+type Search={id:string;resultLimit:number;controller:AbortController;rows:object[];costs:number[];size:number;done:boolean;truncated:boolean;error?:string;created:number;first?:number;finished?:number;stats:ScanStats;changed:EventEmitter};
+function searchTiming(s:Search){
+  return {elapsedMs:(s.finished??Date.now())-s.created,firstResultMs:s.first===undefined?null:s.first-s.created};
+}
 export class Searches {
   private entries=new Map<string,Search>();
   start(path:string,query:string,contents:boolean,filters:Parameters<typeof scanMatches>[5]={},resultLimit=3000) {
@@ -86,18 +89,23 @@ export class Searches {
       if(!oldest)reject("All search slots are active. Stop a search first.");
       this.entries.delete(oldest.id);
     }
-    const s:Search={id:randomUUID(),resultLimit,controller:new AbortController(),rows:[],done:false,truncated:false,created:Date.now(),stats:{scanned:0,skipped:0,oversize:0},changed:new EventEmitter()};
+    const s:Search={id:randomUUID(),resultLimit,controller:new AbortController(),rows:[],costs:[],size:0,done:false,truncated:false,created:Date.now(),stats:{scanned:0,skipped:0,oversize:0},changed:new EventEmitter()};
     this.entries.set(s.id,s);
     void (async()=>{
       try{
-        const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(90000)]),s.stats,{...filters,resultLimit},row=>{
+        const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(300000)]),s.stats,{...filters,resultLimit},row=>{
           if(s.rows.length>=s.resultLimit)return false;
-          s.rows.push(row);s.changed.emit("changed");
+          const cost=Buffer.byteLength(JSON.stringify(row))+1;
+          if(s.size+cost>8*1024*1024){s.error="Result memory limit reached. Reduce context or narrow the path.";return false;}
+          s.first??=Date.now();
+          s.size+=cost;s.costs.push(cost);s.rows.push(row);
+          s.changed.emit("changed");
           return s.resultLimit===3000||s.rows.length<s.resultLimit;
         });
         s.truncated=!complete||!!s.stats.regexTruncated;
-      } catch(e) {s.truncated=true;s.error=s.controller.signal.aborted?"Cancelled":e instanceof Refusal?e.message:"Search stopped at a boundary or limit";}
-      finally {s.done=true;s.changed.emit("changed");const t=setTimeout(()=>this.entries.delete(s.id),600000);t.unref();}
+      } catch(e) {s.truncated=true;s.error=s.controller.signal.aborted?"Cancelled":e instanceof Refusal?e.message:
+        e instanceof Error&&e.name==="TimeoutError"?"Search reached five minutes. Narrow the path or exclude generated folders.":"Search stopped. Check the folder path and access permissions.";}
+      finally {s.done=true;s.finished=Date.now();s.changed.emit("changed");s.changed.emit("done");const t=setTimeout(()=>this.entries.delete(s.id),600000);t.unref();}
     })();
     return this.page(s.id,0,50);
   }
@@ -106,7 +114,7 @@ export class Searches {
     if(wait>0){
       const waiting=AbortSignal.any([signal,AbortSignal.timeout(wait)]);
       while(!s.done && !waiting.aborted && (until==="done" || (until==="page"?offset+limit>s.rows.length:offset>=s.rows.length))){
-        await once(s.changed,"changed",{signal:waiting}).catch(()=>{});
+        await once(s.changed,until==="done"?"done":"changed",{signal:waiting}).catch(()=>{});
       }
     }
     signal.throwIfAborted();
@@ -116,15 +124,15 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     const results:object[]=[];
     let size=0;
-    for(const row of s.rows.slice(offset,offset+limit)){
-      const encoded=JSON.stringify(row),cost=Math.max(encoded.length,Buffer.byteLength(encoded));
+    for(let i=offset;i<s.rows.length&&i<offset+limit;i++){
+      const cost=s.costs[i]!;
       if(size+cost>90000)break;
-      size+=cost;results.push(row);
+      size+=cost;results.push(s.rows[i]!);
     }
-    return {search:id,resultLimit:s.resultLimit,results,next:s.done && offset+results.length>=s.rows.length?null:offset+results.length,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,
+    return {search:id,resultLimit:s.resultLimit,results,next:s.done && offset+results.length>=s.rows.length?null:offset+results.length,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
       note:s.done?(s.truncated?"Search ended at a limit or a regex output was incomplete. Narrow the search for exhaustive results.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms."};
   }
-  list(){return Array.from(this.entries.values(),s=>({search:s.id,available:s.rows.length,done:s.done,truncated:s.truncated,...s.stats,created:new Date(s.created).toISOString()}));}
+  list(){return Array.from(this.entries.values(),s=>({search:s.id,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),created:new Date(s.created).toISOString()}));}
   stop(id:string){const s=this.entries.get(id)??reject("Unknown search.");s.controller.abort();this.entries.delete(id);return {stopped:id};}
   close(){for(const s of this.entries.values())s.controller.abort();this.entries.clear();}
 }

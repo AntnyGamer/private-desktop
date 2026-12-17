@@ -4,8 +4,8 @@ import {createHash} from "node:crypto";
 import {join} from "node:path";
 import {base,env,reject} from "./local.ts";
 
-const exe=join(base,".runtime","ripgrep-15.2.0","ripgrep-15.2.0-x86_64-pc-windows-msvc","rg.exe");
-const expected="14231169855ec5205cf5a1b6f1db358ff4aed4247c86b69ce8aae647c77f6680";
+const exe=join(base,".runtime","ripgrep-16.0.0","ripgrep-16.0.0-x86_64-pc-windows-msvc","rg.exe");
+const expected="a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64";
 export async function verifyRipgrep(){
   const digest=await readFile(exe).then(b=>createHash("sha256").update(b).digest("hex")).catch(()=>null);
   if(digest!==expected)reject("Native regex search unavailable: install the verified bundled ripgrep release.");

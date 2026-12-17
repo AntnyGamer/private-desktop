@@ -41,3 +41,14 @@ test("legacy XLS native edit on a disposable workbook",{skip:excelRegistered?fal
   const read=await formatOp(file,"xls","read",{sheet:"Sheet1",range:"A1:B2"},signal) as any;
   assert.deepEqual(read.rows,[["A","B"],[2,9]]);
 });
+
+import {parsePeers} from "../src/peer-policy.ts";
+
+test("device aliases stay unique and remote paths use a single Windows representation",()=>{
+  const peer={id:"pc",name:" Family PC ",host:"family-pc",install:"D:\\Private Desktop\\"};
+  assert.deepEqual(parsePeers([peer]),[{...peer,name:"Family PC",install:"D:/Private Desktop"}]);
+  assert.throws(()=>parsePeers([peer,{...peer,id:"PC"}]));
+  assert.throws(()=>parsePeers([{...peer,install:"D:/../Other"}]));
+  assert.throws(()=>parsePeers([{...peer,host:"-oOption"}]));
+  assert.deepEqual(parsePeers([]),[]);
+});

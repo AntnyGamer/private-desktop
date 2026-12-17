@@ -7,7 +7,7 @@ $WarningPreference = 'SilentlyContinue'
 $taskName = 'Private PC - reviewed connection'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $exe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-$msg = 'The operation could not be completed. Check the installation and try again.'
+$script:msg = 'The operation could not be completed. Check the installation and try again.'
 function Fail([string]$message) { $script:msg = $message; throw [InvalidOperationException]::new('Manager operation refused.') }
 function IsInstallation([string]$path) {
     if (-not $path -or $path -notmatch '^[A-Za-z]:\\' -or -not [IO.Directory]::Exists($path)) { return $false }
@@ -229,7 +229,7 @@ try {
         $settingsPath = Join-Path $root 'settings.json'
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant())))
         $mutex = [Threading.Mutex]::new($false,"Local\PrivatePC-$hash")
-        if ($request.action -ne 'status') { $t = Get-OwnTask }
+        if ($request.action -notin @('status','readDevices','saveDevices')) { $t = Get-OwnTask }
         switch ($request.action) {
             'status' {}
             'start' { if (-not (Active-Task $t)) { Start-Connection } }
@@ -285,6 +285,34 @@ try {
                 Release-Launcher
                 if ($request.reconnect -eq $true) { Start-Connection }
             }
+            { $_ -in @('readDevices','saveDevices') } {
+                $path = Join-Path $root 'peers.json'
+                $raw = '[]'
+                if ([IO.File]::Exists($path)) {
+                    $file = [IO.FileInfo]::new($path)
+                    if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 65536) {
+                        Fail 'Use a regular peers.json file under 64 KiB.'
+                    }
+                    $raw = [IO.File]::ReadAllText($path)
+                }
+                if ($request.action -eq 'saveDevices') {
+                    if ($raw -cne [string]$request.original) { Fail 'The device list changed. Reload it before saving.' }
+                    $candidate = ConvertTo-Json -InputObject @($request.devices) -Depth 5 -Compress
+                    $validator = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.validator))
+                    $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+                    Push-Location -LiteralPath $root
+                    try {
+                        $code = $validator + [Environment]::NewLine + "import {readFileSync as readInput} from 'node:fs'; console.log(JSON.stringify(parsePeers(JSON.parse(readInput(0,'utf8')))));"
+                        $next = $candidate | & $node --input-type=module-typescript --eval $code 2>$null
+                        if ($LASTEXITCODE -ne 0 -or !$next) { Fail 'Use up to 12 unique device IDs (letters, digits, _ or -, excluding local), names, SSH aliases and absolute Windows installation folders.' }
+                    } finally { Pop-Location }
+                    $current = if ([IO.File]::Exists($path)) { [IO.File]::ReadAllText($path) } else { '[]' }
+                    if ($current -cne $raw) { Fail 'The device list changed. Reload it before saving.' }
+                    $raw = $next + [Environment]::NewLine
+                    Write-Atomic $path $raw
+                }
+                $result = @{devices=$raw}
+            }
             'saveSettings' {
                 Acquire-Launcher
                 if ([IO.File]::ReadAllText($settingsPath) -cne [string]$request.original) { Fail 'Settings changed since they were loaded. Reload before saving.' }
@@ -301,10 +329,10 @@ try {
             }
             default { Fail 'Unknown local manager operation.' }
         }
-        $result = Status
+        if ($null -eq $result) { $result = Status }
     }
     $result.ok = $true
-} catch { $result = @{ok=$false;error=$msg} }
+} catch { $result = @{ok=$false;error=$script:msg} }
 finally {
     if ($mutex) { Release-Launcher; $mutex.Dispose() }
     if ($request -and $request.Contains('key')) { $request.key = $null }

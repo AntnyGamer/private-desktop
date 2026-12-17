@@ -23,7 +23,7 @@ try{
     & '.\.runtime\formats-env\Scripts\python.exe' -m pip check
     if($LASTEXITCODE){throw 'Python dependency consistency check failed.'}
     if($Audit){
-        & npm.cmd audit --omit=dev --audit-level=high
+        & npm.cmd audit --audit-level=high
         if($LASTEXITCODE){throw 'npm dependency audit reported a problem.'}
     }
     if($FullTests){

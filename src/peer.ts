@@ -1,23 +1,15 @@
 import {spawn} from "node:child_process";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
-import {z} from "zod";
+import {parsePeers,type Peer} from "./peer-policy.ts";
 import {base,env,helper,reject} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
-const peerSchema=z.strictObject({
-  id:z.string().regex(/^[A-Za-z0-9_-]{1,40}$/).refine(v=>v!=="local"),
-  name:z.string().min(1).max(80),
-  host:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._@-]{0,120}$/),
-  install:z.string().regex(/^[A-Za-z]:\/[A-Za-z0-9._ /-]+$/).refine(v=>!v.split("/").includes("..")&&!v.includes("//"))
-});
-type Peer=z.infer<typeof peerSchema>;
 export async function peers():Promise<Peer[]>{
   let raw:string;
   try{raw=await readFile(join(base,"peers.json"),"utf8");}catch(e:any){if(e.code==="ENOENT")return [];throw e;}
-  const list=z.array(peerSchema).max(12).parse(JSON.parse(raw.replace(/^\uFEFF/,"")));
-  if(new Set(list.map(x=>x.id)).size!==list.length)reject("Duplicate peer ID.");
-  return list;
+  try{return parsePeers(JSON.parse(raw.replace(/^\uFEFF/,"")));}
+  catch{reject("Invalid device list. Check unique IDs, SSH aliases and installation folders in the Devices tab.");}
 }
 export function runPipe(program:string,args:string[],input:string,signal:AbortSignal,max=1024*1024):Promise<string>{
   return new Promise((resolve,fail)=>{
@@ -33,17 +25,30 @@ export function protect(text:string,signal:AbortSignal){return runPipe(helper,["
 export function unprotect(text:string,signal:AbortSignal){return runPipe(helper,["unprotect"],text,signal,32768);}
 export const descriptor=join(base,".runtime","peer-endpoint.dpapi");
 
-export async function peerRequest(device:string,request:object,signal:AbortSignal) {
-  const peer=(await peers()).find(x=>x.id===device)??reject("Unknown device ID. Configure peers locally.");
+export async function peerRequest(device:string,request:object,signal:AbortSignal,approved?:Peer) {
+  signal.throwIfAborted();
+  const peer=(await peers()).find(x=>x.id===device)??reject("Unknown device ID. Add it on the Devices tab.");
+  if(approved&&JSON.stringify(peer)!==JSON.stringify(approved))reject("The selected device changed. Check the device list before retrying.");
+  const status="status" in request;
+  const timeout=AbortSignal.timeout(status?12000:95000);
+  const started=performance.now();
   const remote='node.exe "'+peer.install+'/src/peer-proxy.ts"';
   const answer=await runPipe("C:\\Windows\\System32\\OpenSSH\\ssh.exe",[
     "-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no",
     "-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ConnectTimeout=8",
+    "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=2",
     "-o","PermitLocalCommand=no","-o","LogLevel=ERROR",peer.host,remote
-  ],JSON.stringify(request),AbortSignal.any([signal,AbortSignal.timeout(95000)])).catch(()=>reject("Peer unavailable. Check its reviewed launcher, SSH host key and account."));
+  ],JSON.stringify(request),AbortSignal.any([signal,timeout])).catch(()=>{
+    signal.throwIfAborted();
+    const reason=timeout.aborted?"Device timed out.":"Device unavailable. Check the peer launcher, SSH host key and account.";
+    reject(status?reason:reason+" The operation may have run. Check the target before retrying.");
+  });
   let result:any;try{result=JSON.parse(answer);}catch{reject("Invalid peer response.");}
   if(result.error||result.result?.isError)reject("Peer declined or failed the call. Check target state before retrying.");
-  if(request && "status" in request) return {device:peer.id,name:peer.name,online:true,tools:result.tools};
+  if(status){
+    if(!Array.isArray(result.tools)||!result.tools.every((v:unknown)=>typeof v==="string"))reject("Invalid device status response.");
+    return {device:peer.id,name:peer.name,online:true,tools:result.tools,version:result.version,elapsedMs:Math.round(performance.now()-started)};
+  }
   const content=result.result?.content;
   if(!Array.isArray(content))reject("Invalid peer response.");
   const texts=content.filter((v:any)=>v.type==="text"&&typeof v.text==="string").map((v:any)=>v.text);
