@@ -348,15 +348,16 @@ export class BrowserSessions{
       this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
     }
   }
-  validateAttach(url:string){
+  validateAttach(url:string,match:"address"|"origin"="address"){
     this.assertCanOpen();
     const u=checkedUrl(url);
     if(u.search||u.hash||redact(u.href)!==u.href)reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
+    if(match==="origin"&&u.pathname!=="/")reject("Origin matching requires the HTTPS origin without a path.");
     return u;
   }
-  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal){
+  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal,match:"address"|"origin"="address",shareScreenshots=false){
     signal.throwIfAborted();
-    const primary=this.validateAttach(url);
+    const primary=this.validateAttach(url,match);
     this.opening=true;
     const localAbort=new AbortController();this.openingAbort=localAbort;
     signal=AbortSignal.any([signal,localAbort.signal]);
@@ -368,12 +369,20 @@ export class BrowserSessions{
       signal.throwIfAborted();
       // Do not expose tab inventory or attach to arbitrary contexts. Only the
       // uniquely matching requested tab becomes available to the tool layer.
-      const matches=browser.contexts().flatMap(c=>c.pages()).filter(p=>!p.isClosed()&&displayUrl(p.url())===primary.href);
-      if(matches.length!==1)reject("Exactly one existing tab must match the approved address. Open the intended tab or close duplicate tabs and retry.");
+      const matchesAddress=(page:Page)=>{
+        if(page.isClosed())return false;
+        const address=displayUrl(page.url());
+        return match==="origin"?new URL(address).origin===primary.origin:address===primary.href;
+      };
+      const matches=browser.contexts().flatMap(c=>c.pages()).filter(matchesAddress);
+      if(matches.length===0)throw new BrowserFailure("attach","no_matching_tab","local_refusal",
+        "Native browser connection succeeded, but no open tab matches the approved "+match+". Open the intended website in the existing browser and retry.");
+      if(matches.length>1)throw new BrowserFailure("attach","multiple_matching_tabs","local_refusal",
+        "Native browser connection succeeded, but multiple open tabs match the approved "+match+". Leave only the intended matching tab open and retry.");
       const page=matches[0]!,context=page.context(),id=randomUUID(),expires=Date.now()+20*60*1000;
-      if(new URL(page.url()).origin!==primary.origin||this.closing)reject("The chosen tab changed or the service is closing.");
+      if(!matchesAddress(page)||this.closing)throw new BrowserFailure("attach","tab_changed","local_refusal","The chosen tab changed or the service is closing.");
       const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots:false,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
+      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
       this.entry=e;
       browser.on("disconnected",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
       page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
@@ -383,7 +392,7 @@ export class BrowserSessions{
           if(new URL(frame.url()).origin!==e.origin&&this.entry===e)void this.close(id).catch(()=>{});
         }
       });
-      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots:false,
+      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots,
         note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
     }catch(error){
       if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id).catch(()=>{});

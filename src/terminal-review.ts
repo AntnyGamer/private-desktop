@@ -15,7 +15,7 @@ export function routineDiagnostic(args:{
   if(args.shell==="cmd")
     return /^(?:ver|cd|chdir|echo [a-z0-9][a-z0-9 _.,:-]*)$/i.test(s);
   return args.shell==="powershell"&&
-    /^(?:Get-Location|pwd|Get-Date|\$PWD\.Path|\$PSVersionTable\.PSVersion(?:\.ToString\(\))?)$/i.test(s);
+    /^(?:Get-Location|pwd|Get-Date|Get-Uptime|Get-TimeZone|Get-Culture|Get-UICulture|Write-Output '[a-z0-9][a-z0-9_.:-]*'|\$PWD\.Path|\$PSVersionTable\.PSVersion(?:\.ToString\(\))?)$/i.test(s);
 }
 
 // Only a locally entered exact string can match. A changed argument,
