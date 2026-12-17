@@ -35,7 +35,9 @@ If `review_device_call` is unavailable, ask ChatGPT to call `get_tool_result` on
 
 To allow a recurring action, open **Advanced**, and enter a line under **Always allow these exact workspace commands in Routine mode**. For example, `powershell Write-Output 'Build check'` approves that single command and its subsequent text. Save and reconnect. Use the matching shell and command with no `cwd` override. You can save up to 32 exact commands. Delete a line and save to revoke it. No renewal is required. This authorizes anyone using the tunnel to run that command and receive its output. Avoid secrets, interpreters reading instructions from files, scripts that others can change and destructive commands. The saved strings live in your local settings. Remote configuration tools cannot edit these rules.
 
-Routine PowerShell diagnostics also include exact `Get-Uptime`, `Get-TimeZone`, `Get-Culture`, `Get-UICulture` and single-token literal `Write-Output` checks (for example, `Write-Output 'PD-191'`). Compound commands, arbitrary input and commands with expansion still require review.
+Routine PowerShell diagnostics also include exact `Get-Uptime`, `Get-TimeZone`, `Get-Culture`, `Get-UICulture` and simple quoted literal `Write-Output` checks (for example, `Write-Output 'PD-191'`). Compound commands, arbitrary input and commands with expansion still require review.
+
+In REVIEW mode, one explicit approval covers a requested read-only file/image/PDF/browser preview and its resulting preview sharing; raw binary output still has a separate review. Public HTTPS text fetches and registered peer status checks can also combine the exact request and sharing in either mode (set `share_text_output=false` for separate review).
 
 ## File, search and terminal workflows
 

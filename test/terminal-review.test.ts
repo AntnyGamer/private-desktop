@@ -56,7 +56,7 @@ test("routine diagnostics avoid both approvals while explicit output review and 
 
 test("locally saved commands bypass repeated review only for the exact launch",async t=>{
   const saved=policy.workspaceCommands;
-  policy.workspaceCommands=["powershell Write-Output 'Build check'"];
+  policy.workspaceCommands=["powershell Write-Output ('Build check')"];
   t.after(()=>{policy.workspaceCommands=saved;});
   const app=desktop(()=>{},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
@@ -66,7 +66,7 @@ test("locally saved commands bypass repeated review only for the exact launch",a
   const run=(command:string)=>client.callTool({name:"start_process",arguments:{
     shell:"powershell",command,wait_for:"exit",wait_ms:8000
   }});
-  const exact="Write-Output 'Build check'";
+  const exact="Write-Output ('Build check')";
   const result=await run(exact);
   assert.equal(JSON.parse((result.content as {text:string}[])[0]!.text).output.trim(),"Build check");
   assert.ok(((await run(exact+"; pwd")).structuredContent as {status:string}|undefined)?.status==="review_required");

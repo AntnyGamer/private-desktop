@@ -71,12 +71,12 @@ export function recoverWithoutReview(tool:string,status:string,includeResult:boo
 }
 export function needsOutputReview(a:{
   name:string;trusted:boolean;external:boolean;reviewOutput:boolean;combined:boolean;
-  sharedSession:boolean;outputGrant:boolean;publicFetchCombined:boolean;peerStatusCombined?:boolean;image:boolean;screenshotGrant:boolean;terminalStatusOnly?:boolean;routine?:boolean;
+  sharedSession:boolean;outputGrant:boolean;publicFetchCombined:boolean;peerStatusCombined?:boolean;previewGrant?:boolean;image:boolean;screenshotGrant:boolean;terminalStatusOnly?:boolean;routine?:boolean;
 }){
-  // Binary data always requires exact review. Image consent can be scoped only
-  // to a previously approved browser screenshot session.
+  // Binary data always requires exact review. A rendered preview may be shared
+  // by its exact combined request or a previously approved screenshot session.
   if(a.name==="read_binary")return true;
-  if(a.image&&!(a.name==="browser_screenshot"&&a.screenshotGrant))return true;
+  if(a.image)return !(a.name==="browser_screenshot"&&a.screenshotGrant||a.previewGrant&&["read_image","render_pdf_page","read_file","browser_screenshot"].includes(a.name));
   if(a.trusted||!a.external||["stop_process","force_terminate"].includes(a.name))return false;
   if(a.outputGrant&&["start_process","send_input","interact_with_process","read_process_output"].includes(a.name))return false;
   if(a.name==="read_url")return !a.publicFetchCombined;
@@ -155,8 +155,9 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           const reviewLookup=recoveryEntry?.reviewed;
           const statusOnly=reviewLookup||routine && name==="get_tool_result" && (!args.include_result||
             (!!recoveryEntry&&recoverWithoutReview(recoveryEntry.tool,recoveryEntry.status,args.include_result,results.has(args.id))));
-          const publicFetchCombined=routine&&!trusted&&name==="read_url"&&args.share_text_output!==false;
-          const peerStatusCombined=routine&&!trusted&&name==="device_status"&&args.share_text_output!==false;
+          const publicFetchCombined=!trusted&&name==="read_url"&&args.share_text_output!==false;
+          const peerStatusCombined=!trusted&&name==="device_status"&&args.share_text_output!==false;
+          const previewCombined=!trusted&&!routine&&["read_image","render_pdf_page","read_file","browser_screenshot"].includes(name);
           const sharedSession=name==="read_process_output" && sessions.canShare(args.session);
           const localStatus=name==="device_status"&&(args.device==="local"||
             (args.device===undefined&&args.devices?.length===1&&args.devices[0]==="local"));
@@ -262,12 +263,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 totals.automaticDiagnostics++;
                 event("approval.not_required","phase=request | scope=local_diagnostic");
               }else if(!outputOnly && !sharedSession && !statusOnly && needsReview(name,trusted,routine,alwaysReview,external)){
-                const action=(publicFetchCombined?"REQUEST AND SHARE URL   ":peerStatusCombined?"REQUEST AND SHARE DEVICE STATUS   ":combined?"REQUEST AND SHARE TEXT   ":"REQUEST   ")+name;
+                const action=(publicFetchCombined?"REQUEST AND SHARE URL   ":peerStatusCombined?"REQUEST AND SHARE DEVICE STATUS   ":previewCombined?"REQUEST AND SHARE PREVIEW   ":combined?"REQUEST AND SHARE TEXT   ":"REQUEST   ")+name;
                 const details={workspace:root,devices:approvedPeers,arguments:combinedStart||combinedInput?{...args,share_text_output:combined}:args,
                   ...(name==="browser_attach"?{consent:"Connect to your existing signed-in "+args.engine+" browser tab "+(args.match==="origin"?"at the explicitly approved HTTPS origin, regardless of path, only if exactly one tab matches.":"at the exact requested HTTPS address.")+" The browser may show its own permission prompt. In ROUTINE mode, visible page inspection and same-site navigation are allowed for up to 20 minutes; clicks and edits require review in ChatGPT. "+(routine&&args.share_screenshots?"This approval also authorizes screenshot sharing for this single signed-in tab until the session closes or expires. Screenshots may contain private information. ":"Each screenshot requires separate approval. ")+"This tab retains its normal network and login state. Private Desktop does not provide raw DevTools commands, passwords, cookies or session tokens."}:{}),
                   ...(resumeScope?{consent:"Only approve after completing sign-in yourself and checking the visible page. This resumes ChatGPT page inspection and approved interactions on "+resumeScope.origin+". Authenticated page text can contain private information. "+(resumeScope.shareScreenshots?"This also authorizes screenshot sharing for this session.":"Each screenshot requires separate approval.")}:{}),
                   ...(name==="browser_open"?{consent:args.manual_sign_in?"Open a visible temporary Edge window for you to sign in locally. Same-origin sign-in requests are enabled during handoff; ChatGPT cannot read, capture or interact with the page until you separately approve browser_resume. The existing browser profile is not accessed.":"Open an isolated Edge window. In ROUTINE mode, allow ChatGPT to navigate and read visible webpage text, element labels and ordinary same-site link destinations on this exact website for up to 20 minutes. Page text can contain private information. Additional listed origins are for resources only. Clicks and form edits require separate approval. "+(routine&&args.share_screenshots?"This also authorizes sharing screenshots of this isolated session until it closes or expires. Screenshots can contain private information despite best-effort masking. ":"Each screenshot requires separate approval. ")+"Your existing browser profile is not accessed."}:{}),
                   ...(peerStatusCombined?{consent:"Authorize checking connectivity and sharing the advertised tool inventory for the exact registered peer IDs listed. No remote filesystem or terminal commands are requested."}:{}),
+                  ...(previewCombined?{consent:"Authorize this exact read-only preview request AND sharing its resulting content with ChatGPT. The contents are not known in advance and may contain private information. Deny if you do not want the requested preview shared."}:{}),
                   ...(publicFetchCombined?{consent:"Approve this exact unauthenticated public HTTPS fetch, including validated public redirects, AND sharing the resulting text with ChatGPT. The response is not known in advance. Deny if the URL or content may be private."}:{}),
                   ...(combined?{consent:"Approving starts the exact local shell or command, or sends the exact input, AND shares its subsequent text output, including later pages, without a second review. Any new input revokes the previous sharing permission; newly approved input may authorize subsequent output. Future output is unknown and redaction is best-effort. Deny if it may reveal sensitive data."}:{})};
                 const preview={action,...details,
@@ -314,15 +316,15 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               // The terminal result has a fixed schema. Empty output carries only
               // owned-session metadata, not command text or new process output.
               const terminalStatusOnly=routine&&name==="read_process_output"&&!!data&&typeof data==="object"&&"output" in data&&data.output==="";
-              if(!localStatus&&needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,peerStatusCombined,image:!!image,screenshotGrant,terminalStatusOnly,routine})){
+              if(!localStatus&&needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,peerStatusCombined,previewGrant:previewCombined&&decision==="allow",image:!!image,screenshotGrant,terminalStatusOnly,routine})){
                 output={text,image};
                 // Never include protected bytes in the component metadata.
                 return ask("output",{action:"Share the result of "+name,arguments:args,
                   type:image?.mimeType??(name==="read_binary"?"binary":"text"),
                   encodedBytes:Buffer.byteLength(text)+(image?.data.length??0),
                   consent:"The operation already ran. Share the result only if you trust its contents. No preview has been sent."});
-              }else if(screenshotGrant||publicFetchCombined||peerStatusCombined||outputGrant||terminalStatusOnly){
-                event("approval.not_required","phase=output | prior_consent="+(screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":peerStatusCombined?"peer_status":terminalStatusOnly?"terminal_status_only":"terminal_session"));
+              }else if(screenshotGrant||publicFetchCombined||peerStatusCombined||outputGrant||terminalStatusOnly||previewCombined&&decision==="allow"){
+                event("approval.not_required","phase=output | prior_consent="+(screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":peerStatusCombined?"peer_status":previewCombined&&decision==="allow"?"exact_preview":terminalStatusOnly?"terminal_status_only":"terminal_session"));
               }
               signal.throwIfAborted();
               return deliver(text,image);
@@ -412,7 +414,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     },false,(a,s)=>modify(s,()=>a.recursive?makeTree(a.path,s):organize(a.path,undefined,s)));
     tool("move_file","Move or rename up to 32 items without overwriting. Directory moves stay on one drive.",transferFields,false,
       (a,s)=>modify(s,()=>a.additional?.length?transferBatch([a,...a.additional],true,s):organize(a.path,a.destination,s)));
-    tool("start_process","Start PowerShell or cmd in the workspace. Omit command for a persistent shell. Use terminal=native for an actual Windows ConPTY terminal; default pipe is best for one-shot commands. In ROUTINE, simple CMD echo, ver and cd or PowerShell location, date, uptime, time zone, culture, version and single-token literal Write-Output checks run automatically. The owner can also save exact workspace commands in Advanced. Other commands require approval. For review_required call review_device_call or get_tool_result with id=callId. After the decision use get_tool_result with that id. Each new input still requires approval. SSH uses a known local OpenSSH host or user@host with existing authentication. Commands can access the Windows user account. Never request credentials.",{
+    tool("start_process","Start PowerShell or cmd in the workspace. Omit command for a persistent shell. Use terminal=native for an actual Windows ConPTY terminal; default pipe is best for one-shot commands. In ROUTINE, simple CMD echo, ver and cd or PowerShell location, date, uptime, time zone, culture, version and simple literal Write-Output checks run automatically. The owner can also save exact workspace commands in Advanced. Other commands require approval. For review_required call review_device_call or get_tool_result with id=callId. After the decision use get_tool_result with that id. Each new input still requires approval. SSH uses a known local OpenSSH host or user@host with existing authentication. Commands can access the Windows user account. Never request credentials.",{
       shell:z.enum(["powershell","cmd","ssh"]),command:z.string().optional(),host:z.string().optional(),cwd:path.optional().describe("Authorized local working directory; omit for default workspace."),terminal:z.enum(["pipe","native"]).default("pipe"),columns:z.int().min(20).max(300).default(120),rows:z.int().min(5).max(100).default(30),...terminalPage,share_text_output
     },false,(a,s)=>sessions.start(a.shell,a.command,a.host,a.wait_ms,s,a.wait_for,!trusted&&a.share_text_output,a.cwd,a.terminal,a.columns,a.rows,outputOptions(a)),true);
     tool("read_process_output","Read bounded combined output. Pass next as cursor and wait_ms for a long poll.",{
@@ -539,7 +541,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       (a,s)=>sessions.input(a.session,a.text,a.close_input,a.wait_ms,s,!trusted&&a.share_text_output,a.wait_for,outputOptions(a)),true);
     tool("force_terminate","Terminate an owned process tree, never an arbitrary system PID.",{session},false,(a,s)=>sessions.stopAndWait(a.session,s));
     tool("list_devices","List the local PC and SSH peers. Pass any returned ID including local to device_status.",{},true,async()=>({devices:[{id:"local",...systemInfo(),online:true},...(await peers()).map(p=>({id:p.id,name:p.name,online:"not checked"}))]}));
-    tool("device_status","Check local or SSH device IDs and list available tools. Local-only status needs no network or Routine approval. Mixed lists keep the requested order.",{device:z.string().optional(),devices:z.array(z.string()).min(1).max(12).optional(),share_text_output:z.boolean().default(true)},true,
+    tool("device_status","Check local or SSH device IDs and list available tools. Local-only status needs no network or Routine approval. Mixed lists keep the requested order; one approval covers the requested status and sharing unless share_text_output=false.",{device:z.string().optional(),devices:z.array(z.string()).min(1).max(12).optional(),share_text_output:z.boolean().default(true)},true,
       async(a,s,selected)=>{
         const results=await Promise.all(selected.map(async peer=>{
           const start=performance.now();
@@ -582,7 +584,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       pruneResults();const cached=results.get(a.id)??deliveries.get(a.id);
       return { ...entry, result:a.include_result&&cached?JSON.parse(cached.text):undefined, resultAvailable:!!cached,expiresAt:cached?new Date(cached.expires).toISOString():undefined };
     },false,true);
-    tool("read_url","Fetch explicitly requested public HTTPS text from the PC, with ChatGPT approval. ROUTINE combines approval of the fetch and text sharing unless share_text_output=false. Private/loopback addresses, credentials, proxies, and unsupported response types are refused.",{url:z.string().url().max(2048),bytes:z.int().min(1).max(24000).default(12000),share_text_output:z.boolean().default(true)},true,
+    tool("read_url","Fetch explicitly requested public HTTPS text from the PC, with ChatGPT approval. Combines approval of the fetch and text sharing unless share_text_output=false. Private/loopback addresses, credentials, proxies, and unsupported response types are refused.",{url:z.string().url().max(2048),bytes:z.int().min(1).max(24000).default(12000),share_text_output:z.boolean().default(true)},true,
       (a,s)=>publicUrl(a.url,a.bytes,s),true,true);
     const browser=z.string().uuid();
     const browserUrl=z.string().url().max(2048);
