@@ -40,7 +40,7 @@ if ($Desktop) {
     Write-Host "Default workspace: $($settings.root)"
     if($settings.ordinaryDrives){Write-Host ("Ordinary authorized drives: "+($settings.ordinaryDrives -join ", "))}
     if(($useSaved -and -not $TrustedSession) -or $Unattended){Write-Host 'Duration: until stopped.'}else{Write-Host "Session duration: $($settings.sessionMinutes) minutes"}
-    Write-Host 'TRUST allows callers on this tunnel to use many enabled tools without local review. Sensitive operations still require approval.'
+    Write-Host 'TRUST allows callers on this tunnel to use many enabled tools without review in ChatGPT. Sensitive operations still require approval.'
     Write-Host 'Commands run as you. They can reach files, credentials and network resources outside the workspace.' -ForegroundColor Yellow
     Write-Host 'Use only on your private personal tunnel. ChatGPT may still request confirmation.'
     $grant = if($TrustedSession){

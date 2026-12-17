@@ -1,3 +1,4 @@
+import {reviewedCall} from "./review-client.ts";
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {Sessions,detectPrompt} from "../src/sessions.ts";
@@ -30,12 +31,13 @@ test("prompt wait after input cannot reuse a stale prompt",async t=>{
 
 test("local shell startup can combine output consent but new input still requires approval",async t=>{
   const reviews:string[]=[];
-  const app=desktop(()=>{},false,undefined,true,async(action)=>{reviews.push(action);});
+  const app=desktop(()=>{},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"shell-consent",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
-  const result=await client.callTool({name:"start_process",arguments:{shell:"cmd",terminal:"native",wait_for:"prompt",wait_ms:4000}});
+  const call=reviewedCall(client,action=>{reviews.push(action);return "allow";});
+  const result=await call("start_process",{shell:"cmd",terminal:"native",wait_for:"prompt",wait_ms:4000});
   assert.ok(!result.isError,JSON.stringify(result.content));
   const data=JSON.parse((result.content as {text:string}[])[0]!.text);
   assert.equal(data.promptKind,"shell",data.output);
@@ -47,7 +49,7 @@ test("local shell startup can combine output consent but new input still require
   const invalid=await client.callTool({name:"start_process",arguments:{shell:"ssh",host:"example.invalid",terminal:"native"}});
   assert.ok(invalid.isError);
   assert.equal(reviews.length,1);
-  const input=await client.callTool({name:"send_input",arguments:{session:data.session,text:"echo SHELL-OK\r",wait_for:"prompt",wait_ms:4000}});
+  const input=await call("send_input",{session:data.session,text:"echo SHELL-OK\r",wait_for:"prompt",wait_ms:4000});
   assert.ok(!input.isError,JSON.stringify(input.content));
   assert.equal(reviews.length,2);
   assert.match(JSON.parse((input.content as {text:string}[])[0]!.text).output,/SHELL-OK/);

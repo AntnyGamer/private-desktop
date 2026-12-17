@@ -2,86 +2,155 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Private Desktop approval</title>
+<title>Review a Private Desktop request</title>
 <style>
-  :root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}
-  body{margin:0;padding:16px;color:light-dark(#162435,#f5f6fa)}
-  h1{font-size:16px;margin:0 0 8px} p{margin:8px 0}
-  pre{white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;direction:ltr;
-      background:light-dark(#f2f5f8,#22282f);padding:12px;border-radius:8px;font:13px/1.5 monospace}
-  button{border:1px solid #868e98;border-radius:9px;padding:9px 16px;margin:4px 6px 0 0;
-         font:inherit;font-weight:600;cursor:pointer;color:inherit;background:transparent}
-  #allow{background:#174ea6;border-color:#174ea6;color:white}button:disabled{opacity:.5;cursor:default}
-  #state{font-size:13px}
+  :root {color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}
+  body {margin:0;padding:16px;color:light-dark(#18212b,#f4f5f7)}
+  header,footer {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+  header {justify-content:space-between;font-weight:600}
+  h1 {font-size:18px;margin:12px 0 6px}
+  p {margin:8px 0}
+  pre {white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;direction:ltr;max-height:245px;overflow:auto;
+       background:light-dark(#f4f6f8,#252a31);padding:12px;border-radius:8px;font:13px/1.5 monospace}
+  button {border:1px solid #868e98;border-radius:9px;padding:9px 16px;
+          font:inherit;font-weight:600;cursor:pointer;color:inherit;background:transparent}
+  #allow {background:#174ea6;border-color:#174ea6;color:white}
+  button:disabled {opacity:.5;cursor:default}
+  #state,time,small {font-size:13px;font-weight:400;overflow-wrap:anywhere}
 </style>
-<h1>Private Desktop</h1>
+<header>Private Desktop <time id="timer"></time></header>
 <section hidden id="review">
-  <p id="context"></p>
-  <pre id="exact"></pre>
-  <p>Only approve requests you recognize. Deny if you are unsure. Your choice asks ChatGPT to check the result.</p>
-  <button type="button" id="deny">Deny</button>
-  <button type="button" id="allow">Allow once</button>
+  <h1 id="title"></h1>
+  <p id="scope"></p>
+  <pre id="exact" tabindex="0" aria-label="Exact request"></pre>
+  <footer>
+    <button type="button" id="deny">Deny</button>
+    <button type="button" id="allow">Run once</button>
+  </footer>
 </section>
-<p role="status" id="state">Waiting for the request…</p>
+<p role="status" id="state">Connecting to ChatGPT…</p>
+<small id="receipt"></small>
 <script>
   "use strict";
-  const view=document.getElementById("review"),exact=document.getElementById("exact");
-  const state=document.getElementById("state"),buttons=[...document.querySelectorAll("button")];
-  let card,submitted=false;
-  const context=document.getElementById("context"),allow=document.getElementById("allow");
-  function readCard(meta){
-    return meta?.terminalCard??meta?._meta?.terminalCard??meta?.mcp_tool_result?._meta?.terminalCard??
-      meta?.call_tool_result?._meta?.terminalCard??meta?.call_tool_result?.result?._meta?.terminalCard;
+  const el=id=>document.getElementById(id);
+  const view=el("review"),state=el("state"),allow=el("allow"),deny=el("deny");
+  const pending=new Map();
+  let sequence=0,ready=false,requestId,review,busy=false,finished=false,timer,retrieved=false;
+  const send=message=>window.parent.postMessage({jsonrpc:"2.0",...message},"*");
+  function rpc(method,params,timeout=10000){
+    return new Promise((resolve,reject)=>{
+      const id=++sequence;
+      const expiry=setTimeout(()=>{pending.delete(id);reject(new Error("Timeout"));},timeout);
+      pending.set(id,{resolve,reject,expiry});
+      send({id,method,params});
+    });
   }
-  function display(){
-    if(card||submitted)return;
-    const host=window.openai;
-    const data=readCard(host?.toolResponseMetadata);
-    if(!data||typeof data.exact!=="string"||!data.proof||!data.id){
-      if(host?.toolOutput||host?.toolResponseMetadata)document.body.hidden=true;
+  function pin(id){
+    if(typeof id!=="string"||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))return false;
+    if(requestId&&requestId!==id)return false;
+    requestId=id;
+    el("receipt").textContent="Request "+id;
+    return true;
+  }
+  function end(text){
+    finished=true;
+    clearInterval(timer);
+    el("timer").textContent="";
+    view.hidden=true;
+    el("exact").textContent="";
+    review=undefined;
+    state.textContent=text;
+  }
+  function tick(){
+    const seconds=Math.ceil((review.expiresAt-Date.now())/1000);
+    if(seconds<=0){end("This review expired. Check the original request in ChatGPT.");return;}
+    el("timer").textContent="Expires in "+Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+  }
+  function show(result){
+    if(busy||finished)return;
+    const data=result?.structuredContent, item=result?._meta?.review;
+    if(!pin(data?.callId??item?.id??requestId))return;
+    if(data?.status&&data.status!=="awaiting_user"){
+      const label={
+        completed:"Completed. ChatGPT can retrieve the result.",
+        denied:data.operationMayHaveRun?"Sharing denied. The operation already ran.":"Denied. Nothing ran.",
+        cancelled:"Review cancelled.",expired:"This review expired.",running:"Already accepted. Check the original request for progress.",
+        failed:"The operation failed. Check the original request for details."
+      };
+      end(label[data.status]??"Review unavailable. Check the original request.");
       return;
     }
-    show(data);
-  }
-  function show(data){
-    document.body.hidden=false;
-    const output=data.phase==="output";
-    card=Object.freeze({id:data.id,proof:data.proof,output});
-    submitted=false;
-    buttons.forEach(b=>b.disabled=false);
-    context.textContent=output
-      ?"Share this result with ChatGPT? The operation has already run. The result is still on your PC and may contain sensitive data."
-      :"Allow this request on your PC? It uses your Windows permissions.";
-    allow.textContent=output?"Share once":data.tool==="delete_file"?"Delete permanently":"Allow once";
-    exact.textContent=data.exact;
+    if(!item||item.id!==requestId||typeof item.exact!=="string"||!Number.isFinite(item.expiresAt)||
+       !/^[\w-]{43}$/.test(item.proof)||!["request","output"].includes(item.phase)){
+      state.textContent="Review information unavailable. Refresh the existing plugin and reopen this request in ChatGPT.";
+      if(ready&&!retrieved){
+        retrieved=true;
+        rpc("tools/call",{name:"review_device_call",arguments:{id:requestId}}).then(show).catch(()=>{});
+      }
+      return;
+    }
+    const output=item.phase==="output";
+    review=Object.freeze(item);
+    el("title").textContent=(output?"Share output from ":"Allow ")+item.tool+"?";
+    el("scope").textContent=output?"The operation already ran. Its result is still private and may contain sensitive data.":
+      "Review the exact action below. It uses your Windows permissions. Deny any request you don’t recognize.";
+    el("exact").textContent=item.exact;
+    el("exact").scrollTop=0;
+    allow.textContent=output?"Share once":item.tool==="delete_file"?"Delete permanently":"Run once";
+    deny.disabled=allow.disabled=false;
     view.hidden=false;
-    state.textContent="This one-time request expires after five minutes.";
-    window.openai?.notifyIntrinsicHeight?.({height:document.body.scrollHeight});
+    state.textContent="";
+    clearInterval(timer);
+    timer=setInterval(tick,1000);
+    tick();
   }
   async function choose(event){
-    if(!event.isTrusted||!card||submitted)return;
+    if(!event.isTrusted||!review||busy||finished||!ready)return;
+    if(Date.now()>=review.expiresAt){tick();return;}
+    busy=true;
+    clearInterval(timer);
+    el("timer").textContent="";
+    deny.disabled=allow.disabled=true;
     const choice=event.currentTarget.id;
-    submitted=true;
-    buttons.forEach(b=>b.disabled=true);
-    state.textContent=choice==="allow"?"Running…":"Declining…";
+    state.textContent=choice==="deny"?"Declining…":"Applying your decision…";
     try{
-      const answer=await window.openai.callTool("terminal_review_decision",{id:card.id,proof:card.proof,choice});
-      const next=readCard(answer);
-      if(next?.id===card.id&&next.phase==="output"&&next.proof!==card.proof){show(next);return;}
-      const status=answer?.structuredContent?.status;
-      if(status==="denied")state.textContent=card.output?"Sharing denied. The request already ran.":"Denied. Nothing ran.";
-      else if(status==="awaiting_user")state.textContent="Output approval needed. Ask ChatGPT to retrieve this call for review.";
-      else if(status==="completed")state.textContent="Request processed. ChatGPT can now retrieve the result.";
-      else state.textContent="Check the call status in ChatGPT before retrying.";
-      if(["completed","awaiting_user","denied","failed"].includes(status)&&window.openai.sendFollowUpMessage){
-        try{await window.openai.sendFollowUpMessage({prompt:"Check Private Desktop call "+card.id+" using get_tool_result. Do not repeat the original action."});}catch{}
-      }
+      const answer=await rpc("tools/call",{name:"terminal_review_decision",
+        arguments:{id:requestId,proof:review.proof,choice}},115000);
+      busy=false;
+      if(answer?.structuredContent?.callId!==requestId)throw new Error("Missing receipt");
+      show(answer);
+      if(!finished||answer.isError)return;
+      const text="Check Private Desktop request "+requestId+" with get_tool_result. Do not repeat the operation.";
+      try{await rpc("ui/message",{role:"user",content:[{type:"text",text}]});}catch{}
     }catch{
-      state.textContent="No confirmation received. Check the call status in ChatGPT before retrying.";
+      end("No receipt received. Ask ChatGPT to check this ID with get_tool_result before taking any further action.");
     }
   }
-  for(const button of buttons)button.addEventListener("click",choose);
-  window.addEventListener("openai:set_globals",display);
-  display();
+  allow.addEventListener("click",choose);
+  deny.addEventListener("click",choose);
+  window.addEventListener("message",event=>{
+    const msg=event.data;
+    if(event.source!==window.parent||msg?.jsonrpc!=="2.0")return;
+    if(msg.method==="ui/notifications/tool-input")pin(msg.params?.arguments?.id);
+    if(msg.method==="ui/notifications/tool-result")show(msg.params);
+    if(msg.method==="ui/notifications/tool-cancelled")end("Review closed. No new decision was sent.");
+    if(msg.method==="ui/resource-teardown"){end("Review closed.");send({id:msg.id,result:{}});return;}
+    if(msg.method||!pending.has(msg.id))return;
+    const slot=pending.get(msg.id);
+    pending.delete(msg.id);
+    clearTimeout(slot.expiry);
+    if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
+  });
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.9.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+    .then(()=>{
+      ready=true;
+      send({method:"ui/notifications/initialized",params:{}});
+      if(!review&&!finished)state.textContent="Waiting for request details…";
+      new ResizeObserver(()=>send({method:"ui/notifications/size-changed",params:{height:document.body.offsetHeight}})).observe(document.body);
+      setTimeout(()=>{if(!review&&!busy&&!finished){
+        if(requestId)show({});
+        else state.textContent="No request received. Refresh Private Desktop in ChatGPT Plugins and reopen the review.";
+      }},6000);
+    }).catch(()=>end("ChatGPT could not initialize this review. Refresh the existing plugin and reopen the original request."));
 </script>
 </html>

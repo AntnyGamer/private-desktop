@@ -6,7 +6,7 @@ $base = Split-Path $PSScriptRoot
 $dir = Join-Path $base ('.runtime\manager-test-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -Type Directory -Path "$dir\.runtime\session-test" -Force
 try {
-    foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe','.runtime\PrivatePC-review.exe')) {
+    foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe')) {
         [IO.File]::WriteAllText((Join-Path $dir $name),'')
     }
     $null = New-Item -Type Directory -Path "$dir\Workspace" -Force
@@ -40,7 +40,6 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
     $prior=[IO.File]::ReadAllText("$dir\settings.json")
     $cfg=$prior | ConvertFrom-Json -AsHashtable
     $cfg.root="Workspace"
-    $cfg.chatReviewAll=$true
     $cfg.autoDeleteVerifiedFiles=$true
     $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($dir.ToLowerInvariant())))
     $oldFixture=$env:PRIVATE_MANAGER_FIXTURE
@@ -50,7 +49,7 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         $validator=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$base\src\settings-policy.ts"))
         $request=@{action="saveSettings";root=$dir;original=$prior;settings=$cfg;validator=$validator} | ConvertTo-Json -Depth 12 -Compress
         $saved=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
-        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).chatReviewAll -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
+        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
         $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
         if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
         Write-Host 'Passed connected settings save, persistence and stale-save checks.'

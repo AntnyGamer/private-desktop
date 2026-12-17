@@ -87,13 +87,13 @@ export function toolPresentation(name:string){
   const item=presentation[name];
   if(!item)throw new Error("Missing presentation for "+name);
   const [label,verb]=item;
-  return {title:label,_meta:{"openai/toolInvocation/invoking":(invocationMarker[name]??"")+verb+"…","openai/toolInvocation/invoked":label+" · finished"}};
+  return {title:label,_meta:{"openai/toolInvocation/invoking":(invocationMarker[name]??"")+verb+"…","openai/toolInvocation/invoked":label}};
 }
 
 // The audit file retains every stage. Keep the console focused on decisions,
 // outcomes and tunnel health, even when a client initializes on every call.
 export function consoleMessage(event:string, description?:string):string|undefined {
-  if(event==="initialize" || event==="tools/list") return;
+  if(event==="initialize" || event==="tools/list" || event.startsWith("resources/")) return;
   const tool=/^tool\.([a-z0-9_]+)\.([a-z_.]+) \|/.exec(event);
   if(!tool) {
     const message=description ?? event;
@@ -104,9 +104,8 @@ export function consoleMessage(event:string, description?:string):string|undefin
   }
   const [,name,stage]=tool;
   const label=presentation[name!]?.[0] ?? name;
-  if(stage==="approval.card")return "🔐 "+label+" — review the request in ChatGPT.";
   if(stage==="approval.waiting")
-    return "🔐 "+label+(event.includes("phase=output")?" — review the output in Windows.":" — waiting for your approval in Windows.");
+    return "🔐 "+label+(event.includes("phase=output")?" — review the output in ChatGPT.":" — waiting for your approval in ChatGPT.");
   if(stage==="failed") return "⚠️ "+event;
   if(stage==="returned"){
     const time=/\belapsed=(\d+ms)\b/.exec(event)?.[1];

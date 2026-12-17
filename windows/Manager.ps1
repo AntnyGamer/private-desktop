@@ -11,7 +11,7 @@ $script:msg = 'The operation could not be completed. Check the installation and 
 function Fail([string]$message) { $script:msg = $message; throw [InvalidOperationException]::new('Manager operation refused.') }
 function IsInstallation([string]$path) {
     if (-not $path -or $path -notmatch '^[A-Za-z]:\\' -or -not [IO.Directory]::Exists($path)) { return $false }
-    foreach($file in @('Start-Probe.ps1','settings.json','package.json','.runtime\PrivatePC-v2.exe','.runtime\PrivatePC-review.exe')) {
+    foreach($file in @('Start-Probe.ps1','settings.json','package.json','.runtime\PrivatePC-v2.exe')) {
         if (-not [IO.File]::Exists([IO.Path]::Combine($path,$file))) { return $false }
     }
     try { return (([IO.File]::ReadAllText([IO.Path]::Combine($path,'package.json')) | ConvertFrom-Json).name -eq 'private-desktop') } catch { return $false }
@@ -240,15 +240,22 @@ try {
             }
             'stop' { Stop-Connection; Release-Launcher }
             'startup' {
-                Acquire-Launcher
-                if ([bool]$request.enabled) {
+                if ($request.enabled -isnot [bool]) { Fail 'Choose whether to start at Windows sign-in.' }
+                if ($request.enabled) {
                     if (-not [IO.File]::Exists($profilePath)) { Fail 'Save your connection profile first.' }
                     if (-not $t) { Register-Connection $true }
                     elseif (@($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 0) { Set-ScheduledTask -TaskName $taskName -TaskPath '\' -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $identity.Name) | Out-Null }
                 } elseif ($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1) {
-                    Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+                    # Removing the live task would also terminate the active connection.
+                    # Clear its logon trigger instead; keep the task available for manual starts.
+                    $taskXml = [xml](Export-ScheduledTask -TaskName $taskName -TaskPath '\')
+                    $ns = [Xml.XmlNamespaceManager]::new($taskXml.NameTable)
+                    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+                    $triggers = $taskXml.SelectSingleNode('/t:Task/t:Triggers', $ns)
+                    if (-not $triggers) { Fail 'Could not locate the Windows startup trigger.' }
+                    $triggers.RemoveAll()
+                    Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Xml $taskXml.OuterXml -Force | Out-Null
                 }
-                Release-Launcher
             }
             'saveProfile' {
                 $id = [string]$request.tunnel

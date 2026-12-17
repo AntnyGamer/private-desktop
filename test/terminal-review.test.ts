@@ -6,7 +6,8 @@ import {createHash} from "node:crypto";
 import {mkdtemp,rm,symlink,mkdir,readFile,writeFile} from "node:fs/promises";
 import {basename,join} from "node:path";
 import {desktop} from "../src/desktop.ts";
-import {ApprovalFailure,policy,root} from "../src/local.ts";
+import {showReview} from "./review-client.ts";
+import {policy,root} from "../src/local.ts";
 import {routineDiagnostic,savedWorkspaceCommand} from "../src/terminal-review.ts";
 import {Sessions} from "../src/sessions.ts";
 
@@ -37,10 +38,7 @@ test("only exact pipe diagnostics qualify for routine output sharing",()=>{
 
 test("routine diagnostics avoid both approvals while explicit output review and REVIEW stay enforced",async t=>{
   for(const routine of [true,false]){
-    let shown=0;
-    const app=desktop(()=>{},false,undefined,routine,async()=>{
-      shown++;throw new ApprovalFailure("declined","Declined by test.");
-    },undefined,false);
+    const app=desktop(()=>{},false,undefined,routine);
     const [a,b]=InMemoryTransport.createLinkedPair();
     const server=app.server(),client=new Client({name:"terminal-policy",version:"1"});
     t.after(async()=>{await client.close();await server.close();await app.close();});
@@ -50,12 +48,9 @@ test("routine diagnostics avoid both approvals while explicit output review and 
     if(routine){
       assert.ok(!result.isError);
       assert.equal(JSON.parse((result.content as {text:string}[])[0]!.text).output.trim(),"pd-check-9172");
-      assert.equal(shown,0);
-    }else{assert.ok(result.isError);assert.equal(shown,1);}
+    }else assert.equal((await showReview(client,result)).phase,"request");
     const separate=await client.callTool({name:"start_process",arguments:{...args,share_text_output:false}});
-    assert.ok(separate.isError);
-    assert.equal(shown,routine?1:2);
-    assert.ok(!(await client.listTools()).tools.some(x=>x.name==="terminal_review_decision"));
+    assert.equal((await showReview(client,separate)).phase,"request");
   }
 });
 
@@ -63,9 +58,7 @@ test("locally saved commands bypass repeated review only for the exact launch",a
   const saved=policy.workspaceCommands;
   policy.workspaceCommands=["powershell Write-Output 'Build check'"];
   t.after(()=>{policy.workspaceCommands=saved;});
-  const app=desktop(()=>{},false,undefined,true,async()=>{
-    throw new Error("unexpected native review");
-  },undefined,true);
+  const app=desktop(()=>{},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"saved-command-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
@@ -76,32 +69,33 @@ test("locally saved commands bypass repeated review only for the exact launch",a
   const exact="Write-Output 'Build check'";
   const result=await run(exact);
   assert.equal(JSON.parse((result.content as {text:string}[])[0]!.text).output.trim(),"Build check");
-  assert.ok((await run(exact+"; pwd"))._meta?.terminalCard);
+  assert.ok(((await run(exact+"; pwd")).structuredContent as {status:string}|undefined)?.status==="review_required");
   policy.workspaceCommands=[];
-  assert.ok((await run(exact))._meta?.terminalCard);
+  assert.ok(((await run(exact)).structuredContent as {status:string}|undefined)?.status==="review_required");
 });
 
 test("a card is single use, has no model-visible proof and cannot substitute a different command",async t=>{
   let started=0;
-  const app=desktop(e=>{if(e.includes("start_process.execution.started"))started++;},false,undefined,true,
-    async()=>{throw new Error("unexpected native review");},undefined,true);
+  const app=desktop(e=>{if(e.includes("start_process.execution.started"))started++;},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"card-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
   const tools=(await client.listTools()).tools;
   assert.deepEqual((tools.find(x=>x.name==="terminal_review_decision")?._meta?.ui as any)?.visibility,["app"]);
-  const uri=(tools.find(x=>x.name==="start_process")!._meta?.ui as any).resourceUri;
+  assert.deepEqual(tools.filter(x=>(x._meta?.ui as any)?.resourceUri).map(x=>x.name),["review_device_call"]);
+  const uri=(tools.find(x=>x.name==="review_device_call")!._meta?.ui as any).resourceUri;
   const resource=await client.readResource({uri});
   assert.ok(resource.contents[0]?.mimeType?.includes("mcp-app"));
   const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
   const body=(res:any)=>JSON.parse(res.content[0].text);
   const args={shell:"cmd",command:"echo pending & echo approved",wait_for:"exit",wait_ms:8000};
   const result=await call("start_process",args);
-  const {id,proof,exact}=result._meta?.terminalCard as any;
+  const rendered=await call("review_device_call",{id:body(result).callId});
+  const {id,proof,exact}=rendered._meta?.review as any;
   assert.equal(body(result).operationMayHaveRun,false);
-  assert.equal(JSON.parse(exact).command,args.command);
-  assert.equal(JSON.stringify([result.content,result.structuredContent]).includes(proof),false);
+  assert.equal(JSON.parse(exact).arguments.command,args.command);
+  assert.equal(JSON.stringify([result,rendered.content,rendered.structuredContent]).includes(proof),false);
   const prior=await call("get_tool_result",{id});
   assert.equal(body(prior).resultAvailable,false);
   assert.ok(!JSON.stringify(prior).includes(proof));
@@ -116,7 +110,7 @@ test("a card is single use, has no model-visible proof and cannot substitute a d
   assert.equal(recovered.result.exit,0);
   assert.match(recovered.result.output,/approved/);
   const denied=await call("start_process",args);
-  const card=denied._meta?.terminalCard as any;
+  const card=await showReview(client,denied);
   await call("terminal_review_decision",{id:card.id,proof:card.proof,choice:"deny"});
   const status=body(await call("get_tool_result",{id:card.id}));
   assert.equal(status.operationMayHaveRun,false);
@@ -125,7 +119,7 @@ test("a card is single use, has no model-visible proof and cannot substitute a d
 
   // Reviewing a later input must not authorize a previously queued one.
   const decide=async(res:any)=>{
-    const {id,proof}=res._meta.terminalCard;
+    const {id,proof}=await showReview(client,res);
     return ((await call("terminal_review_decision",{id,proof,choice:"allow"})).structuredContent as any).status;
   };
   const opened=await call("start_process",{shell:"cmd",wait_for:"prompt",wait_ms:5000});
@@ -157,8 +151,7 @@ test("guarded launch uses the selected folder, preserves stderr and refuses a ju
 });
 
 test("local status round-trips a listed ID and uses neither SSH nor an approval",async t=>{
-  let prompts=0;
-  const app=desktop(()=>{},false,undefined,true,async()=>{prompts++;throw new Error("Unexpected approval");},undefined,false,true);
+  const app=desktop(()=>{},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"devices",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
@@ -175,7 +168,6 @@ test("local status round-trips a listed ID and uses neither SSH nor an approval"
   for(const args of [{devices:[device,device]},{device,devices:[device]},{devices:[device,"missing-device"]}])
     assert.ok((await call("device_status",args)).isError);
   assert.ok((await call("device_call",{device,tool:"system_info",args:{}})).isError);
-  assert.equal(prompts,0);
 });
 
 test("permanent deletion is automatic only when locally enabled and hash-verified in Routine",async t=>{
@@ -186,16 +178,15 @@ test("permanent deletion is automatic only when locally enabled and hash-verifie
   const hash=(text:string)=>createHash("sha256").update(text).digest("hex");
   const file=join(dir,"example.txt");
   await writeFile(file,"before");
-  let prompts=0;
   for(const routine of [false,true]){
-    const app=desktop(()=>{},false,undefined,routine,async()=>{prompts++;throw new Error("unexpected popup");},undefined,false,true);
+    const app=desktop(()=>{},false,undefined,routine);
     const [a,b]=InMemoryTransport.createLinkedPair();
     const server=app.server(),client=new Client({name:"deletions",version:"1"});
     t.after(async()=>{await client.close();await server.close();await app.close();});
     await server.connect(b);await client.connect(a);
     const del=(sha256:string)=>client.callTool({name:"delete_file",arguments:{path,sha256}});
     policy.autoDeleteVerifiedFiles=!routine;
-    const card=(await del(hash("before")))._meta?.terminalCard as any;
+    const card=await showReview(client,await del(hash("before")));
     assert.equal(card.tool,"delete_file");
     await client.callTool({name:"terminal_review_decision",arguments:{id:card.id,proof:card.proof,choice:"deny"}});
     assert.equal(await readFile(file,"utf8"),"before");
@@ -207,7 +198,6 @@ test("permanent deletion is automatic only when locally enabled and hash-verifie
     assert.equal(JSON.parse((result.content as any)[0].text).removed,path);
     await assert.rejects(readFile(file),{code:"ENOENT"});
   }
-  assert.equal(prompts,0);
 });
 
 test("chat approval covers protected output without leaking data or rerunning the operation",async t=>{
@@ -217,9 +207,8 @@ test("chat approval covers protected output without leaking data or rerunning th
   const text="private fixture content";
   const encoded=Buffer.from(text).toString("base64");
   await writeFile(file,text);
-  let prompts=0,runs=0;
-  const app=desktop(e=>{if(e.includes("read_binary.execution.started"))runs++;},false,undefined,false,
-    async()=>{prompts++;throw new Error("unexpected popup");},undefined,false,true);
+  let runs=0;
+  const app=desktop(e=>{if(e.includes("read_binary.execution.started"))runs++;},false,undefined,false);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"output-check",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();await rm(dir,{recursive:true,force:true});});
@@ -230,27 +219,27 @@ test("chat approval covers protected output without leaking data or rerunning th
   for(const choice of ["allow","deny"]){
     await writeFile(file,text);
     const request=await call("read_binary",{path});
-    const c=request._meta?.terminalCard as any;
+    const c=await showReview(client,request);
     assert.equal(c.phase,"request");
     const result=await decide(c,"allow");
-    const second=result._meta?.terminalCard as any;
+    const second=result._meta?.review as any;
     assert.equal(second.phase,"output");assert.notEqual(c.proof,second.proof);
     assert.equal(body(result).operationMayHaveRun,true);
     assert.ok(!JSON.stringify(result).includes(encoded));
     assert.ok((await decide(c,"allow")).isError);
     const refresh=await call("get_tool_result",{id:c.id});
-    assert.equal((refresh._meta?.terminalCard as any).phase,"output");
+    assert.equal(body(refresh).phase,"output");
     assert.ok(!JSON.stringify(refresh).includes(encoded));
     await writeFile(file,"different bytes");
     await decide(second,choice);
     const receipt=body(await call("get_tool_result",{id:c.id}));
     if(choice==="allow"){
       assert.equal(receipt.result.base64,encoded);
-      assert.equal(body(await call("get_tool_result",{id:c.id})).resultAvailable,false);
+      assert.equal(body(await call("get_tool_result",{id:c.id})).result.base64,encoded);
     }else{
       assert.equal(receipt.resultAvailable,false);assert.equal(receipt.failureCode,"approval_declined");
       assert.equal(receipt.operationMayHaveRun,true);
     }
   }
-  assert.equal(runs,2);assert.equal(prompts,0);
+  assert.equal(runs,2);
 });

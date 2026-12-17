@@ -13,11 +13,11 @@ function deny(res: ServerResponse, status: number) {
   res.end();
 }
 
-export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" = "probe", disconnect?:()=>void, peerHost=false) {
+export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" = "probe", disconnect?:()=>void) {
   const audit:Audit=event=>{try{sink(event);}catch{/* Logging must not alter bridge behavior. */}};
   const maxBody = mode === "probe" ? probeMaxBody : 512 * 1024;
   const probe = mode === "probe" ? await createProbe(audit)
-    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine",undefined,undefined,peerHost?false:undefined,peerHost?false:undefined);
+    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine");
   const secret = randomBytes(32).toString("base64url");
   const expected = Buffer.from(secret);
   let host: string;
@@ -45,8 +45,8 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     }
     if (Number(req.headers["content-length"]) > maxBody) {audit("request.rejected | reason=body_limit");return deny(res,413); }
     if (active >= 16) {audit("request.rejected | reason=concurrency_limit");return deny(res,429); }
-    // Two approval windows (including startup) plus execution must fit inside the local HTTP budget.
-    res.setTimeout(mode === "probe" ? 15_000 : 270_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
+    // Reviews return immediately. Execution has its own deadline.
+    res.setTimeout(mode === "probe" ? 15_000 : 115_000, () => {audit("request.timeout | reason=http_idle_deadline");res.destroy();});
     active++;
     res.once("close", () => { active--; });
     const chunks: Buffer[] = [];
@@ -64,7 +64,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     }
     if (res.destroyed) return;
     if (stopped || !body || typeof body !== "object" || Array.isArray(body)) return deny(res, 400);
-    if (body.method === "initialize" || body.method === "tools/list") audit(body.method);
+    if (body.method === "initialize" || body.method === "tools/list" || body.method === "resources/list" || body.method === "resources/read") audit(body.method);
     // A fresh transport per POST prevents state from leaking between clients.
     const server = probe.server();
     const transport = new StreamableHTTPServerTransport({
@@ -83,7 +83,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     void route(req, res).catch(() => { audit("request.failed"); deny(res, 500); });
   });
   http.maxConnections = 32;
-  http.setTimeout(mode === "probe" ? 15_000 : 275_000, socket => socket.destroy());
+  http.setTimeout(mode === "probe" ? 15_000 : 120_000, socket => socket.destroy());
   http.listen({ host: "127.0.0.1", port: 0, exclusive: true });
   try {
     await once(http, "listening");

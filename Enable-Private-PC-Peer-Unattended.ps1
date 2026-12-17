@@ -5,7 +5,7 @@ if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Pri
 $taskName='Private PC - reviewed peer'
 if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){throw 'Peer startup task already exists.'}
 if (Get-ScheduledTask -TaskName 'Private PC - reviewed connection' -ErrorAction SilentlyContinue){throw 'Disable the main connector task on this peer first.'}
-if ((Read-Host 'Type ENABLE to launch the loopback peer after sign-in, requiring local approval for each action') -cne 'ENABLE'){return}
+if ((Read-Host 'Type ENABLE to launch the loopback peer after sign-in, requiring approval in ChatGPT for each action') -cne 'ENABLE'){return}
 $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 $script=Join-Path $PSScriptRoot 'Start-Private-PC-Peer.ps1'
 $action=New-ScheduledTaskAction -Execute $exe -Argument ('-NoLogo -NoProfile -File "'+$script+'" -Unattended') -WorkingDirectory $PSScriptRoot

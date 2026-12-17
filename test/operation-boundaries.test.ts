@@ -4,7 +4,7 @@ import {mkdir,rm,writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 import {setTimeout as pause} from "node:timers/promises";
-import {root,approve,ApprovalFailure} from "../src/local.ts";
+import {root} from "../src/local.ts";
 import {readText,browse,change} from "../src/files.ts";
 import {Searches} from "../src/extras.ts";
 import {Sessions} from "../src/sessions.ts";
@@ -47,11 +47,6 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   assert.equal(page.truncated,true);
   assert.equal(page.available,3000);
   assert.equal(searches.page(s.search,2999,1).next,null);
-});
-
-test("oversized approval payload rejected before launching GUI",async()=>{
-  await assert.rejects(()=>approve("REQUEST diagnostic",{data:"x".repeat(250001)},AbortSignal.timeout(1000)),
-    (e:unknown)=>e instanceof ApprovalFailure&&e.reason==="payload_too_large");
 });
 
 test("terminal completed timing stable and out-of-range cursor rejected",async t=>{

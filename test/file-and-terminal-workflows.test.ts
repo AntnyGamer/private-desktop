@@ -45,7 +45,7 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
   assert.equal(filtered.results[0].path.replaceAll("\\","/"),config);
   const metrics=await call("get_usage_stats",{});
   assert.ok(metrics.totals.responseBytes>0);
-  assert.equal(metrics.totals.approvalWindows,0);
+  assert.equal(metrics.totals.reviews,0);
   const path=dir+"/code.ts";
   const original="alpha\r\nbeta\r\nNeedle 😀\r\n";
   const created=await call("write_file",{path,mode:"create",content:original});

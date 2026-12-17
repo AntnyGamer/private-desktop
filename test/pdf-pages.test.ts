@@ -12,7 +12,7 @@ import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 test("PDF Markdown creation, page edits, metadata, and atomic hash checks",async t=>{
   const folder="pdf-pages-"+randomUUID(),path=folder+"/sample.pdf";
   await mkdir(join(root,folder));t.after(()=>rm(join(root,folder),{recursive:true,force:true}));
-  const app=desktop(()=>{},false,undefined,true,async()=>{assert.fail("Routine PDF text operations must not prompt");});
+  const app=desktop(()=>{},false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"pdf-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
