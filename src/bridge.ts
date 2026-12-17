@@ -17,7 +17,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
   const audit:Audit=event=>{try{sink(event);}catch{/* Logging must not alter bridge behavior. */}};
   const maxBody = mode === "probe" ? probeMaxBody : 512 * 1024;
   const probe = mode === "probe" ? await createProbe(audit)
-    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine",undefined,undefined,peerHost?false:undefined,peerHost?false:undefined);
+    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine");
   const secret = randomBytes(32).toString("base64url");
   const expected = Buffer.from(secret);
   let host: string;
