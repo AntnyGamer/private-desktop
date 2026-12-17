@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Private Desktop terminal review</title>
+<title>Private Desktop approval</title>
 <style>
   :root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}
   body{margin:0;padding:16px;color:light-dark(#162435,#f5f6fa)}
@@ -16,31 +16,47 @@
 </style>
 <h1>Private Desktop</h1>
 <section hidden id="review">
-  <p>This action runs under your Windows account and can change files or contact other systems. Only approve a request you recognize.</p>
+  <p id="context"></p>
   <pre id="exact"></pre>
-  <p>Running it also shares the resulting terminal text with ChatGPT, including later output pages. Output can include sensitive information.</p>
+  <p>Only approve requests you recognize. Deny if you are unsure. Your choice asks ChatGPT to check the result.</p>
   <button type="button" id="deny">Deny</button>
-  <button type="button" id="allow">Run once and share text</button>
+  <button type="button" id="allow">Allow once</button>
 </section>
-<p role="status" id="state">Waiting for the terminal request…</p>
+<p role="status" id="state">Waiting for the request…</p>
 <script>
   "use strict";
   const view=document.getElementById("review"),exact=document.getElementById("exact");
   const state=document.getElementById("state"),buttons=[...document.querySelectorAll("button")];
   let card,submitted=false;
+  const context=document.getElementById("context"),allow=document.getElementById("allow");
+  function readCard(meta){
+    return meta?.terminalCard??meta?._meta?.terminalCard??meta?.mcp_tool_result?._meta?.terminalCard??
+      meta?.call_tool_result?._meta?.terminalCard??meta?.call_tool_result?.result?._meta?.terminalCard;
+  }
   function display(){
     if(card||submitted)return;
     const host=window.openai;
-    const data=host?.toolResponseMetadata?.terminalCard;
+    const data=readCard(host?.toolResponseMetadata);
     if(!data||typeof data.exact!=="string"||!data.proof||!data.id){
-      if(host?.toolOutput||host?.toolResponseMetadata)state.textContent="See the terminal result in the conversation.";
+      if(host?.toolOutput||host?.toolResponseMetadata)document.body.hidden=true;
       return;
     }
-    card=Object.freeze({id:data.id,proof:data.proof});
+    show(data);
+  }
+  function show(data){
+    document.body.hidden=false;
+    const output=data.phase==="output";
+    card=Object.freeze({id:data.id,proof:data.proof,output});
+    submitted=false;
+    buttons.forEach(b=>b.disabled=false);
+    context.textContent=output
+      ?"Share this result with ChatGPT? The operation has already run. The result is still on your PC and may contain sensitive data."
+      :"Allow this request on your PC? It uses your Windows permissions.";
+    allow.textContent=output?"Share once":data.tool==="delete_file"?"Delete permanently":"Allow once";
     exact.textContent=data.exact;
     view.hidden=false;
     state.textContent="This one-time request expires after five minutes.";
-    host.notifyIntrinsicHeight?.({height:document.body.scrollHeight});
+    window.openai?.notifyIntrinsicHeight?.({height:document.body.scrollHeight});
   }
   async function choose(event){
     if(!event.isTrusted||!card||submitted)return;
@@ -49,11 +65,17 @@
     buttons.forEach(b=>b.disabled=true);
     state.textContent=choice==="allow"?"Running…":"Declining…";
     try{
-      const answer=await window.openai.callTool("terminal_review_decision",{...card,choice});
+      const answer=await window.openai.callTool("terminal_review_decision",{id:card.id,proof:card.proof,choice});
+      const next=readCard(answer);
+      if(next?.id===card.id&&next.phase==="output"&&next.proof!==card.proof){show(next);return;}
       const status=answer?.structuredContent?.status;
-      if(status==="denied")state.textContent="Denied. Nothing ran.";
+      if(status==="denied")state.textContent=card.output?"Sharing denied. The request already ran.":"Denied. Nothing ran.";
+      else if(status==="awaiting_user")state.textContent="Output approval needed. Ask ChatGPT to retrieve this call for review.";
       else if(status==="completed")state.textContent="Request processed. ChatGPT can now retrieve the result.";
       else state.textContent="Check the call status in ChatGPT before retrying.";
+      if(["completed","awaiting_user","denied","failed"].includes(status)&&window.openai.sendFollowUpMessage){
+        try{await window.openai.sendFollowUpMessage({prompt:"Check Private Desktop call "+card.id+" using get_tool_result. Do not repeat the original action."});}catch{}
+      }
     }catch{
       state.textContent="No confirmation received. Check the call status in ChatGPT before retrying.";
     }

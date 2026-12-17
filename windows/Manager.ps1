@@ -314,18 +314,27 @@ try {
                 $result = @{devices=$raw}
             }
             'saveSettings' {
-                Acquire-Launcher
-                if ([IO.File]::ReadAllText($settingsPath) -cne [string]$request.original) { Fail 'Settings changed since they were loaded. Reload before saving.' }
-                $candidate = $request.settings | ConvertTo-Json -Depth 16 -Compress
-                $validator = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.validator))
-                $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
-                Push-Location -LiteralPath $root
+                # Running servers retain their in-memory settings until reconnect.
+                # Serialize saves independently of the lifetime launcher mutex.
+                $saveLock = [Threading.Mutex]::new($false,"Local\PrivatePC-settings-$hash")
                 try {
-                    $candidate | & $node --input-type=module-typescript --eval ($validator + [Environment]::NewLine + "import {readFileSync as readInput} from 'node:fs'; validateSettings(process.cwd(),JSON.parse(readInput(0,'utf8')));") 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) { Fail 'Settings are invalid. Check drive letters, limits, existing local workspace, and distinct additional folders.' }
-                } finally { Pop-Location }
-                Write-Atomic $settingsPath ($candidate + [Environment]::NewLine)
-                Release-Launcher
+                    try { $saving = $saveLock.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $saving = $true }
+                    if (!$saving) { Fail 'Another save is in progress. Try again.' }
+                    if ([IO.File]::ReadAllText($settingsPath) -cne [string]$request.original) { Fail 'Settings changed since they were loaded. Reload before saving.' }
+                    $candidate = $request.settings | ConvertTo-Json -Depth 16 -Compress
+                    $validator = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.validator))
+                    $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+                    Push-Location -LiteralPath $root
+                    try {
+                        $candidate | & $node --input-type=module-typescript --eval ($validator + [Environment]::NewLine + "import {readFileSync as readInput} from 'node:fs'; validateSettings(process.cwd(),JSON.parse(readInput(0,'utf8')));") 2>$null | Out-Null
+                        if ($LASTEXITCODE -ne 0) { Fail 'Settings are invalid. Check drive letters, limits, existing local workspace, and distinct additional folders.' }
+                    } finally { Pop-Location }
+                    if ([IO.File]::ReadAllText($settingsPath) -cne [string]$request.original) { Fail 'Settings changed during validation. Reload before saving.' }
+                    Write-Atomic $settingsPath ($candidate + [Environment]::NewLine)
+                } finally {
+                    if ($saving) { $saveLock.ReleaseMutex() }
+                    $saveLock.Dispose()
+                }
             }
             default { Fail 'Unknown local manager operation.' }
         }

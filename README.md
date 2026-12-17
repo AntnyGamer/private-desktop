@@ -4,23 +4,35 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome tabs. It does not use the Desktop Commander hosted service.
 
-## Version 1.7.1
+## Version 1.8.0
 
-### Fewer terminal prompts
+### Saving while connected
+
+**Save settings** works on the Settings and Advanced tabs during a connection. Changes are validated and saved to disk immediately. Reconnect to load them. The app keeps the active session intact and rejects an outdated form if another process already changed the settings. Checking a box alone does not save it.
+
+### Approvals in ChatGPT
+
+On a private ChatGPT connection, select **Settings → Review all Private Desktop requests in ChatGPT**, save, reconnect and refresh the app's tools in ChatGPT. This routes the local server's request and output decisions to a ChatGPT card. It applies in Routine and Review modes, including actions which always need confirmation. The setting persists. Upgrading an existing terminal-only preference keeps its previous scope until you confirm the broader option. Windows review stays available by clearing the box and saving.
+
+**Only enable cards on a trusted, private connection.** A client that reads private metadata can submit approvals. A compatible ChatGPT host keeps the single-use capability in [component metadata](https://developers.openai.com/plugins/reference) and exposes the decision tool only to the component. Only a card decision authorizes a pending operation. Typing yes in chat alone does not. The client, operating system, browser and separate SSH peer may enforce their own prompts.
+
+Each card identifies the action and its arguments. Choose **Allow once** or **Deny**. If sharing requires a separate decision, the operation has already run. An output card describes the request, type and size without transmitting the protected result. Use Windows review if you need a local preview before sharing. Approving the second card releases the existing result and never replays the action. An unanswered decision expires after five minutes. Saved preferences have no expiry.
+
+The card asks ChatGPT to retrieve the result. If the host does not follow up, ask ChatGPT to use `get_tool_result` with the original `callId`. Sensitive results outside the regular recovery cache are available for one pickup within five minutes, subject to capacity. A missing card does not authorize the operation or trigger a Windows fallback. Refresh the app's tools, or switch back to Windows review locally. Check the existing call before retrying anything. `get_capabilities` reports the active approval destination, verified deletion preference and saved command count.
+
+### Verified file deletion
+
+**Settings → Allow verified file deletions without asking (Routine mode)** is a separate, local opt-in. It permanently deletes a single writable, authorized regular file given its current SHA-256. There is no Recycle Bin or undo. Anyone with access to this connection can obtain an ordinary file's hash and delete it. The hash only guards against changed contents. Directories, links, protected paths, write restrictions and the edit size limit still apply. Review mode always asks. This preference does not authorize arbitrary shell commands.
+
+### Terminal shortcuts
 
 **Routine** runs basic local diagnostics without a Windows review. These include CMD `ver`, `cd`, `chdir` and short literal `echo` messages, plus PowerShell `Get-Location`, `pwd`, `Get-Date`, `$PWD.Path` and `$PSVersionTable.PSVersion`. Use the default pipe terminal. Extra operators, redirection, command chaining, SSH, interactive input and requests for separate output review do not qualify. Disabled shells and blocked terms still apply.
 
-To allow a recurring action, disconnect, open **Advanced**, and enter a line under **Always allow these exact workspace commands in Routine mode**. For example, `powershell Write-Output 'Build check'` approves that single command and its subsequent text. Save and reconnect. Use the matching shell and command with no `cwd` override. You can save up to 32 exact commands. Delete a line and save to revoke it. No renewal is required. This authorizes anyone using the tunnel to run that command and receive its output. Avoid secrets, interpreters reading instructions from files, scripts that others can change and destructive commands. The saved strings live in your local settings. Remote configuration tools cannot edit these rules.
-
-Other terminal requests default to Windows review. To review them in ChatGPT, use an exclusively trusted, private ChatGPT connection. Disconnect, enable **Settings → Review local terminal requests in ChatGPT**, save, reconnect, and refresh the custom server's tools in ChatGPT. The choice persists until you change it. A compatible client displays the exact local launch or terminal input and lets you choose **Run once and share text** or **Deny**. After choosing, ask ChatGPT to continue using `get_tool_result` with the original call ID. Never repeat a command because a result is missing.
-
-The [ChatGPT component interface](https://developers.openai.com/plugins/reference) separates private tool-result metadata from model-visible content. The approval card uses an app-only tool and a single-use random capability in that metadata. A raw MCP client can read this capability. **Do not select ChatGPT review on a shared tunnel or for a client that exposes private metadata to the model.** The component requires the ChatGPT host bridge. In an unsupported client a pending command stays unexecuted. Switch back to Windows review locally. An individual unanswered card expires after five minutes for safety. This does not expire saved preferences. Each request is checked again when approved, and terminal input is refused if the session changed. A chat message alone never grants access.
-
-Review mode, SSH, browser access, deletion, binary transfers and other sensitive operations retain their existing protections. Platform confirmations are independent. A command still runs with the Windows account's access. Check `get_capabilities` for the effective approval location and rule count. `get_usage_stats` counts built-in diagnostics, saved command uses, review cards and Windows approval windows separately.
-
-The session helper now locks the requested folder and starts the shell in one process. It keeps the ancestor handles until the child starts and retains the existing job-object cleanup. The launcher sends a private startup marker before forwarding stderr. Never mix an old helper with this version of the server.
+To allow a recurring action, open **Advanced**, and enter a line under **Always allow these exact workspace commands in Routine mode**. For example, `powershell Write-Output 'Build check'` approves that single command and its subsequent text. Save and reconnect. Use the matching shell and command with no `cwd` override. You can save up to 32 exact commands. Delete a line and save to revoke it. No renewal is required. This authorizes anyone using the tunnel to run that command and receive its output. Avoid secrets, interpreters reading instructions from files, scripts that others can change and destructive commands. The saved strings live in your local settings. Remote configuration tools cannot edit these rules.
 
 ## File, search and terminal workflows
+
+`list_devices` returns `local` for this PC. `device_status` accepts `local` alone or alongside registered SSH IDs. Local status uses no SSH connection and needs no Routine approval. Call local tools directly on this PC. `device_call` targets SSH peers only.
 
 Open **Devices** to register Windows peers. Enter a unique device ID, a friendly name, an existing OpenSSH alias and the absolute installation folder on that machine. Edit a name in place or select a row and press Delete to remove it. Choose **Save devices** to apply changes to the next call. Keep SSH keys out of this table. Each remote PC needs a running peer launcher and an already trusted SSH host key. Status checks return a version and response time for available devices.
 
@@ -79,13 +91,13 @@ The local `settings.json` (created from [settings.example.json](settings.example
 
 | Mode | Behavior |
 | --- | --- |
-| ROUTINE | Ordinary authorized file reads and edits, diagnostics, search and owned-session controls do not require repeated local prompts. Basic local diagnostics and exact owner-saved workspace commands run automatically. Other commands and sensitive operations are reviewed. |
-| REVIEW | Local approval is required for requests, with separate output review where applicable. |
+| ROUTINE | Ordinary authorized file reads and edits, diagnostics, search and owned-session controls do not require repeated local prompts. Basic local diagnostics and exact owner-saved workspace commands run automatically. Other commands and sensitive operations are reviewed, with a local opt-in for verified single-file deletions. |
+| REVIEW | Requests require approval, with separate output review where applicable. |
 | TRUST | Manually granted for one time-limited session; many operations including shell commands can run without local review, but mandatory sensitive-operation reviews remain. Not recommended for a shared tunnel. |
 
 For a low-friction manual session with a previously saved key, stop the saved startup task or running launcher and double-click [Start-Private-PC-Trusted.cmd](Start-Private-PC-Trusted.cmd). Type TRUST at the local prompt to grant only this session. The saved approval preference is not changed and TRUST cannot be scheduled for unattended startup. Manual regular launches can also opt into ROUTINE without first saving a profile.
 
-A local shell startup, command or terminal input can include consent to share its subsequent text output. In ROUTINE mode this combined consent is the default for local sessions, including an initial interactive shell. New input revokes the prior output grant; an explicit opt-out requests separate review. A public HTTPS fetch can combine request and output consent in ROUTINE mode. Previously returned local results can be recovered without repeating approval where the policy permits. Terminal polls returning no text need no approval in ROUTINE mode; unapproved nonempty output requires review. Invalid terminal input, stale browser references and invalid browser-open arguments are rejected before prompting, and checked again before execution. Binary sharing, permanent deletion, unrelated process termination, browser clicks and form changes, and security configuration changes retain local review as applicable. ChatGPT may independently require confirmation. Denying an output review does not undo an executed action.
+A local shell startup, command or terminal input can include consent to share its subsequent text output. In ROUTINE mode this combined consent is the default for local sessions, including an initial interactive shell. New input revokes the prior output grant; an explicit opt-out requests separate review. A public HTTPS fetch can combine request and output consent in ROUTINE mode. Previously returned local results can be recovered without repeating approval where the policy permits. Terminal polls returning no text need no approval in ROUTINE mode; unapproved nonempty output requires review. Invalid terminal input, stale browser references and invalid browser-open arguments are rejected before prompting, and checked again before execution. Binary sharing, unrelated process termination, browser clicks, form changes and security configuration changes retain review. Permanent deletion is reviewed unless the local owner enables verified deletion in Routine mode. ChatGPT may independently require confirmation. Denying an output review does not undo an executed action.
 
 ## Tools
 

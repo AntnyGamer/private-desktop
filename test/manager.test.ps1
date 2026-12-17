@@ -9,6 +9,7 @@ try {
     foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe','.runtime\PrivatePC-review.exe')) {
         [IO.File]::WriteAllText((Join-Path $dir $name),'')
     }
+    $null = New-Item -Type Directory -Path "$dir\Workspace" -Force
     Copy-Item "$base\settings.example.json" "$dir\settings.json"
     Copy-Item "$base\package.json" "$dir\package.json"
     $fixture = @'
@@ -35,6 +36,25 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
 '@
     $controller = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
     [IO.File]::WriteAllText("$dir\Fixture.ps1",$fixture + [Environment]::NewLine + $controller)
+    # Save while a different process holds the same lifetime mutex as a live host.
+    $prior=[IO.File]::ReadAllText("$dir\settings.json")
+    $cfg=$prior | ConvertFrom-Json -AsHashtable
+    $cfg.root="Workspace"
+    $cfg.chatReviewAll=$true
+    $cfg.autoDeleteVerifiedFiles=$true
+    $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($dir.ToLowerInvariant())))
+    $oldFixture=$env:PRIVATE_MANAGER_FIXTURE
+    $env:PRIVATE_MANAGER_FIXTURE=$dir
+    $lease=[Threading.Mutex]::new($true,"Local\PrivatePC-$digest")
+    try {
+        $validator=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$base\src\settings-policy.ts"))
+        $request=@{action="saveSettings";root=$dir;original=$prior;settings=$cfg;validator=$validator} | ConvertTo-Json -Depth 12 -Compress
+        $saved=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).chatReviewAll -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
+        $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+        if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
+        Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+    } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
