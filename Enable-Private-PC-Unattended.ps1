@@ -33,8 +33,8 @@ if($StartupOnly){
 if((Test-Path -LiteralPath $keyPath) -or (Test-Path -LiteralPath $oldPath)){throw 'A saved credential already exists. Disable the old setup first.'}
 Write-Host 'One-time setup: remember your private tunnel key and approval preference.'
 Write-Host 'REVIEW: approve each action locally.'
-Write-Host 'ROUTINE: allow ordinary file reads and edits in locally authorized folders and drives without repeated local prompts.'
-Write-Host 'Shell commands, network/peer calls, binary/image sharing, deletion, and sensitive operations still require local approval.'
+Write-Host 'ROUTINE: allow ordinary file reads and edits in locally authorized folders and drives without repeated prompts.'
+Write-Host 'Review sensitive requests in ChatGPT. Routine diagnostics and exact saved commands can run automatically.'
 Write-Host 'The restricted runtime key and preference are encrypted for your Windows account with DPAPI. Other software running as your account may decrypt them.'
 if ((Read-Host 'Type ENABLE to save this connection profile') -cne 'ENABLE'){return}
 $choice=Read-Host 'Type ROUTINE to remember ordinary file approvals, or press Enter for REVIEW'

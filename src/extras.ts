@@ -157,7 +157,7 @@ export async function processInfo(pid:number,signal:AbortSignal) {
 export async function killReviewedProcess(pid:number,name:string,started:string,signal:AbortSignal) {
   if(pid===process.pid || pid<5 || !/^[a-zA-Z0-9_. -]{1,120}$/.test(name) || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$/.test(started))
     reject("Invalid or protected process.");
-  if(/^(?:system|idle|lsass|csrss|smss|wininit|winlogon|services|svchost|explorer|node|pwsh|powershell|cmd|privatepc(?:-v[0-9]+|-review)?|tunnel-client|desktop.?commander)$/i.test(name))
+  if(/^(?:system|idle|lsass|csrss|smss|wininit|winlogon|services|svchost|explorer|node|pwsh|powershell|cmd|privatepc(?:-v[0-9]+)?|tunnel-client|desktop.?commander)$/i.test(name))
     reject("Protected process. Use the owned-session controls.");
   const command='$ErrorActionPreference="Stop"; $p=Get-Process -Id '+pid+'; $null=$p.Handle; if($p.ProcessName -cne "'+name+'" -or $p.StartTime.ToUniversalTime().ToString("o") -cne "'+started+'"){throw "Process changed"}; $c=Get-CimInstance Win32_Process -Filter "ProcessId = '+pid+'"; $o=Invoke-CimMethod -InputObject $c -MethodName GetOwner; if($o.ReturnValue -ne 0 -or ($o.Domain+"\\"+$o.User) -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name){throw "Different owner"}; $p.Kill(); $p.WaitForExit(5000)';
   const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",command],{env,windowsHide:true,signal,timeout:10000});

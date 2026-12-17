@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
 Write-Host 'This starts a local-only peer reachable through your own authenticated SSH account.'
-Write-Host 'Keep this window open. Review mode is the default; TRUST grants the configured session.'
+Write-Host 'Keep this window open. Review in ChatGPT is the default; TRUST grants the configured session.'
 $grant=if($Unattended){''}else{Read-Host 'Type TRUST only for a private, authorized SSH account, or press Enter to review requests'}
 $env:PRIVATE_PC_GRANT=if($grant -ceq 'TRUST'){'trusted'}else{'review'}
 $installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))

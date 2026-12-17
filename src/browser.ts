@@ -281,7 +281,7 @@ export class BrowserSessions{
       signal.throwIfAborted();stage="navigation";const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
       stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
       return {browser:id,origin:e.origin,url:manualSignIn?e.origin:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,manualSignIn,shareScreenshots:!manualSignIn&&shareScreenshots,
-        ...(manualSignIn?{note:"Sign in yourself in the visible Edge window. No page inspection or remote input is available until you locally approve browser_resume. Only the approved origin may receive sign-in requests."}:{})};
+        ...(manualSignIn?{note:"Sign in yourself in the visible Edge window. No page inspection or remote input is available until you approve browser_resume in ChatGPT. Only the approved origin may receive sign-in requests."}:{})};
     }catch(error){
       if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
       else {try{await browser?.close().catch(()=>{});}finally{await proxy?.close().catch(()=>{});}}

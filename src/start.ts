@@ -48,16 +48,15 @@ async function main() {
       "bridge.stopped":"Local bridge stopped.",
       "tunnel.exited":"Tunnel client exited unexpectedly.",
       "request.failed":"HTTP/MCP request failed before a tool response.",
-      "mode.routine":"ROUTINE mode: ordinary authorized file and diagnostic tools approved; sensitive operations require local review.",
-      "mode.review":"REVIEW mode: actions require local approval.",
+      "mode.routine":"ROUTINE mode: ordinary authorized file and diagnostic tools approved; sensitive operations require review in ChatGPT.",
+      "mode.review":"REVIEW mode: actions require approval in ChatGPT.",
       "mode.trusted":"One-session TRUST mode; sensitive operations still require review.",
       "mode.probe":"Connection test only."
     };
     const stageLabels:Record<string,string>={
       "requested":"Request received from MCP.",
-      "approval.waiting":"Waiting for local Windows approval.",
-      "approval.shown":"Approval window opened.",
-      "approval.granted":"Local approval received.",
+      "approval.waiting":"Waiting for approval in ChatGPT.",
+      "approval.granted":"Approval received from ChatGPT.",
       "approval.not_required":"Allowed by the current approval policy.",
       "execution.started":"Running the requested operation.",
       "execution.completed":"Local operation finished.",

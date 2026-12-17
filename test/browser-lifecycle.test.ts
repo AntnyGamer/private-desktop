@@ -5,7 +5,8 @@ import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
 import {desktop} from "../src/desktop.ts";
 import {BrowserSessions} from "../src/browser.ts";
-import {ApprovalFailure,type approve} from "../src/local.ts";
+import {reviewedCall,showReview} from "./review-client.ts";
+import {reviewMs} from "../src/terminal-review.ts";
 
 const origin="https://fixture.invalid";
 const html='<title>Lifecycle fixture</title><h1>Fixture</h1><button onclick="this.innerText=\'Clicked\'">Test button</button><a href="/next">Next</a>';
@@ -14,48 +15,37 @@ const body=(result:any)=>JSON.parse(result.content[0].text);
 test("request approval precedes browser startup and the session survives successive MCP calls",async t=>{
   const browsers=new BrowserSessions({origin,html});
   const events:string[]=[];
-  let release:()=>void=()=>{};
-  let entered:()=>void=()=>{};
-  const waiting=new Promise<void>(resolve=>entered=resolve);
-  const decision=new Promise<void>(resolve=>release=resolve);
-  let approvals=0;
-  const review:typeof approve=async(action,_data,signal,_image,onShown)=>{
-    approvals++;signal.throwIfAborted();onShown?.();
-    if(action.includes("browser_open")){entered();await decision;}
-    signal.throwIfAborted();
-  };
-  const app=desktop(e=>events.push(e),false,undefined,true,review,browsers);
+  const app=desktop(e=>events.push(e),false,undefined,true,browsers);
+  const approvals=()=>events.filter(e=>e.includes("approval.waiting")).length;
   const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"lifecycle-test",version:"1"});
-  t.after(async()=>{release();await client.close();await server.close();await app.close();});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(serverTransport);await client.connect(clientTransport);
-  const pending=client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
-  await waiting;
-  await pause(120);
+  const pending=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
+  const {id,proof}=await showReview(client,pending);
   assert.deepEqual(browsers.list(),[]);
   assert.ok(!events.some(e=>e.includes("tool.browser_open.execution.started")));
-  release();
-  const opened=await pending;
-  assert.ok(!opened.isError,JSON.stringify(opened.content));
-  const {browser}=body(opened);
+  const accepted=await client.callTool({name:"terminal_review_decision",arguments:{id,proof,choice:"allow"}});
+  assert.equal((accepted.structuredContent as {status:string}|undefined)?.status,"completed");
+  const {browser}=body(await client.callTool({name:"get_tool_result",arguments:{id}})).result;
   assert.equal(body(await client.callTool({name:"browser_list",arguments:{}}))[0].browser,browser);
   const snap=body(await client.callTool({name:"browser_snapshot",arguments:{browser}}));
   assert.match(snap.text,/Fixture/);
   const shot=await client.callTool({name:"browser_screenshot",arguments:{browser}});
   assert.ok(!shot.isError);
-  assert.equal(approvals,1);
+  assert.equal(approvals(),1);
   assert.ok((shot.content as {type:string}[]).some(x=>x.type==="image"));
   const button=snap.elements.find((x:any)=>x.label==="Test button");
   const stale=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
   assert.ok(stale.isError);
   assert.equal(body(stale).operationMayHaveRun,false);
-  assert.equal(approvals,1);
-  const clicked=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label}});
-  assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals,2);
+  assert.equal(approvals(),1);
+  const clicked=await reviewedCall(client,()=>"allow")("browser_click",{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
+  assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals(),2);
   assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
   const duplicate=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
   assert.ok(duplicate.isError);
-  assert.equal(approvals,2,"A duplicate browser request must not show another approval.");
+  assert.equal(approvals(),2,"A duplicate browser request must not show another approval.");
   assert.equal(body(duplicate).operationMayHaveRun,false);
   assert.equal(browsers.list().length,1);
   assert.equal(body(await client.callTool({name:"browser_close",arguments:{browser}})).closed,true);
@@ -67,27 +57,28 @@ test("request approval precedes browser startup and the session survives success
 test("rejected and expired approval requests never start execution, including non-browser operations",async t=>{
   const browsers=new BrowserSessions({origin,html});
   const events:string[]=[];
-  let decision:"declined"|"expired"="declined";
-  const review:typeof approve=async(_action,_data,_signal,_image,onShown)=>{
-    onShown?.();throw new ApprovalFailure(decision,"Test approval "+decision);
-  };
-  const app=desktop(e=>events.push(e),false,undefined,true,review,browsers);
+  const app=desktop(e=>events.push(e),false,undefined,true,browsers);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"approval-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
-  for(const reason of ["declined","expired"] as const){
-    decision=reason;
-    const result=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
-    assert.ok(result.isError);
-    assert.equal(body(result).code,"approval_"+reason);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+  for(const reason of ["declined","expired","cancelled"]){
+    const queued=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
+    const {id,proof}=await showReview(client,queued);
+    if(reason==="expired")t.mock.timers.tick(reviewMs+1);
+    if(reason==="declined")await client.callTool({name:"terminal_review_decision",arguments:{id,proof,choice:"deny"}});
+    if(reason==="cancelled")await client.callTool({name:"cancel_review",arguments:{id}});
+    const result=await client.callTool({name:"get_tool_result",arguments:{id}});
+    assert.equal(body(result).failureCode,"approval_"+reason);
     assert.equal(body(result).operationMayHaveRun,false);
+    assert.ok((await client.callTool({name:"terminal_review_decision",arguments:{id,proof,choice:"allow"}})).isError);
     assert.deepEqual(browsers.list(),[]);
   }
-  const cmd=await client.callTool({name:"start_process",arguments:{shell:"powershell",command:"Write-Output 'must not execute'"}});
-  assert.ok(cmd.isError);
+  const cmd=await reviewedCall(client,()=>"deny")("start_process",{shell:"powershell",command:"Write-Output 17"});
+  assert.equal(body(cmd).failureCode,"approval_declined");
   assert.equal(body(cmd).operationMayHaveRun,false);
-  assert.ok(!events.some(e=>e.includes("execution.started")));
+  assert.ok(!events.some(e=>/^tool\.(browser_open|start_process)\.execution\.started/.test(e)));
 });
 
 test("cancelled initialization cleans up and permits a fresh browser session",async t=>{
@@ -123,15 +114,12 @@ test("shutdown during initialization awaits cancellation and leaves no active se
 test("routine terminal metadata polls and invalid requests need no approval, but new text still does",async t=>{
   const events:string[]=[];
   const reviewActions:string[]=[];
-  const review:typeof approve=async(action,_data,signal,_image,onShown)=>{
-    signal.throwIfAborted();reviewActions.push(action);onShown?.();
-  };
-  const app=desktop(e=>events.push(e),false,undefined,true,review);
+  const app=desktop(e=>events.push(e),false,undefined,true);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"terminal-consent",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
-  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const call=reviewedCall(client,action=>{reviewActions.push(action);return "allow";});
   const invalid="00000000-0000-4000-8000-000000000000";
   for(const [name,args] of [
     ["send_input",{session:invalid,text:"hello"}],
@@ -158,7 +146,7 @@ test("routine terminal metadata polls and invalid requests need no approval, but
   assert.ok(!output.isError);
   assert.match(body(output).output,/sample output/);
   assert.equal(reviewActions.length,before+1);
-  assert.match(reviewActions.at(-1)!,/^SHARE OUTPUT/);
+  assert.match(reviewActions.at(-1)!,/^Share the result/);
 });
 
 test("readonly browser fields are not advertised as editable and reject fill requests",async t=>{
@@ -178,20 +166,17 @@ test("readonly browser fields are not advertised as editable and reject fill req
   await browsers.action(opened.browser,snap.snapshot,ordinary.ref,snap.url,ordinary.label,"fill","sample",signal);
 });
 
-test("visible sign-in handoff blocks remote access until separate local approval",async t=>{
+test("visible sign-in handoff blocks remote access until separate ChatGPT approval",async t=>{
   const fixture='<h1>Local sign-in fixture</h1><p id="result">Pending</p><script>fetch("/authenticate",{method:"POST",body:"disposable-test"}).then(r=>document.getElementById("result").textContent=r.ok?"Local form request succeeded":"Blocked").catch(()=>document.getElementById("result").textContent="Blocked")</script>';
   const browsers=new BrowserSessions({origin,html:fixture});
   const reviews:string[]=[];
   let denyResume=true;
-  const app=desktop(()=>{},false,undefined,true,async(action)=>{
-    reviews.push(action);
-    if(action.includes("browser_resume")&&denyResume)throw new ApprovalFailure("declined","Local review declined.");
-  },browsers);
+  const app=desktop(()=>{},false,undefined,true,browsers);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"manual-sign-in-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
-  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const call=reviewedCall(client,action=>{reviews.push(action);return action.includes("browser_resume")&&denyResume?"deny":"allow";});
   const invalid=await call("browser_open",{url:origin+"/",manual_sign_in:true,headless:true});
   assert.ok(invalid.isError);
   assert.equal(reviews.length,0);
@@ -214,8 +199,7 @@ test("visible sign-in handoff blocks remote access until separate local approval
   }
   assert.equal(reviews.length,1);
   const rejected=await call("browser_resume",{browser});
-  assert.ok(rejected.isError);
-  assert.equal(body(rejected).code,"approval_declined");
+  assert.equal(body(rejected).failureCode,"approval_declined");
   assert.equal(body(await call("browser_list",{}))[0].manualSignIn,true);
   await pause(1000);
   denyResume=false;

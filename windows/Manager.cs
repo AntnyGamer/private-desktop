@@ -27,7 +27,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox connectOnOpen = new CheckBox(), chatReview = new CheckBox(), autoDelete = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox(), autoDelete = new CheckBox();
     private readonly DataGridView devices = new DataGridView();
     private string originalDevices;
     private bool devicesEdited;
@@ -304,10 +304,7 @@ internal sealed class PrivateDesktopManager : Form
         Field(general, "Authorized drive letters (comma separated)", drives);
         Add(general, LabelOf("Ordinary files on these drives are accessible. Protected paths and Windows permissions still apply."));
         Add(general, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
-        Check(writable, "Allow file edits"); Check(review, "Review output when required"); Add(general, Row(writable, review));
-        Check(chatReview, "Review all Private Desktop requests in ChatGPT");
-        Add(general, Row(chatReview));
-        Add(general, LabelOf("Use only with a private, trusted ChatGPT connection that supports approval cards. Refresh the connector after changing this setting."));
+        Check(writable, "Allow file edits"); Check(review, "Review sensitive output in ChatGPT"); Add(general, Row(writable, review));
         Check(autoDelete, "Allow verified file deletions without asking (Routine mode)");
         Add(general, Row(autoDelete));
         Add(general, LabelOf("Permanently deletes one file with a matching SHA-256. No Recycle Bin. Folders and protected paths stay blocked."));
@@ -351,7 +348,7 @@ internal sealed class PrivateDesktopManager : Form
                 await EditDevices(false);
         };
         foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
-        foreach (CheckBox b in new[]{writable, review, chatReview, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
+        foreach (CheckBox b in new[]{writable, review, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
         Controls.Add(tabs); Controls.Add(notice); Controls.Add(header);
         timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
@@ -395,7 +392,6 @@ internal sealed class PrivateDesktopManager : Form
         try {
             workspace.Text = TextValue(cfg,"root"); drives.Text = string.Join(", ", Values(cfg,"ordinaryDrives"));
             writable.Checked = Flag(cfg,"writable"); review.Checked = Flag(cfg,"reviewOutput");
-            chatReview.Checked = Flag(cfg,"chatReviewAll") || Flag(cfg,"chatTerminalReview");
             autoDelete.Checked = Flag(cfg,"autoDeleteVerifiedFiles");
             string[] shells = Values(cfg,"shells");
             ps.Checked = shells.Contains("powershell"); cmd.Checked = shells.Contains("cmd"); ssh.Checked = shells.Contains("ssh");
@@ -463,7 +459,7 @@ internal sealed class PrivateDesktopManager : Form
         refresh.Enabled = !busy && !refreshing;
         bool idle = ready && !connecting.IsRunning && !running;
         connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
-        startup.Enabled = idle && (autoStart || valid); startup.Text = autoStart ? "Disable Windows startup" : "Enable Windows startup"; startup.AccessibleName = startup.Text;
+        startup.Enabled = ready && (autoStart || valid); startup.Text = autoStart ? "Disable Windows startup" : "Enable Windows startup"; startup.AccessibleName = startup.Text;
         saveProfile.Enabled = idle; saveReconnect.Enabled = idle || (ready && managed && !connecting.IsRunning);
         saveSettings.Enabled = saveAdvanced.Enabled = ready && settings != null;
         tabs.Enabled = !busy;
@@ -553,7 +549,7 @@ internal sealed class PrivateDesktopManager : Form
     private async Task SaveProfile(bool reconnect)
     {
         if (running && !Confirm("Disconnect the current connection, save the new profile and start it again? Active work will stop.")) return;
-        if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits ordinary authorized file reads and edits without repeated local approval. Sensitive operations remain reviewed. Continue?")) return;
+        if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits ordinary authorized file reads and edits without repeated approval. Sensitive operations require review in ChatGPT. Continue?")) return;
         var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 0 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
         key.Clear(); await Execute(r,false);
@@ -610,8 +606,6 @@ internal sealed class PrivateDesktopManager : Form
         }
         c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.ToUpperInvariant()).Distinct().ToArray();
         c["writable"] = writable.Checked; c["reviewOutput"] = review.Checked;
-        c["chatTerminalReview"] = false;
-        c["chatReviewAll"] = chatReview.Checked;
         c["autoDeleteVerifiedFiles"] = autoDelete.Checked;
         var approved = Lines(workspaceCommands);
         if (approved.Length > 32 || approved.Any(line => line.Length > 1024 ||
@@ -627,8 +621,6 @@ internal sealed class PrivateDesktopManager : Form
         c["outputKiB"] = (int)output.Value; c["editMiB"] = (int)edit.Value; c["additionalRoots"] = aliases;
         c["terminalPath"] = Lines(paths); c["sshHosts"] = Lines(hosts); c["blockedTerms"] = Lines(blocked);
         string warning = "";
-        if (chatReview.Checked && !Flag(settings,"chatReviewAll"))
-            warning += "Only use a private ChatGPT connection. Any client that reads private card metadata can approve requests, including commands. Output cards describe the result before it is shared.\n\n";
         if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
             warning += "Anyone with access to this connection can permanently delete individual writable files without review in Routine mode. Hash matching checks file contents, not intent.\n\n";
         if (!Confirm(warning + "Save these settings for the next connection?")) return;
@@ -638,7 +630,24 @@ internal sealed class PrivateDesktopManager : Form
     }
     [STAThread] private static void Main()
     {
-        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-        using (var app = new PrivateDesktopManager()) Application.Run(app);
+        string suffix;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            suffix = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Application.ExecutablePath.ToUpperInvariant()))).Replace('/', '_');
+        string name = @"Local\PrivateDesktopManager-" + suffix;
+        bool first;
+        using (var signal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, name + "-show"))
+        using (var mutex = new System.Threading.Mutex(true, name, out first)) {
+            if (!first) { signal.Set(); return; }
+            Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            using (var app = new PrivateDesktopManager())
+            using (var poll = new Timer { Interval = 200 }) {
+                poll.Tick += (sender, args) => {
+                    if (!signal.WaitOne(0)) return;
+                    if (app.WindowState == FormWindowState.Minimized) app.WindowState = FormWindowState.Normal;
+                    app.Show(); app.Activate(); app.BringToFront();
+                };
+                poll.Start(); Application.Run(app);
+            }
+        }
     }
 }

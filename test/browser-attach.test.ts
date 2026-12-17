@@ -8,7 +8,7 @@ import {BrowserSessions,installedEdgeExecutable} from "../src/browser.ts";
 import {desktop} from "../src/desktop.ts";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
-import {ApprovalFailure} from "../src/local.ts";
+import {reviewedCall} from "./review-client.ts";
 
 test("existing browser attachment preserves the original browser and selects only the approved tab",{timeout:45000},async t=>{
   const dir=await mkdtemp(join(tmpdir(),"private-desktop-attach-"));
@@ -26,19 +26,16 @@ test("existing browser attachment preserves the original browser and selects onl
   const signal=AbortSignal.timeout(25000);
   const reviews:string[]=[];
   let decline=true;
-  const app=desktop(()=>{},false,undefined,true,async(action)=>{
-    reviews.push(action);
-    if(decline)throw new ApprovalFailure("declined","Local review declined.");
-  },manager);
+  const app=desktop(()=>{},false,undefined,true,manager);
   const [a,b]=InMemoryTransport.createLinkedPair();
   const server=app.server(),client=new Client({name:"attach-test",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();});
   await server.connect(b);await client.connect(a);
-  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const call=reviewedCall(client,action=>{reviews.push(action);return decline?"deny":"allow";});
   const body=(r:Awaited<ReturnType<typeof call>>)=>JSON.parse((r.content as {text:string}[])[0]!.text);
   const invalid=await call("browser_attach",{url:"https://example.com/approved?secret=fixture"});
   assert.ok(invalid.isError);assert.equal(reviews.length,0);
-  assert.ok((await call("browser_attach",{url:"https://example.com/approved"})).isError);
+  assert.equal(body(await call("browser_attach",{url:"https://example.com/approved"})).failureCode,"approval_declined");
   assert.equal(manager.list().length,0);
   decline=false;
   const attached=await call("browser_attach",{url:"https://example.com/approved"});
@@ -64,7 +61,7 @@ test("existing browser attachment preserves the original browser and selects onl
   assert.equal(manager.list().length,0);
   const duplicate=await context.newPage();
   await duplicate.goto("https://example.com/approved");
-  assert.ok((await call("browser_attach",{url:"https://example.com/approved"})).isError);
+  assert.equal(body(await call("browser_attach",{url:"https://example.com/approved"})).failureCode,"local_refusal");
   assert.equal(manager.list().length,0);
   assert.equal(page.isClosed(),false);
   assert.equal(duplicate.isClosed(),false);

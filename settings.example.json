@@ -14,8 +14,6 @@
   "outputKiB": 4096,
   "editMiB": 32,
   "reviewOutput": true,
-  "chatTerminalReview": false,
-  "chatReviewAll": false,
   "autoDeleteVerifiedFiles": false,
   "workspaceCommands": [],
   "ordinaryDrives": [],

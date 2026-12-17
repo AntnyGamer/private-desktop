@@ -3,8 +3,6 @@ using System.IO;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows.Forms;
-using System.Drawing;
 using System.Collections.Generic;
 using Microsoft.Win32.SafeHandles;
 
@@ -78,81 +76,6 @@ class Helper {
         } finally { foreach (var h in held) h.Dispose(); }
     }
 
-    static int Review() {
-        string request;
-        using (var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false, true))) request=reader.ReadToEnd();
-        if (request.Length == 0 || request.Length > 250000) return 1;
-        Application.EnableVisualStyles();
-        string[] parts = request.Split(new string[] {"\r\n\r\n"}, 2, StringSplitOptions.None);
-        string action = parts.Length == 2 ? parts[0] : "Approval required";
-        if(action.Length>150)return 2;
-        string details = parts.Length == 2 ? parts[1] : request;
-        bool sharing = action.StartsWith("SHARE OUTPUT");
-        bool combined = action.StartsWith("REQUEST AND SHARE TEXT");
-        bool fetch = action.StartsWith("REQUEST AND SHARE URL");
-        Image preview = null;
-        if (details.StartsWith("PREVIEW:")) {
-            int split=details.IndexOf("\r\n");
-            if(split<0)return 1;
-            try { using(var stream=new MemoryStream(Convert.FromBase64String(details.Substring(8,split-8))))
-                using(var image=Image.FromStream(stream)) preview=new Bitmap(image); }
-            catch {return 1;}
-            details=details.Substring(split+2);
-        }
-        using (preview)
-        using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
-        using (var form = new Form())
-        using (var timer = new Timer()) {
-            form.Text = "Private Desktop | Approval required";
-            if(icon!=null)form.Icon=icon;
-            form.Size = new Size(900, 680); form.MinimumSize = new Size(640, 440);
-            form.StartPosition = FormStartPosition.CenterScreen;
-            form.TopMost = true;
-            form.ShowInTaskbar = true;
-            form.WindowState = FormWindowState.Normal;
-            var header = new Label { Dock = DockStyle.Top, Height = 60, Padding = new Padding(14),
-                Font = new Font("Segoe UI", 13, FontStyle.Bold), Text = action,
-                BackColor = Color.FromArgb(34,45,60), ForeColor=Color.White };
-            var warning = new Label { Dock = DockStyle.Top, Height = combined || fetch ? 78 : 54, Padding = new Padding(12,7,12,6),
-                Text = sharing ? "Review exactly what will be sent to ChatGPT. Denying does not undo an action already performed."
-                    : fetch ? "Fetch the requested public HTTPS address and share its resulting text, including validated redirects. The response is not known in advance. Deny if the address or content may be private."
-                    : combined ? "This runs the exact command or sends the exact terminal input and shares its subsequent text output, including later pages, with ChatGPT. Output is not known in advance. Deny if the command is unexpected or could expose sensitive information."
-                    : "Approve only an action you requested. Commands can access your Windows account. Deny unexpected requests." };
-            var box = new TextBox { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, WordWrap = false,
-                Font = new Font("Consolas", 10), ScrollBars = ScrollBars.Both, BackColor = Color.White, Text = details };
-            var tabs = new TabControl { Dock = DockStyle.Fill };
-            var tab = new TabPage("Exact details"); tab.Controls.Add(box); tabs.TabPages.Add(tab);
-            if(preview!=null) { var imageTab=new TabPage("Image being shared");
-                imageTab.Controls.Add(new PictureBox {Dock=DockStyle.Fill,Image=preview,SizeMode=PictureBoxSizeMode.Zoom});
-                tabs.TabPages.Insert(0,imageTab);tabs.SelectedIndex=0; }
-            var row = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 58, Padding = new Padding(8), FlowDirection = FlowDirection.RightToLeft };
-            var deny = new Button { Text = "Deny", DialogResult = DialogResult.Cancel, Width = 105, Height = 34 };
-            var allow = new Button { Text = sharing ? "Share once" : fetch ? "Fetch and share" : combined ? "Run and share text" : "Approve once", DialogResult = DialogResult.OK, Width = combined || fetch ? 180 : 135, Height = 34 };
-            var wrap = new CheckBox {Text="Wrap text", AutoSize=true, Margin=new Padding(12,10,12,4)};
-            wrap.CheckedChanged += delegate {box.WordWrap=wrap.Checked;box.ScrollBars=wrap.Checked?ScrollBars.Vertical:ScrollBars.Both;};
-            var countdown=new Label {AutoSize=true,Margin=new Padding(12,10,12,4)};
-            row.Controls.Add(deny); row.Controls.Add(allow); row.Controls.Add(wrap);row.Controls.Add(countdown);
-            form.Controls.Add(tabs); form.Controls.Add(warning); form.Controls.Add(header); form.Controls.Add(row);
-            form.AcceptButton = deny; form.CancelButton = deny;
-            bool expired=false;
-            var clock=new Stopwatch();
-            countdown.Text="Expires in 60s";
-            timer.Interval = 250; timer.Tick += delegate {
-                int remaining=(int)Math.Ceiling(60-clock.Elapsed.TotalSeconds);
-                countdown.Text="Expires in "+Math.Max(0,remaining)+"s";
-                if(remaining<=0) { expired=true; form.Close(); }
-            };
-            form.Shown += delegate {
-                clock.Start(); timer.Start();
-                form.Activate(); form.BringToFront(); deny.Focus();
-                var notice=Encoding.ASCII.GetBytes("review.shown\n");
-                var output=Console.OpenStandardOutput(); output.Write(notice,0,notice.Length); output.Flush();
-            };
-            var result = form.ShowDialog();
-            expired = expired || clock.Elapsed.TotalSeconds >= 60;
-            return result == DialogResult.OK && !expired ? 0 : expired ? 3 : 1;
-        }
-    }
     static int Protect(bool encrypt) {
         string input=Console.In.ReadToEnd();
         if(input.Length==0 || input.Length>16384)return 1;
@@ -173,6 +96,29 @@ class Helper {
         while ((count = await source.ReadAsync(data, 0, data.Length)) > 0) {
             await destination.WriteAsync(data, 0, count);
             await destination.FlushAsync();
+        }
+    }
+    // The connection worker receives only credentials at startup. Console commands
+    // belong to the helper and never enter the worker's credential pipe.
+    static void ConsoleCommands() {
+        uint mode;
+        using (var handle = CreateFile("CONIN$", 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (handle.IsInvalid || !GetConsoleMode(handle.DangerousGetHandle(), out mode)) return;
+            using (var reader = new StreamReader(new FileStream(handle, FileAccess.Read), Console.InputEncoding)) {
+                Console.WriteLine("Type ui and press Enter to open Private Desktop.");
+                string line;
+                while ((line = reader.ReadLine()) != null) {
+                    if (line.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase)) {
+                        try {
+                            var app = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "Private Desktop.exe"));
+                            if (!File.Exists(app)) throw new FileNotFoundException();
+                            Process.Start(new ProcessStartInfo(app) { UseShellExecute = true });
+                        } catch { Console.Error.WriteLine("Could not open the Private Desktop window."); }
+                    } else if (line.Trim().Length != 0) {
+                        Console.WriteLine("Unknown command. Type ui and press Enter to open Private Desktop.");
+                    }
+                }
+            }
         }
     }
     // Node writes UTF-8 to its pipes. A legacy Windows console's byte-oriented
@@ -263,16 +209,16 @@ class Helper {
             System.Threading.Tasks.Task.Run(async delegate {
                 try { await Pump(Console.OpenStandardInput(), p.StandardInput.BaseStream); }
                 catch {} finally { try { p.StandardInput.Close(); } catch {} }
+                if (diagnosticConsole) ConsoleCommands();
             });
             p.WaitForExit();
             System.Threading.Tasks.Task.WaitAll(new [] {output, error}, 1500);
             return p.ExitCode;
         }
     }
-    [STAThread] static int Main(string[] args) {
+    static int Main(string[] args) {
         try {
             if (args.Length == 0) return 2;
-            if (args[0] == "review") return Review();
             Console.InputEncoding = new UTF8Encoding(false);
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);

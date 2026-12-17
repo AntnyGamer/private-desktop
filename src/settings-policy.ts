@@ -13,8 +13,6 @@ export const policySchema = z.strictObject({
   // No pattern matching, shell-independent substitutions or remote setter.
   workspaceCommands:z.array(z.string().max(1024).regex(/^(?:cmd|powershell) \S.*$/)
     .refine(v=>v===v.trim()&&!/[\x00-\x1f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/.test(v))).max(32).default([]),
-  chatTerminalReview:z.boolean().default(false),
-  chatReviewAll:z.boolean().default(false),
   autoDeleteVerifiedFiles:z.boolean().default(false),
   reviewOutput: z.boolean()
 });

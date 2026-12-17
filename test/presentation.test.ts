@@ -42,7 +42,7 @@ test("all desktop tools advertise readable titles and bounded invocation status 
 });
 
 test("console summarizes routine calls while preserving approvals and failure details",()=>{
-  for(const stage of ["requested","approval.not_required","approval.shown","approval.granted","execution.started","execution.completed"])
+  for(const stage of ["requested","approval.not_required","approval.granted","execution.started","execution.completed"])
     assert.equal(consoleMessage("tool.read_file."+stage+" | call=sample"),undefined);
   assert.equal(consoleMessage("initialize"),undefined);
   assert.equal(consoleMessage("tools/list"),undefined);

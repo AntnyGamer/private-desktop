@@ -28,66 +28,114 @@ export function savedWorkspaceCommand(args:{
     !!args.command&&commands.includes(args.shell+" "+args.command);
 }
 
-const uri="ui://private-desktop/review-v2.html";
+const uri="ui://private-desktop/device-review-v3.html";
+const mimeType="text/html;profile=mcp-app";
 const html=readFileSync(new URL("./terminal-review.html",import.meta.url),"utf8");
-type CardData={id:string;proof:string;exact:string;phase:"request"|"output";tool:string};
-type Decision=(signal:AbortSignal,choice:"allow"|"deny"|"expired")=>Promise<{isError:boolean;next?:CardData}>;
-type Pending={card:CardData;proof:Buffer;decide:Decision;timer:NodeJS.Timeout};
+export const reviewMs=300_000;
+export type Decision="allow"|"deny"|"expired"|"cancelled";
+type Review={id:string;proof:string;exact:string;phase:"request"|"output";tool:string;expiresAt:number};
+type Pending={review:Review;finish:(choice:Decision)=>Promise<void>;timer:NodeJS.Timeout};
+type Receipt={status:string;failureCode?:string;operationMayHaveRun:boolean};
 
-// Only enable this transport for an explicitly trusted, UI-capable host.
-// Request IDs are public. The single-use capability travels only in UI metadata.
-export class ApprovalCards {
-  pending=new Map<string,Pending>();
-  metadata(){
-    return {ui:{resourceUri:uri},"openai/outputTemplate":uri};
-  }
-  issue(id:string,tool:string,phase:CardData["phase"],preview:object,decide:Decision){
-    if(this.pending.size>=8)reject("Finish a pending Private Desktop review before requesting another.");
-    const proof=randomBytes(32);
-    const timer=setTimeout(()=>{
-      if(this.pending.delete(id))void decide(new AbortController().signal,"expired").catch(()=>{});
-    },5*60_000);
-    timer.unref();
+function message(data:Record<string,unknown>){
+  return {content:[{type:"text" as const,text:JSON.stringify(data)}],structuredContent:data};
+}
+
+// One queue per desktop session, shared across independent HTTP POSTs.
+// Only the render tool and the component's decision response carry a capability.
+export class Reviews {
+  private pending=new Map<string,Pending>();
+
+  issue(id:string,tool:string,phase:Review["phase"],preview:object,finish:Pending["finish"],deadline=Infinity){
+    if(this.pending.size>=8||this.pending.has(id))reject("Finish a pending Private Desktop review first.");
     const exact=JSON.stringify(preview,null,2).replace(/[\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g,
       c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
-    const card={id,proof:proof.toString("base64url"),exact,phase,tool};
-    this.pending.set(id,{card,proof,decide,timer});
-    return this.response(card);
+    const expiresAt=Math.min(deadline,Date.now()+reviewMs);
+    const review={id,tool,phase,exact,expiresAt,proof:randomBytes(32).toString("base64url")};
+    const timer=setTimeout(()=>{void this.settle(id,"expired");},Math.max(0,expiresAt-Date.now()));
+    timer.unref();
+    this.pending.set(id,{review,finish,timer});
+    return message(this.summary(review));
   }
-  response(card:CardData){
-    const {id,tool,phase}=card;
-    const message={status:"awaiting_user",tool,phase,callId:id,operationMayHaveRun:phase==="output",
-      resultAvailable:false,
-      note:"Wait for the user to choose Allow or Deny on the Private Desktop card. After the decision, call get_tool_result with this callId. Never repeat the original action. An output decision only controls sharing. If no card appears, refresh the ChatGPT app tools or select Windows review locally."};
-    return {content:[{type:"text" as const,text:JSON.stringify(message)}],structuredContent:message,
-      _meta:{call_id:id,terminalCard:card}};
+
+  private summary({id,tool,phase,expiresAt}:Review){
+    return {status:"review_required",tool,phase,callId:id,expiresAt:new Date(expiresAt).toISOString(),
+      operationMayHaveRun:phase==="output",resultAvailable:false,
+      note:"Immediately call review_device_call with id="+id+" to show the user the controls in ChatGPT. Do not repeat the operation. After the decision use get_tool_result with this same id."};
   }
-  register(server:McpServer){
-    server.registerResource("terminal-review",uri,{mimeType:"text/html;profile=mcp-app"},async()=>({
-      contents:[{uri,mimeType:"text/html;profile=mcp-app",text:html,
-        _meta:{ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}}}}]
+
+  private async settle(id:string,choice:Decision){
+    const item=this.pending.get(id);
+    if(!item)return;
+    // Consume synchronously, before validating the target again or starting work.
+    this.pending.delete(id);
+    clearTimeout(item.timer);
+    await item.finish(Date.now()>=item.review.expiresAt?"expired":choice);
+  }
+
+  current(id:string){
+    const item=this.pending.get(id);
+    if(!item)return;
+    if(Date.now()<item.review.expiresAt)return item.review;
+    void this.settle(id,"expired");
+  }
+
+  register(server:McpServer,lookup:(id:string)=>Receipt|undefined,audit:(event:string)=>void){
+    const resourceMeta={ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}}};
+    server.registerResource("device-review",uri,{mimeType,_meta:resourceMeta},async()=>({
+      contents:[{uri,mimeType,text:html,_meta:resourceMeta}]
     }));
+    function receipt(id:string){
+      const entry=lookup(id);
+      const status=entry?.status==="returned"?"completed":entry?.status==="requested"?"running":
+        entry?.failureCode==="approval_declined"?"denied":entry?.failureCode==="approval_expired"?"expired":
+        entry?.failureCode==="approval_cancelled"?"cancelled":entry?"failed":"unavailable";
+      return message({status,callId:id,operationMayHaveRun:entry?.operationMayHaveRun,
+        note:"Use get_tool_result with this id for the original call. Never replay the operation."});
+    }
+    const render=(id:string)=>{
+      const review=this.current(id);
+      if(!review)return receipt(id);
+      return {...message({...this.summary(review),status:"awaiting_user",
+        note:"Wait for the user's choice in ChatGPT. If controls are missing, refresh the existing plugin and reopen review_device_call with the same id. After the decision use get_tool_result. Never repeat the operation."}),
+        _meta:{review}};
+    };
+    const idSchema=z.strictObject({id:z.uuid().describe("The original callId from review_required.")});
+    server.registerTool("review_device_call",{
+      title:"Review device call",
+      description:"Call immediately for a Private Desktop review_required response. Shows the exact pending request or output-sharing decision inside ChatGPT. Takes only the original callId as id. Cannot execute, approve or change an operation. Never use to retry a blocked or declined call.",
+      inputSchema:idSchema,
+      annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+      _meta:{ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri,
+        "openai/toolInvocation/invoking":"Preparing review…","openai/toolInvocation/invoked":"Private Desktop review"}
+    },async({id})=>{
+      if(this.current(id))audit("approval.review_requested | call="+id);
+      return render(id);
+    });
+    server.registerTool("cancel_review",{
+      title:"Cancel pending review",description:"Cancel an unanswered Private Desktop review by original callId. Cannot undo an operation or cancel an already accepted decision.",
+      inputSchema:idSchema,annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+      _meta:{"openai/toolInvocation/invoking":"Cancelling pending review…","openai/toolInvocation/invoked":"Review status"}
+    },async({id})=>{await this.settle(id,"cancelled");return receipt(id);});
+
+    // Preserve the existing private tool identity. No command or arguments can be supplied here.
     server.registerTool("terminal_review_decision",{
-      title:"Review Private Desktop request",description:"Only the trusted Private Desktop card may submit the user's decision.",
+      title:"Review Private Desktop request",description:"Only the Private Desktop component can submit a user's choice.",
       inputSchema:z.strictObject({id:z.uuid(),proof:z.string().regex(/^[\w-]{43}$/),choice:z.enum(["allow","deny"])}),
       annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}
     },async({id,proof,choice},extra)=>{
-      const item=this.pending.get(id);
-      if(!item||!timingSafeEqual(item.proof,Buffer.from(proof,"base64url")))
-        return {isError:true,content:[{type:"text" as const,text:"This review is no longer available."}]};
-      // Consume before awaiting anything. The UI has no command or argument field.
-      this.pending.delete(id);
-      clearTimeout(item.timer);
-      const result=await item.decide(extra.signal,choice);
-      if(result.next)return this.response(result.next);
-      const status=choice==="deny"?"denied":result.isError?"failed":"completed";
-      return {structuredContent:{status,callId:id},content:[{type:"text" as const,text:status}]};
+      const review=this.current(id);
+      if(!review||!timingSafeEqual(Buffer.from(review.proof),Buffer.from(proof)))
+        return {...receipt(id),isError:true};
+      extra.signal.throwIfAborted();
+      // Once consumed, an interrupted response cannot roll back consent or replay the job.
+      await this.settle(id,choice);
+      return render(id);
     });
   }
-  close(){
-    for(const item of this.pending.values())clearTimeout(item.timer);
-    this.pending.clear();
+  async close(){
+    await Promise.all([...this.pending.keys()].map(id=>this.settle(id,"cancelled")));
   }
 }
