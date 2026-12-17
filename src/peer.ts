@@ -49,12 +49,16 @@ export async function peerRequest(device:string,request:object,signal:AbortSigna
     if(!Array.isArray(result.tools)||!result.tools.every((v:unknown)=>typeof v==="string"))reject("Invalid device status response.");
     return {device:peer.id,name:peer.name,online:true,tools:result.tools,version:result.version,elapsedMs:Math.round(performance.now()-started)};
   }
+  // Never relay a private approval capability through model-visible peer text.
+  if(result.result?._meta?.terminalCard)reject("The peer requires its own local approval. Check its launcher.");
+  const meta=result.result?._meta;
+  const peerMeta=meta?{call_id:meta.call_id,status:meta.status,stage:meta.stage,elapsed_ms:meta.elapsed_ms}:undefined;
   const content=result.result?.content;
   if(!Array.isArray(content))reject("Invalid peer response.");
   const texts=content.filter((v:any)=>v.type==="text"&&typeof v.text==="string").map((v:any)=>v.text);
   const images=content.filter((v:any)=>v.type==="image");
   if(images.length===1 && ["image/jpeg","image/png"].includes(images[0].mimeType) && typeof images[0].data==="string" && images[0].data.length<=120000)
-    return new ImageResult({device:peer.id,output:texts,peerMeta:result.result?._meta},images[0].data,images[0].mimeType);
+    return new ImageResult({device:peer.id,output:texts,peerMeta},images[0].data,images[0].mimeType);
   if(images.length)reject("Unsupported peer image result.");
-  return {device:peer.id,output:texts,peerMeta:result.result?._meta};
+  return {device:peer.id,output:texts,peerMeta};
 }

@@ -27,7 +27,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox connectOnOpen = new CheckBox(), chatReview = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox(), chatReview = new CheckBox(), autoDelete = new CheckBox();
     private readonly DataGridView devices = new DataGridView();
     private string originalDevices;
     private bool devicesEdited;
@@ -294,7 +294,7 @@ internal sealed class PrivateDesktopManager : Form
         Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
 
         var general = Page(tabs, "Settings");
-        Add(general, LabelOf("Disconnect before saving settings. Reconnect to apply changes."));
+        Add(general, LabelOf("Save settings at any time. Changes apply on the next connection."));
         LineBox(workspace); LineBox(drives); Field(general, "Default workspace", workspace);
         Add(general, Row(ButtonOf("Browse workspace", () => {
             using (var dialog = new FolderBrowserDialog { Description = "Choose a dedicated local workspace", ShowNewFolderButton = true }) {
@@ -305,9 +305,12 @@ internal sealed class PrivateDesktopManager : Form
         Add(general, LabelOf("Ordinary files on these drives are accessible. Protected paths and Windows permissions still apply."));
         Add(general, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
         Check(writable, "Allow file edits"); Check(review, "Review output when required"); Add(general, Row(writable, review));
-        Check(chatReview, "Review local terminal requests in ChatGPT (Routine mode)");
+        Check(chatReview, "Review all Private Desktop requests in ChatGPT");
         Add(general, Row(chatReview));
         Add(general, LabelOf("Use only with a private, trusted ChatGPT connection that supports approval cards. Refresh the connector after changing this setting."));
+        Check(autoDelete, "Allow verified file deletions without asking (Routine mode)");
+        Add(general, Row(autoDelete));
+        Add(general, LabelOf("Permanently deletes one file with a matching SHA-256. No Recycle Bin. Folders and protected paths stay blocked."));
         Check(ps, "PowerShell"); Check(cmd, "CMD"); Check(ssh, "SSH"); Add(general, LabelOf("Allowed shells", true)); Add(general, Row(ps, cmd, ssh));
         Limit(minutes, 1, 30000); Limit(sessions, 1, 64); Limit(output, 16, 65536); Limit(edit, 1, 64);
         Add(general, LabelOf("Resource limits", true)); Add(general, Row(LimitField("Session minutes", minutes), LimitField("Terminal sessions", sessions), LimitField("Output KiB", output), LimitField("Edit MiB", edit)));
@@ -348,7 +351,7 @@ internal sealed class PrivateDesktopManager : Form
                 await EditDevices(false);
         };
         foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
-        foreach (CheckBox b in new[]{writable, review, chatReview, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
+        foreach (CheckBox b in new[]{writable, review, chatReview, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
         Controls.Add(tabs); Controls.Add(notice); Controls.Add(header);
         timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
@@ -392,7 +395,8 @@ internal sealed class PrivateDesktopManager : Form
         try {
             workspace.Text = TextValue(cfg,"root"); drives.Text = string.Join(", ", Values(cfg,"ordinaryDrives"));
             writable.Checked = Flag(cfg,"writable"); review.Checked = Flag(cfg,"reviewOutput");
-            chatReview.Checked = Flag(cfg,"chatTerminalReview");
+            chatReview.Checked = Flag(cfg,"chatReviewAll") || Flag(cfg,"chatTerminalReview");
+            autoDelete.Checked = Flag(cfg,"autoDeleteVerifiedFiles");
             string[] shells = Values(cfg,"shells");
             ps.Checked = shells.Contains("powershell"); cmd.Checked = shells.Contains("cmd"); ssh.Checked = shells.Contains("ssh");
             SetLimit(minutes,cfg,"sessionMinutes"); SetLimit(sessions,cfg,"maxSessions"); SetLimit(output,cfg,"outputKiB"); SetLimit(edit,cfg,"editMiB");
@@ -461,7 +465,7 @@ internal sealed class PrivateDesktopManager : Form
         connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
         startup.Enabled = idle && (autoStart || valid); startup.Text = autoStart ? "Disable Windows startup" : "Enable Windows startup"; startup.AccessibleName = startup.Text;
         saveProfile.Enabled = idle; saveReconnect.Enabled = idle || (ready && managed && !connecting.IsRunning);
-        saveSettings.Enabled = saveAdvanced.Enabled = idle && settings != null;
+        saveSettings.Enabled = saveAdvanced.Enabled = ready && settings != null;
         tabs.Enabled = !busy;
         tabs.TabPages[1].Enabled = tabs.TabPages[2].Enabled = loaded;
         tabs.TabPages[3].Enabled = loaded;
@@ -537,6 +541,7 @@ internal sealed class PrivateDesktopManager : Form
             data = await Call(request);
             ApplyStatus(data, reload, action == "saveProfile");
             notice.Text = action == "autoConnect" ? (connectOnOpen.Checked ? "Private Desktop will connect the next time you open it." : "Connect on open is off.")
+                : action == "saveSettings" && running ? "Saved. Disconnect and reconnect to apply the new settings."
                 : action == "stop" ? "Disconnected." : action == "start" ? "" : "Changes saved.";
         }
         catch (Exception ex) { ShowError(ex.Message); return; }
@@ -595,7 +600,6 @@ internal sealed class PrivateDesktopManager : Form
     }
     private async Task SaveSettings()
     {
-        if (running) { ShowError("Disconnect before saving settings."); return; }
         if (settings == null) return;
         var c = new Dictionary<string,object>(settings);
         var aliases = new Dictionary<string,object>();
@@ -606,9 +610,9 @@ internal sealed class PrivateDesktopManager : Form
         }
         c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.ToUpperInvariant()).Distinct().ToArray();
         c["writable"] = writable.Checked; c["reviewOutput"] = review.Checked;
-        if (chatReview.Checked && !Flag(settings,"chatTerminalReview") &&
-            !Confirm("Trust this connection to show terminal approvals in ChatGPT? A client that can read private tool metadata can approve commands. Only enable this for your own private ChatGPT connection. Other clients and shared tunnels are unsafe.")) return;
-        c["chatTerminalReview"] = chatReview.Checked;
+        c["chatTerminalReview"] = false;
+        c["chatReviewAll"] = chatReview.Checked;
+        c["autoDeleteVerifiedFiles"] = autoDelete.Checked;
         var approved = Lines(workspaceCommands);
         if (approved.Length > 32 || approved.Any(line => line.Length > 1024 ||
             !(line.StartsWith("cmd ",StringComparison.Ordinal) || line.StartsWith("powershell ",StringComparison.Ordinal)))) {
@@ -622,7 +626,12 @@ internal sealed class PrivateDesktopManager : Form
         c["shells"] = shells.ToArray(); c["sessionMinutes"] = (int)minutes.Value; c["maxSessions"] = (int)sessions.Value;
         c["outputKiB"] = (int)output.Value; c["editMiB"] = (int)edit.Value; c["additionalRoots"] = aliases;
         c["terminalPath"] = Lines(paths); c["sshHosts"] = Lines(hosts); c["blockedTerms"] = Lines(blocked);
-        if (!Confirm("Save these local access and resource settings? Changes apply the next time you connect.")) return;
+        string warning = "";
+        if (chatReview.Checked && !Flag(settings,"chatReviewAll"))
+            warning += "Only use a private ChatGPT connection. Any client that reads private card metadata can approve requests, including commands. Output cards describe the result before it is shared.\n\n";
+        if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
+            warning += "Anyone with access to this connection can permanently delete individual writable files without review in Routine mode. Hash matching checks file contents, not intent.\n\n";
+        if (!Confirm(warning + "Save these settings for the next connection?")) return;
         var r = Request("saveSettings"); r["settings"] = c; r["original"] = original;
         r["validator"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("settings-policy.ts")));
         await Execute(r,true);

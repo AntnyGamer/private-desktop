@@ -131,6 +131,8 @@ internal static class ManagerTests
             Check(File.ReadAllText(Started) == "x","Status recovery launched a duplicate connection.");
             Open();
             Check(!app.IsDisposed && Field<Button>("disconnect").Enabled && File.ReadAllText(Started) == "x","Reopening lost controls or connected twice.");
+            Check(Field<Button>("saveSettings").Enabled && Field<Button>("saveAdvanced").Enabled,"Cannot save while connected.");
+            Check(Field<CheckBox>("chatReview").Checked && Field<CheckBox>("autoDelete").Checked,"Saved choices were lost while connected.");
             Toggle();
             app.Close();
             lease.ReleaseMutex();

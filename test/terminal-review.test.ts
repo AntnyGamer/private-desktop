@@ -2,7 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
-import {mkdtemp,rm,symlink,mkdir} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {mkdtemp,rm,symlink,mkdir,readFile,writeFile} from "node:fs/promises";
 import {basename,join} from "node:path";
 import {desktop} from "../src/desktop.ts";
 import {ApprovalFailure,policy,root} from "../src/local.ts";
@@ -153,4 +154,103 @@ test("guarded launch uses the selected folder, preserves stderr and refuses a ju
   assert.match(ok.output,/diagnostic/);
   await assert.rejects(run("link"),/linked|locked/);
   assert.ok(sessions.list().every(s=>s.done));
+});
+
+test("local status round-trips a listed ID and uses neither SSH nor an approval",async t=>{
+  let prompts=0;
+  const app=desktop(()=>{},false,undefined,true,async()=>{prompts++;throw new Error("Unexpected approval");},undefined,false,true);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"devices",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
+  await server.connect(b);await client.connect(a);
+  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const body=(res:any)=>JSON.parse(res.content[0].text);
+  const device=body(await call("list_devices",{})).devices[0].id;
+  const status=body(await call("device_status",{device}));
+  assert.equal(device,"local");assert.equal(status.device,device);assert.equal(status.online,true);
+  assert.ok(status.tools.includes("start_process"));
+  assert.ok(!status.tools.includes("terminal_review_decision"));
+  const batch=body(await call("device_status",{devices:[device]}));
+  assert.deepEqual(batch.devices,[status]);
+  for(const args of [{devices:[device,device]},{device,devices:[device]},{devices:[device,"missing-device"]}])
+    assert.ok((await call("device_status",args)).isError);
+  assert.ok((await call("device_call",{device,tool:"system_info",args:{}})).isError);
+  assert.equal(prompts,0);
+});
+
+test("permanent deletion is automatic only when locally enabled and hash-verified in Routine",async t=>{
+  const dir=await mkdtemp(join(root,"verified-delete-"));
+  const path=basename(dir)+"/example.txt";
+  const saved=policy.autoDeleteVerifiedFiles;
+  t.after(async()=>{policy.autoDeleteVerifiedFiles=saved;await rm(dir,{recursive:true,force:true});});
+  const hash=(text:string)=>createHash("sha256").update(text).digest("hex");
+  const file=join(dir,"example.txt");
+  await writeFile(file,"before");
+  let prompts=0;
+  for(const routine of [false,true]){
+    const app=desktop(()=>{},false,undefined,routine,async()=>{prompts++;throw new Error("unexpected popup");},undefined,false,true);
+    const [a,b]=InMemoryTransport.createLinkedPair();
+    const server=app.server(),client=new Client({name:"deletions",version:"1"});
+    t.after(async()=>{await client.close();await server.close();await app.close();});
+    await server.connect(b);await client.connect(a);
+    const del=(sha256:string)=>client.callTool({name:"delete_file",arguments:{path,sha256}});
+    policy.autoDeleteVerifiedFiles=!routine;
+    const card=(await del(hash("before")))._meta?.terminalCard as any;
+    assert.equal(card.tool,"delete_file");
+    await client.callTool({name:"terminal_review_decision",arguments:{id:card.id,proof:card.proof,choice:"deny"}});
+    assert.equal(await readFile(file,"utf8"),"before");
+    if(!routine)continue;
+    policy.autoDeleteVerifiedFiles=true;
+    assert.ok((await del(hash("wrong"))).isError);
+    assert.equal(await readFile(file,"utf8"),"before");
+    const result=await del(hash("before"));
+    assert.equal(JSON.parse((result.content as any)[0].text).removed,path);
+    await assert.rejects(readFile(file),{code:"ENOENT"});
+  }
+  assert.equal(prompts,0);
+});
+
+test("chat approval covers protected output without leaking data or rerunning the operation",async t=>{
+  const dir=await mkdtemp(join(root,"card-output-"));
+  const path=basename(dir)+"/example.bin";
+  const file=join(dir,"example.bin");
+  const text="private fixture content";
+  const encoded=Buffer.from(text).toString("base64");
+  await writeFile(file,text);
+  let prompts=0,runs=0;
+  const app=desktop(e=>{if(e.includes("read_binary.execution.started"))runs++;},false,undefined,false,
+    async()=>{prompts++;throw new Error("unexpected popup");},undefined,false,true);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"output-check",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();await rm(dir,{recursive:true,force:true});});
+  await server.connect(b);await client.connect(a);
+  const call=(name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args});
+  const decide=(c:any,choice:string)=>call("terminal_review_decision",{id:c.id,proof:c.proof,choice});
+  const body=(res:any)=>JSON.parse(res.content[0].text);
+  for(const choice of ["allow","deny"]){
+    await writeFile(file,text);
+    const request=await call("read_binary",{path});
+    const c=request._meta?.terminalCard as any;
+    assert.equal(c.phase,"request");
+    const result=await decide(c,"allow");
+    const second=result._meta?.terminalCard as any;
+    assert.equal(second.phase,"output");assert.notEqual(c.proof,second.proof);
+    assert.equal(body(result).operationMayHaveRun,true);
+    assert.ok(!JSON.stringify(result).includes(encoded));
+    assert.ok((await decide(c,"allow")).isError);
+    const refresh=await call("get_tool_result",{id:c.id});
+    assert.equal((refresh._meta?.terminalCard as any).phase,"output");
+    assert.ok(!JSON.stringify(refresh).includes(encoded));
+    await writeFile(file,"different bytes");
+    await decide(second,choice);
+    const receipt=body(await call("get_tool_result",{id:c.id}));
+    if(choice==="allow"){
+      assert.equal(receipt.result.base64,encoded);
+      assert.equal(body(await call("get_tool_result",{id:c.id})).resultAvailable,false);
+    }else{
+      assert.equal(receipt.resultAvailable,false);assert.equal(receipt.failureCode,"approval_declined");
+      assert.equal(receipt.operationMayHaveRun,true);
+    }
+  }
+  assert.equal(runs,2);assert.equal(prompts,0);
 });
