@@ -13,7 +13,7 @@ function deny(res: ServerResponse, status: number) {
   res.end();
 }
 
-export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" = "probe", disconnect?:()=>void, peerHost=false) {
+export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" = "probe", disconnect?:()=>void) {
   const audit:Audit=event=>{try{sink(event);}catch{/* Logging must not alter bridge behavior. */}};
   const maxBody = mode === "probe" ? probeMaxBody : 512 * 1024;
   const probe = mode === "probe" ? await createProbe(audit)
@@ -64,7 +64,13 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     }
     if (res.destroyed) return;
     if (stopped || !body || typeof body !== "object" || Array.isArray(body)) return deny(res, 400);
-    if (body.method === "initialize" || body.method === "tools/list" || body.method === "resources/list" || body.method === "resources/read") audit(body.method);
+    if (body.method === "initialize") {
+      audit("initialize");
+      const caps=body.params?.capabilities;
+      if(caps?.elicitation) audit("client.elicitation_advertised");
+      if(caps?.extensions?.["io.modelcontextprotocol/ui"]) audit("client.apps_advertised");
+    }
+    if (body.method === "tools/list" || body.method === "resources/list" || body.method === "resources/read") audit(body.method);
     // A fresh transport per POST prevents state from leaking between clients.
     const server = probe.server();
     const transport = new StreamableHTTPServerTransport({

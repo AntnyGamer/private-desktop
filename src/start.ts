@@ -39,6 +39,7 @@ async function main() {
     count++;
     const labels:Record<string,string>={
       "bridge.started":"Local bridge listening (loopback only).",
+      "resources/read":"Client requested a component resource.",
       "access.denied":"Unauthenticated request rejected (expected during startup doctor).",
       "doctor.passed":"Tunnel preflight checks passed.",
       "tunnel.waiting":"Waiting for the secure tunnel to connect or reconnect.",
@@ -55,7 +56,7 @@ async function main() {
     };
     const stageLabels:Record<string,string>={
       "requested":"Request received from MCP.",
-      "approval.waiting":"Waiting for approval in ChatGPT.",
+      "approval.waiting":"Queued for ChatGPT review. No decision yet.",
       "approval.granted":"Approval received from ChatGPT.",
       "approval.not_required":"Allowed by the current approval policy.",
       "execution.started":"Running the requested operation.",

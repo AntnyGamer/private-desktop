@@ -80,7 +80,7 @@ export async function peerRequest(device:string,request:object,signal:AbortSigna
     const started=performance.now();
     const result=await exchange(device,request,signal,approved);
     if(!Array.isArray(result.tools)||!result.tools.every((v:unknown)=>typeof v==="string"))reject("Invalid device status response.");
-    return {device,name:approved.name,online:true,tools:result.tools.filter((n:string)=>n!=="terminal_review_decision"),version:result.version,elapsedMs:Math.round(performance.now()-started)};
+    return {device,name:approved.name,online:true,tools:result.tools.filter((n:string)=>n!=="terminal_review_decision"&&n!=="review_status"),version:result.version,elapsedMs:Math.round(performance.now()-started)};
   }
   // Do not send an action to an older host that might open a Windows dialog.
   const inventory=await exchange(device,{status:true},signal,approved);

@@ -4,7 +4,7 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome tabs. It does not use the Desktop Commander hosted service.
 
-## Version 1.9.0
+## Version 1.9.1
 
 ### Saving while connected
 
@@ -14,14 +14,14 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 Private Desktop requests decisions in ChatGPT. The Windows manager still controls the local security policy and connection. It has no approval destination setting. **Routine**, **Review** and one-session **Trust** retain their separate policies.
 
-After an update, [refresh the existing plugin](https://developers.openai.com/plugins/deploy/connect-chatgpt) in ChatGPT on the web. Start a new conversation, select Private Desktop and check that `get_capabilities` reports 1.9.0 and `review_device_call`. Keep the same plugin, tunnel and permissions.
+After updating, open **Plugins → Private Desktop → Tools** in ChatGPT on the web and [refresh the existing plugin](https://developers.openai.com/plugins/deploy/connect-chatgpt). Verify that `review_device_call` and `cancel_review` appear in the tool list. Restarting the PC server alone can leave ChatGPT using older tool definitions. Start a new chat with Private Desktop selected. Keep the same plugin, tunnel and permissions.
 
-1. When an operation needs a decision, the server holds the validated request and returns `review_required` with a `callId`. ChatGPT calls `review_device_call` with this ID to show the exact request. Ordinary calls have no UI template.
+1. When an operation needs a decision, the server holds the validated request and returns `review_required` with a `callId`. ChatGPT calls `review_device_call` with this ID to show the exact request. Finish one review before opening another.
 2. Choose **Run once** or **Deny**. A deletion uses **Delete permanently**. A decision applies to the displayed operation only. The server rechecks the target and runs an approved operation itself. A message saying “yes” cannot authorize execution.
 3. When policy requires separate output consent, choose **Share once** or **Deny**. That review shows the originating action, result type and size. The bytes stay on the PC until approval. Declining sharing leaves the operation's effects intact.
 4. The component asks ChatGPT to call `get_tool_result` with the original ID. You can request this lookup again after a connection interruption. Approved results remain in memory for up to 30 minutes, or five minutes for sensitive deliveries including browser results, URL content, images and binary data. Capacity limits may evict them sooner. Restarting the desktop host clears pending reviews and results.
 
-If controls are missing, check `get_tool_result` with `include_result=false`. For a pending decision, ask ChatGPT to show `review_device_call` with the **same ID**. Use `cancel_review` to withdraw an unanswered review. A review expires five minutes after it was issued, even if the client never renders it. Expiration, cancellation and denial cannot start a request. Inspect the original ID before considering another operation.
+If `review_device_call` is unavailable, ask ChatGPT to call `get_tool_result` once with the **same ID**. It can show the same pending review. If both tools lack controls, refresh the existing plugin and reopen the ID in a new chat. Use `cancel_review` to withdraw an unanswered review. A review expires five minutes after it was issued, even if the client never renders it. Expiration, cancellation and denial cannot start a request. Inspect the original ID before considering another operation.
 
 **Keep the tunnel private.** Only use a trusted client that protects [component metadata](https://developers.openai.com/plugins/build/mcp-server). A client with access to the private result metadata can submit a decision. ChatGPT may independently require confirmation under its own policies. Attaching an existing browser tab still requires the browser's own permission.
 
