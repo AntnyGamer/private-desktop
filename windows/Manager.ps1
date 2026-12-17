@@ -204,7 +204,7 @@ $script:started = $false
 $result = $null
 try {
     if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Fail 'Open Private Desktop as your normal, non-elevated Windows user.' }
-    $input = [Console]::In.ReadToEnd()
+    $input = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)
     if ($input.Length -gt 524288) { Fail 'Request exceeded the local configuration limit.' }
     $request = $input | ConvertFrom-Json -AsHashtable
     $input = $null
