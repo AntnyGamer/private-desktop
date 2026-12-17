@@ -1,6 +1,6 @@
 {
   "name": "private-desktop",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "private": true,
   "type": "module",
   "description": "Private desktop management through an authorized ChatGPT tunnel",

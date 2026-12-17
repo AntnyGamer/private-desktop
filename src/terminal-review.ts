@@ -28,21 +28,28 @@ export function savedWorkspaceCommand(args:{
     !!args.command&&commands.includes(args.shell+" "+args.command);
 }
 
-const uri="ui://private-desktop/device-review-v3.html";
+const uri="ui://private-desktop/device-review-v4.html";
+export const reviewUI={ui:{resourceUri:uri},"openai/outputTemplate":uri};
 const mimeType="text/html;profile=mcp-app";
 const html=readFileSync(new URL("./terminal-review.html",import.meta.url),"utf8");
 export const reviewMs=300_000;
 export type Decision="allow"|"deny"|"expired"|"cancelled";
 type Review={id:string;proof:string;exact:string;phase:"request"|"output";tool:string;expiresAt:number};
-type Pending={review:Review;finish:(choice:Decision)=>Promise<void>;timer:NodeJS.Timeout};
+type Pending={review:Review;displayed?:boolean;finish:(choice:Decision)=>Promise<void>;timer:NodeJS.Timeout};
 type Receipt={status:string;failureCode?:string;operationMayHaveRun:boolean};
 
+const statusSchema=z.strictObject({
+  status:z.enum(["awaiting_user","running","completed","denied","cancelled","expired","failed","unavailable"]),
+  callId:z.uuid(),tool:z.string().optional(),phase:z.enum(["request","output"]).optional(),
+  operationMayHaveRun:z.boolean().optional(),resultAvailable:z.boolean().optional(),expiresAt:z.string().optional(),note:z.string()
+});
+const proofSchema=z.string().regex(/^[\w-]{43}$/);
 function message(data:Record<string,unknown>){
   return {content:[{type:"text" as const,text:JSON.stringify(data)}],structuredContent:data};
 }
 
 // One queue per desktop session, shared across independent HTTP POSTs.
-// Only the render tool and the component's decision response carry a capability.
+// A decision capability belongs only in private component metadata.
 export class Reviews {
   private pending=new Map<string,Pending>();
 
@@ -61,7 +68,7 @@ export class Reviews {
   private summary({id,tool,phase,expiresAt}:Review){
     return {status:"review_required",tool,phase,callId:id,expiresAt:new Date(expiresAt).toISOString(),
       operationMayHaveRun:phase==="output",resultAvailable:false,
-      note:"Immediately call review_device_call with id="+id+" to show the user the controls in ChatGPT. Do not repeat the operation. After the decision use get_tool_result with this same id."};
+      note:"Show review_device_call with id="+id+" now. If that tool is unavailable, call get_tool_result once with this same id to show the controls. If neither shows controls, refresh the existing Private Desktop plugin in ChatGPT and reopen this ID. Never repeat the operation."};
   }
 
   private async settle(id:string,choice:Decision){
@@ -97,16 +104,16 @@ export class Reviews {
       const review=this.current(id);
       if(!review)return receipt(id);
       return {...message({...this.summary(review),status:"awaiting_user",
-        note:"Wait for the user's choice in ChatGPT. If controls are missing, refresh the existing plugin and reopen review_device_call with the same id. After the decision use get_tool_result. Never repeat the operation."}),
+        note:"Wait for the user's choice before starting another review. If controls are missing, refresh the existing plugin and reopen review_device_call with the same id. After the decision use get_tool_result. Never repeat the operation."}),
         _meta:{review}};
     };
     const idSchema=z.strictObject({id:z.uuid().describe("The original callId from review_required.")});
     server.registerTool("review_device_call",{
       title:"Review device call",
       description:"Call immediately for a Private Desktop review_required response. Shows the exact pending request or output-sharing decision inside ChatGPT. Takes only the original callId as id. Cannot execute, approve or change an operation. Never use to retry a blocked or declined call.",
-      inputSchema:idSchema,
+      inputSchema:idSchema,outputSchema:statusSchema,
       annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
-      _meta:{ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri,
+      _meta:{...reviewUI,
         "openai/toolInvocation/invoking":"Preparing review…","openai/toolInvocation/invoked":"Private Desktop review"}
     },async({id})=>{
       if(this.current(id))audit("approval.review_requested | call="+id);
@@ -114,14 +121,31 @@ export class Reviews {
     });
     server.registerTool("cancel_review",{
       title:"Cancel pending review",description:"Cancel an unanswered Private Desktop review by original callId. Cannot undo an operation or cancel an already accepted decision.",
-      inputSchema:idSchema,annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+      inputSchema:idSchema,outputSchema:statusSchema,annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
       _meta:{"openai/toolInvocation/invoking":"Cancelling pending review…","openai/toolInvocation/invoked":"Review status"}
     },async({id})=>{await this.settle(id,"cancelled");return receipt(id);});
+
+    // Revalidate restored widgets without replaying an operation or counting a
+    // tools/list, resources/read or model lookup as evidence of a mounted view.
+    server.registerTool("review_status",{
+      title:"Check review status",description:"Verify the displayed decision is still pending. Cannot approve, cancel or execute.",
+      inputSchema:z.strictObject({id:z.uuid(),proof:proofSchema}),outputSchema:statusSchema,
+      annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+      _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
+        "openai/toolInvocation/invoking":"Checking review…","openai/toolInvocation/invoked":"Review checked"}
+    },async({id,proof})=>{
+      const review=this.current(id);
+      if(!review)return receipt(id);
+      if(!timingSafeEqual(Buffer.from(proof),Buffer.from(review.proof)))return {...receipt(id),isError:true};
+      const item=this.pending.get(id)!;
+      if(!item.displayed){item.displayed=true;audit("approval.controls_mounted | call="+id+" | phase="+review.phase);}
+      return message({callId:id,status:"awaiting_user",note:"Waiting for the user."});
+    });
 
     // Preserve the existing private tool identity. No command or arguments can be supplied here.
     server.registerTool("terminal_review_decision",{
       title:"Review Private Desktop request",description:"Only the Private Desktop component can submit a user's choice.",
-      inputSchema:z.strictObject({id:z.uuid(),proof:z.string().regex(/^[\w-]{43}$/),choice:z.enum(["allow","deny"])}),
+      inputSchema:z.strictObject({id:z.uuid(),proof:proofSchema,choice:z.enum(["allow","deny"])}),outputSchema:statusSchema,
       annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}

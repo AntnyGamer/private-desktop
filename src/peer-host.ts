@@ -12,7 +12,7 @@ try {
   const lock=await open(descriptor,"wx");owned=true;
   try{
     const trusted=process.env.PRIVATE_PC_UNATTENDED!=="1" && process.env.PRIVATE_PC_GRANT==="trusted";
-    bridge=await startBridge(event=>console.log(new Date().toISOString(),event),trusted?"trusted":"review",()=>stop.abort(),true);
+    bridge=await startBridge(event=>console.log(new Date().toISOString(),event),trusted?"trusted":"review",()=>stop.abort());
     await lock.writeFile(await protect(JSON.stringify({url:bridge.url.href,secret:bridge.secret}),AbortSignal.timeout(5000)));
     await lock.sync();
     if(process.env.PRIVATE_PC_UNATTENDED!=="1")timer=setTimeout(()=>stop.abort(),policy.sessionMinutes*60000);

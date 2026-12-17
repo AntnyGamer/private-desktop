@@ -93,8 +93,9 @@ export function toolPresentation(name:string){
 // The audit file retains every stage. Keep the console focused on decisions,
 // outcomes and tunnel health, even when a client initializes on every call.
 export function consoleMessage(event:string, description?:string):string|undefined {
-  if(event==="initialize" || event==="tools/list" || event.startsWith("resources/")) return;
+  if(event==="initialize" || event==="tools/list" || event.startsWith("resources/") || event.startsWith("client.")) return;
   const tool=/^tool\.([a-z0-9_]+)\.([a-z_.]+) \|/.exec(event);
+  if(event.startsWith("approval.controls_mounted "))return "Private Desktop review controls loaded in ChatGPT.";
   if(!tool) {
     const message=description ?? event;
     if(event==="tunnel.ready") return "✅ "+message;
@@ -105,7 +106,7 @@ export function consoleMessage(event:string, description?:string):string|undefin
   const [,name,stage]=tool;
   const label=presentation[name!]?.[0] ?? name;
   if(stage==="approval.waiting")
-    return "🔐 "+label+(event.includes("phase=output")?" — review the output in ChatGPT.":" — waiting for your approval in ChatGPT.");
+    return "🔐 "+label+(event.includes("phase=output")?" — review the output in ChatGPT (queued).":" — approval queued for ChatGPT.");
   if(stage==="failed") return "⚠️ "+event;
   if(stage==="returned"){
     const time=/\belapsed=(\d+ms)\b/.exec(event)?.[1];
