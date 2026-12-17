@@ -6,6 +6,7 @@ import {createServer} from "node:http";
 import {once} from "node:events";
 import {stat} from "node:fs/promises";
 import {join,parse,isAbsolute} from "node:path";
+import {homedir} from "node:os";
 import {env,reject,Refusal,redact} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
@@ -148,7 +149,7 @@ export async function installedEdgeExecutable(environment:NodeJS.ProcessEnv=proc
   throw new BrowserFailure("launch","edge_not_found","browser_launch_failed",
     "Microsoft Edge was not found in the standard machine installation folders. Install Edge or verify the local installation.");
 }
-export type BrowserStage="dns"|"proxy"|"launch"|"context"|"page"|"routing"|"navigation"|"session";
+export type BrowserStage="dns"|"proxy"|"launch"|"attach"|"context"|"page"|"routing"|"navigation"|"session";
 export class BrowserFailure extends Error {
   readonly stage:BrowserStage;
   readonly detail:string;
@@ -164,8 +165,62 @@ function browserFailure(stage:BrowserStage,error:unknown){
   const os=typeof candidate==="string"&&/^(?:EAI_AGAIN|ENOTFOUND|EACCES|EPERM|ENOENT|EADDRINUSE|EADDRNOTAVAIL|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EINVAL|EMFILE|ENOSPC)$/.test(candidate)?candidate:undefined;
   const timeout=error instanceof errors.TimeoutError||os==="ETIMEDOUT";
   const detail=timeout?"timeout":net??os??(/executable (?:doesn't exist|not found)|distribution.*not found/i.test(raw)?"edge_not_found":/target.*closed|browser.*closed/i.test(raw)?"browser_closed":/sandbox/i.test(raw)?"sandbox_failure":"unknown");
-  const descriptions:Record<BrowserStage,string>={dns:"Could not resolve the approved browser host.",proxy:"Could not initialize the restricted browser proxy.",launch:"Could not launch Microsoft Edge.",context:"Could not initialize the isolated Edge context.",page:"Could not create the isolated browser page.",routing:"Could not configure the browser network restrictions.",navigation:"Could not navigate to the approved website.",session:"Browser session could not complete the requested operation."};
+  const descriptions:Record<BrowserStage,string>={dns:"Could not resolve the approved browser host.",proxy:"Could not initialize the restricted browser proxy.",launch:"Could not launch Microsoft Edge.",attach:"Could not connect to the existing browser.",context:"Could not initialize the isolated Edge context.",page:"Could not create the isolated browser page.",routing:"Could not configure the browser network restrictions.",navigation:"Could not navigate to the approved website.",session:"Browser session could not complete the requested operation."};
   return new BrowserFailure(stage,detail,timeout?"browser_"+stage+"_timeout":"browser_"+stage+"_failed",descriptions[stage]+" ("+detail+").");
+}
+type NativeEngine="edge"|"chrome";
+function nativeAttachFailure(engine:NativeEngine,error:unknown){
+  const raw=error instanceof Error?error.message:"";
+  const os=(error as {code?:unknown}|null)?.code;
+  const inspect=engine+"://inspect/#remote-debugging";
+  const enable=" Open "+inspect+" in the existing browser, enable Allow remote debugging for this browser instance (if already enabled, turn it off and back on), and retry. Accept the browser's own permission prompt when shown.";
+  let detail:string,message:string;
+  if(/DevToolsActivePort file not found|no default user data directory/i.test(raw)){
+    detail="native_debugging_not_enabled";message="The browser has not published a native debugging endpoint."+enable;
+  }else if(/invalid DevToolsActivePort/i.test(raw)){
+    detail="native_debugging_marker_invalid";message="The browser's native debugging endpoint is invalid."+enable;
+  }else if(os==="ECONNREFUSED"||/\bECONNREFUSED\b|connection refused/i.test(raw)){
+    detail="native_debugging_endpoint_inactive";message="The existing browser's saved debugging endpoint is not listening."+enable;
+  }else if(/permission (?:was )?denied|access (?:was )?denied|declined|rejected by (?:the )?user|(?:HTTP|response)[: ]+?(?:status )?403/i.test(raw)){
+    detail="native_browser_permission_denied";message="The browser refused the debugging connection. Approve its own permission prompt if you want to connect."+enable;
+  }else if(error instanceof errors.TimeoutError||os==="ETIMEDOUT"||/timed out|timeout.*exceeded/i.test(raw)){
+    detail="native_attach_timeout";message="The native browser connection timed out. Check the browser's permission prompt."+enable;
+  }else if(/\bECONNRESET\b|socket hang up|websocket.*closed|browser.*closed/i.test(raw)){
+    detail="native_browser_disconnected";message="The browser disconnected before attachment completed."+enable;
+  }else{
+    detail="native_attach_failed";message="Could not connect to the existing browser."+enable;
+  }
+  return new BrowserFailure("attach",detail,"browser_attach_failed",message);
+}
+// Read only marker metadata, never its endpoint contents. Playwright resolves
+// and connects to the selected browser's native endpoint, including its consent.
+async function nativeMarker(engine:NativeEngine){
+  const directory=process.env.LOCALAPPDATA||join(homedir(),"AppData","Local");
+  const marker=join(directory,...(engine==="edge"?["Microsoft","Edge"]:["Google","Chrome"]),"User Data","DevToolsActivePort");
+  return stat(marker).then(info=>info.isFile()?JSON.stringify([info.mtimeMs,info.ctimeMs,info.size,info.ino]):undefined,()=>undefined);
+}
+async function connectNative(engine:NativeEngine,signal:AbortSignal){
+  signal.throwIfAborted();
+  const endpoint="remote-debugging://"+(engine==="edge"?"msedge":"chrome");
+  const before=await nativeMarker(engine);
+  signal.throwIfAborted();
+  try{return await chromium.connectOverCDP(endpoint,{noDefaults:true,timeout:60000});}
+  catch(error){
+    signal.throwIfAborted();
+    const failure=nativeAttachFailure(engine,error);
+    // If the native setting was enabled or toggled during discovery, allow
+    // one attempt on the refreshed marker, not a replay against a dead port
+    // or a browser permission denial.
+    if(["native_debugging_not_enabled","native_debugging_marker_invalid","native_debugging_endpoint_inactive"].includes(failure.detail)){
+      const after=await nativeMarker(engine);
+      signal.throwIfAborted();
+      if(after&&after!==before){
+        try{return await chromium.connectOverCDP(endpoint,{noDefaults:true,timeout:30000});}
+        catch(retryError){signal.throwIfAborted();throw nativeAttachFailure(engine,retryError);}
+      }
+    }
+    throw failure;
+  }
 }
 export class BrowserSessions{
   private entry?:Entry;
@@ -176,8 +231,8 @@ export class BrowserSessions{
   private closeTask?:Promise<{closed:boolean;browser?:string}>;
   private closingId?:string;
   // Test fixture injection is available to local tests only, never to MCP tools.
-  private readonly connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>;
-  constructor(privateFixture?:Fixture,connectExisting:(engine:"edge"|"chrome")=>Promise<Browser>=engine=>chromium.connectOverCDP("remote-debugging://"+(engine==="edge"?"msedge":"chrome"),{noDefaults:true,timeout:60000})){this.fixture=privateFixture;this.connectExisting=connectExisting;}
+  private readonly connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>;
+  constructor(privateFixture?:Fixture,connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>=connectNative){this.fixture=privateFixture;this.connectExisting=connectExisting;}
   private readonly fixture?:Fixture;
   list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:displayUrl(e.page.url()),expires:new Date(e.expires).toISOString(),busy:e.busy,attached:!!e.attached,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&e.shareScreenshots}]:[];}
   canShareScreenshot(id:string){
@@ -293,15 +348,16 @@ export class BrowserSessions{
       this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
     }
   }
-  validateAttach(url:string){
+  validateAttach(url:string,match:"address"|"origin"="address"){
     this.assertCanOpen();
     const u=checkedUrl(url);
     if(u.search||u.hash||redact(u.href)!==u.href)reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
+    if(match==="origin"&&u.pathname!=="/")reject("Origin matching requires the HTTPS origin without a path.");
     return u;
   }
-  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal){
+  async attach(engine:"edge"|"chrome",url:string,signal:AbortSignal,match:"address"|"origin"="address",shareScreenshots=false){
     signal.throwIfAborted();
-    const primary=this.validateAttach(url);
+    const primary=this.validateAttach(url,match);
     this.opening=true;
     const localAbort=new AbortController();this.openingAbort=localAbort;
     signal=AbortSignal.any([signal,localAbort.signal]);
@@ -309,16 +365,24 @@ export class BrowserSessions{
     this.openingDone=new Promise<void>(resolve=>{finished=resolve;});
     let browser:Browser|undefined;
     try{
-      browser=await this.connectExisting(engine);
+      browser=await this.connectExisting(engine,signal);
       signal.throwIfAborted();
       // Do not expose tab inventory or attach to arbitrary contexts. Only the
       // uniquely matching requested tab becomes available to the tool layer.
-      const matches=browser.contexts().flatMap(c=>c.pages()).filter(p=>!p.isClosed()&&displayUrl(p.url())===primary.href);
-      if(matches.length!==1)reject("Exactly one existing tab must match the approved address. Open the intended tab or close duplicate tabs and retry.");
+      const matchesAddress=(page:Page)=>{
+        if(page.isClosed())return false;
+        const address=displayUrl(page.url());
+        return match==="origin"?new URL(address).origin===primary.origin:address===primary.href;
+      };
+      const matches=browser.contexts().flatMap(c=>c.pages()).filter(matchesAddress);
+      if(matches.length===0)throw new BrowserFailure("attach","no_matching_tab","local_refusal",
+        "Native browser connection succeeded, but no open tab matches the approved "+match+". Open the intended website in the existing browser and retry.");
+      if(matches.length>1)throw new BrowserFailure("attach","multiple_matching_tabs","local_refusal",
+        "Native browser connection succeeded, but multiple open tabs match the approved "+match+". Leave only the intended matching tab open and retry.");
       const page=matches[0]!,context=page.context(),id=randomUUID(),expires=Date.now()+20*60*1000;
-      if(new URL(page.url()).origin!==primary.origin||this.closing)reject("The chosen tab changed or the service is closing.");
+      if(!matchesAddress(page)||this.closing)throw new BrowserFailure("attach","tab_changed","local_refusal","The chosen tab changed or the service is closing.");
       const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots:false,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
+      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map()};
       this.entry=e;
       browser.on("disconnected",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
       page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
@@ -328,14 +392,14 @@ export class BrowserSessions{
           if(new URL(frame.url()).origin!==e.origin&&this.entry===e)void this.close(id).catch(()=>{});
         }
       });
-      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots:false,
+      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots,
         note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
     }catch(error){
       if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id).catch(()=>{});
       else await browser?.close().catch(()=>{});
       signal.throwIfAborted();
-      if(error instanceof Refusal)throw error;
-      throw new BrowserFailure("launch","native_attach_failed","browser_attach_failed","Could not connect to the existing browser. Enable remote debugging in "+engine+"://inspect/#remote-debugging, then accept the browser permission prompt.");
+      if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
+      throw nativeAttachFailure(engine,error);
     }finally{this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();}
   }
   validateResume(id:string){
