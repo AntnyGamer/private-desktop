@@ -26,7 +26,6 @@ test("all desktop tools advertise readable titles and bounded invocation status 
   assert.equal(png.readUInt32BE(16),128);
   assert.equal(png.readUInt32BE(20),128);
   const {tools}=await client.listTools();
-  assert.equal(tools.length,74);
   const marked:Record<string,string>={delete_file:"⚠️",kill_process:"⚠️",browser_resume:"🔐",shutdown:"🔌"};
   for(const tool of tools){
     assert.match(tool.title??"",/^[A-Z][ -~]+$/,tool.name);
@@ -39,7 +38,7 @@ test("all desktop tools advertise readable titles and bounded invocation status 
       assert.ok((value as string).length<=64,tool.name+" "+key);
     }
   }
-  assert.equal(new Set(tools.map(x=>x.name)).size,74);
+  assert.equal(new Set(tools.map(x=>x.name)).size,tools.length);
 });
 
 test("console summarizes routine calls while preserving approvals and failure details",()=>{

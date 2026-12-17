@@ -231,7 +231,7 @@ class Helper {
         watcher.IsBackground = true;
         watcher.Start();
     }
-    static int Run(string program, string args, string[] launcher = null) {
+    static int Run(string program, string args, string[] launcher = null, string directory = null) {
         OwnJob();
         if (launcher != null) WatchLauncher(launcher);
         bool diagnosticConsole = launcher != null;
@@ -239,7 +239,25 @@ class Helper {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
-        using (var p = Process.Start(info)) {
+        // Start the worker from a trusted folder and hold every ancestor of
+        // the requested working directory until Windows has created the child.
+        Process child;
+        var held = new List<SafeFileHandle>();
+        try {
+            if (directory != null) {
+                if (!HoldDirectory(directory,held)) return 2;
+                info.WorkingDirectory = directory;
+            }
+            child = Process.Start(info);
+        } finally { foreach (var handle in held) handle.Dispose(); }
+        using (var p = child) {
+            // This byte precedes all child stderr. A failed guard or launch
+            // cannot be confused with an exit code from a running command.
+            if (directory != null) {
+                var handshake = Console.OpenStandardError();
+                handshake.WriteByte(1);
+                handshake.Flush();
+            }
             var output = PumpOutput(p.StandardOutput.BaseStream, false, diagnosticConsole);
             var error = PumpOutput(p.StandardError.BaseStream, true, diagnosticConsole);
             System.Threading.Tasks.Task.Run(async delegate {
@@ -261,7 +279,7 @@ class Helper {
             if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
             if (args[0] == "peer") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/peer-host.ts", args);
             if (args[0] == "host") return Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"), "src/start.ts --desktop", args);
-            if (args[0] == "session") return Run(args[1], args[2]);
+            if (args[0] == "guarded-session" && args.Length == 4) return Run(args[1], args[2], null, args[3]);
         } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
         return 2;
     }

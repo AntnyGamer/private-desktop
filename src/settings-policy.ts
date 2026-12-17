@@ -9,6 +9,11 @@ export const policySchema = z.strictObject({
   terminalPath: z.array(z.string().max(1024).regex(/^[A-Za-z]:\\[^;\r\n\0]*$/)).max(32).default([]),
   sessionMinutes: z.int().min(1).max(30000), maxSessions: z.int().min(1).max(64),
   outputKiB: z.int().min(16).max(65536), editMiB: z.int().min(1).max(64),
+  // Exact workspace commands entered by the owner in the Windows app.
+  // No pattern matching, shell-independent substitutions or remote setter.
+  workspaceCommands:z.array(z.string().max(1024).regex(/^(?:cmd|powershell) \S.*$/)
+    .refine(v=>v===v.trim()&&!/[\x00-\x1f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/.test(v))).max(32).default([]),
+  chatTerminalReview:z.boolean().default(false),
   reviewOutput: z.boolean()
 });
 export const blocked = /^(?:\.|.*(?:credentials?|passwords?|secrets?|private[_-]?key)|id_(?:rsa|dsa|ed25519|ecdsa)|oracle_a1|appdata$|windows$|programdata$|system volume information$|recovery$|users$|ntuser|authorized_keys|known_hosts)|\.(?:pem|key|ppk|p12|pfx|kdbx|jks|ovpn|rdp|lnk|url|cer|crt|dpapi)$/i;
