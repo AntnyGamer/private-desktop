@@ -79,6 +79,7 @@
     return true;
   }
   function end(text){
+    if(finished)return;
     finished=true;
     clearInterval(timer);
     el("timer").textContent="";
@@ -107,6 +108,10 @@
   }
   function show(result){
     if(busy||finished)return;
+    if(result?.isError){
+      end("Request unavailable. Check the original ID in ChatGPT before taking any further action.");
+      return;
+    }
     let data=result?.structuredContent;
     if(!data&&result?.content?.[0]?.type==="text"){
       try{data=JSON.parse(result.content[0].text);}catch{}
@@ -128,7 +133,9 @@
       end(label[reason[data.failureCode]??data.status]??"Review unavailable. Check the original request.");
       return;
     }
-    if(!item||item.id!==requestId||typeof item.exact!=="string"||!Number.isFinite(item.expiresAt)||
+    // A delayed notification for the action must not replace its output review.
+    if(review?.phase==="output"&&item?.phase==="request")return;
+    if(!item||item.id!==requestId||(data?.phase&&item.phase!==data.phase)||typeof item.exact!=="string"||!Number.isFinite(item.expiresAt)||
        !/^[\w-]{43}$/.test(item.proof)||!["request","output"].includes(item.phase)){
       state.textContent="Review information unavailable. Refresh the existing plugin and reopen this request in ChatGPT.";
       if(ready&&!retrieved){
@@ -171,6 +178,7 @@
       const answer=await rpc("tools/call",{name:"terminal_review_decision",
         arguments:{id:requestId,proof:review.proof,choice}},115000);
       busy=false;
+      if(finished)return;
       if(answer?.structuredContent?.callId!==requestId)throw new Error("Missing receipt");
       if(answer.isError){end("This decision is no longer current. Check the original request.");return;}
       show(answer);
@@ -188,8 +196,11 @@
     if(event.source!==window.parent||msg?.jsonrpc!=="2.0")return;
     if(msg.method==="ui/notifications/tool-input"&&!requestId)pin(msg.params?.arguments?.id);
     if(msg.method==="ui/notifications/tool-result")show(msg.params);
-    if(msg.method==="ui/notifications/tool-cancelled")end("Review closed. No new decision was sent.");
-    if(msg.method==="ui/resource-teardown"){end("Review closed.");send({id:msg.id,result:{}});return;}
+    if(msg.method==="ui/notifications/tool-cancelled"||msg.method==="ui/resource-teardown"){
+      end(busy?"Decision unconfirmed. Check this ID with get_tool_result before taking any further action.":"Review closed.");
+      if(msg.method==="ui/resource-teardown")send({id:msg.id,result:{}});
+      return;
+    }
     if(msg.method||!pending.has(msg.id))return;
     const slot=pending.get(msg.id);
     pending.delete(msg.id);
