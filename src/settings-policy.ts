@@ -14,7 +14,7 @@ export const policySchema = z.strictObject({
   workspaceCommands:z.array(z.string().max(1024).regex(/^(?:cmd|powershell) \S.*$/)
     .refine(v=>v===v.trim()&&!/[\x00-\x1f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/.test(v))).max(32).default([]),
   autoDeleteVerifiedFiles:z.boolean().default(false),
-  autoPreviewAuthorizedFiles:z.boolean().default(false),
+  autoPreviewAuthorizedFiles:z.boolean().default(true),
   autoBrowserActions:z.boolean().default(false),
   reviewOutput: z.boolean()
 });

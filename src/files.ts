@@ -463,17 +463,37 @@ export async function browse(path:string, query:string|undefined, contents:boole
       const more=await reader.use(dir, async()=>{
         signal.throwIfAborted();
         await checked(dir);
+        const entryQueue:{name:string;p:string}[]=[];
+        const drainEntries=async()=>{
+          if(!entryQueue.length)return false;
+          const items=entryQueue.splice(0);
+          const stats=await Promise.allSettled(items.map(item=>checked(item.p)));
+          for(let i=0;i<stats.length;i++){
+            signal.throwIfAborted();
+            const res=stats[i]!;
+            if(res.status==="rejected"){skipped++;continue;}
+            const s=res.value;
+            const {name,p}=items[i]!;
+            if((recursive||maxDepth!==undefined)&&depth+1<(maxDepth??Infinity)&&s.isDirectory())dirs.push({dir:p,depth:depth+1});
+            if(!needle||name.toLowerCase().includes(needle))add({path:name,folder:s.isDirectory(),bytes:Number(s.size),modified:s.mtime.toISOString()});
+            if(pageFull)return true;
+          }
+          return false;
+        };
         for await (const entry of await opendir(dir,{bufferSize:128})) {
           signal.throwIfAborted();
           if (++scanned>50000 || Date.now()>deadline) {truncated=true;return true;}
           try {
             const name=workspacePath(join(dir,entry.name));
             const p=file(name,true);
+            if (!contents) {
+              entryQueue.push({name,p});
+              if(entryQueue.length>=8 && await drainEntries())return true;
+              continue;
+            }
             const s=await checked(p);
             if ((recursive||maxDepth!==undefined) && depth+1<(maxDepth??Infinity) && s.isDirectory()) dirs.push({dir:p,depth:depth+1});
-            if (!contents) {
-              if (!needle || name.toLowerCase().includes(needle)) add({path:name,folder:s.isDirectory(),bytes:Number(s.size),modified:s.mtime.toISOString()});
-            } else if (s.isFile() && needle) {
+            if (s.isFile() && needle) {
               if(s.size>65536n && await hasNullPrefix(p,s,signal)){skipped++;continue;}
               const {b}=await bytes(p,0,maxEdit,true,s,signal);
               const lines=decode(b).split(/\r?\n/);
@@ -485,7 +505,7 @@ export async function browse(path:string, query:string|undefined, contents:boole
           } catch(e) { if(signal.aborted)throw e; skipped++; }
           if (pageFull) return true;
         }
-        return false;
+        return drainEntries();
       }).catch(e=>{
         if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
         skipped++;

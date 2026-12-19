@@ -229,10 +229,60 @@ class Helper {
             return p.ExitCode;
         }
     }
+    static void AppendJsonString(StringBuilder sb, string value) {
+        sb.Append('"');
+        foreach (char c in value) {
+            switch (c) {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+    }
+    static int ListProcesses() {
+        var sb = new StringBuilder(16384);
+        sb.Append('[');
+        bool first = true;
+        foreach (var p in Process.GetProcesses()) {
+            using (p) {
+                int id;
+                string name;
+                long mem;
+                double? cpu = null;
+                try { id = p.Id; name = p.ProcessName; mem = p.WorkingSet64; }
+                catch { continue; }
+                try {
+                    double seconds = p.TotalProcessorTime.TotalSeconds;
+                    if (!double.IsNaN(seconds) && !double.IsInfinity(seconds)) cpu = Math.Round(seconds, 2);
+                } catch {}
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"Id\":").Append(id).Append(",\"ProcessName\":");
+                AppendJsonString(sb, name ?? "");
+                sb.Append(",\"WorkingSet64\":").Append(mem).Append(",\"CPU\":");
+                sb.Append(cpu.HasValue ? cpu.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "null");
+                sb.Append('}');
+            }
+        }
+        sb.Append(']');
+        Console.OutputEncoding = new UTF8Encoding(false);
+        Console.Write(sb.ToString());
+        return 0;
+    }
     static int Main(string[] args) {
         try {
             if (args.Length == 0) return 2;
             Console.InputEncoding = new UTF8Encoding(false);
+            if (args[0] == "processes") return ListProcesses();
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);
             if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
