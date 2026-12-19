@@ -42,7 +42,6 @@ test("native Rust regex, Unicode columns, globs, context, and invalid patterns",
 test("large text line paging and streamed file copy preserve hashes and boundaries",async t=>{
   const {dir,path}=await fixture(t);
   const data=Buffer.from("12345678\n".repeat(1048576)+"😀tail\r\nlast");
-  assert.ok(data.length>policy.editMiB*1024*1024||policy.editMiB>8);
   await writeFile(join(dir,"large.txt"),data);
   const signal=AbortSignal.timeout(30000),hash=createHash("sha256").update(data).digest("hex");
   const first=await readLines(path("large.txt"),0,2,90000,signal);

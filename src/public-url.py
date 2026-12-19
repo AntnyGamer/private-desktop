@@ -40,8 +40,8 @@ def read_url(url, max_bytes):
                     url=urljoin(url,location)
                     continue
                 content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
-                if response.status!=200 or response.getheader("Content-Encoding","identity").lower()!="identity" or not (content_type.startswith("text/") or content_type in ("application/json","application/xml","application/javascript","application/xhtml+xml")):
-                    raise ValueError("Only successful uncompressed text responses are supported")
+                if response.status!=200 or response.getheader("Content-Encoding","identity").lower()!="identity" or not (content_type.startswith("text/") or content_type in ("application/json","application/xml","application/javascript","application/xhtml+xml") or content_type.endswith(("+json","+xml"))):
+                    raise ValueError("Only successful uncompressed text responses are supported.")
                 data=response.read(max_bytes+1)
                 return {"url":url,"status":response.status,"contentType":content_type,"truncated":len(data)>max_bytes,"text":data[:max_bytes].decode("utf-8",errors="replace")}
         finally:
@@ -51,6 +51,15 @@ if __name__=="__main__":
     try:
         a=json.load(sys.stdin)
         print(json.dumps(read_url(a["url"],a["bytes"]),ensure_ascii=True))
+    except ValueError as err:
+        allowed = {
+            "Public HTTPS URL only", "Local host refused", "Nonpublic destination refused",
+            "Invalid redirect", "Only successful uncompressed text responses are supported.",
+            "Redirect limit"
+        }
+        msg = str(err).strip()
+        print(json.dumps({"error": msg if msg in allowed else "URL unavailable, nonpublic, unsupported content, or timed out."}))
+        sys.exit(1)
     except Exception:
         print(json.dumps({"error":"URL unavailable, nonpublic, unsupported content, or timed out."}))
         sys.exit(1)

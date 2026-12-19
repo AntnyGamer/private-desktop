@@ -15,8 +15,10 @@ try {
     if ($book.ReadOnly -or $book.HasVBProject -or $book.Excel4MacroSheets.Count -gt 0 -or $book.Excel4IntlMacroSheets.Count -gt 0) {throw 'Protected or macro-containing legacy workbook refused.'}
     $excel.Calculation=-4135
     if ($inputData.sheet) {$sheet=$book.Worksheets.Item([string]$inputData.sheet)} else {$sheet=$book.Worksheets.Item(1)}
-    if ([string]$inputData.range -cnotmatch '^[A-Za-z]{1,2}[1-9][0-9]{0,4}:[A-Za-z]{1,2}[1-9][0-9]{0,4}$') {throw 'Expected a bounded A1 range.'}
-    $range=$sheet.Range([string]$inputData.range)
+    $rangeText=[string]$inputData.range
+    if ($rangeText -cmatch '^[A-Za-z]{1,2}[1-9][0-9]{0,4}$') { $rangeText = "$rangeText`:$rangeText" }
+    if ($rangeText -cnotmatch '^[A-Za-z]{1,2}[1-9][0-9]{0,4}:[A-Za-z]{1,2}[1-9][0-9]{0,4}$') {throw 'Expected a bounded A1 range.'}
+    $range=$sheet.Range($rangeText)
     if ($range.Rows.Count -ne $inputData.rows.Count -or $range.Cells.Count -gt 10000) {throw 'Range and rows differ.'}
     for($y=0;$y -lt $inputData.rows.Count;$y++) {
         if ($inputData.rows[$y].Count -ne $range.Columns.Count) {throw 'Range and columns differ.'}

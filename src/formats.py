@@ -54,19 +54,23 @@ def spreadsheet_range(value, max_col, max_row):
     from openpyxl.utils.cell import range_boundaries
     left, top, right, bottom = range_boundaries(value)
     if None in (left, top, right, bottom) or not (1 <= left <= right <= max_col and 1 <= top <= bottom <= max_row) or (right-left+1)*(bottom-top+1)>10000:
-        raise ValueError("Range exceeds limits")
+        raise ValueError("Invalid cell range or range exceeds sheet or 10,000-cell limits.")
     return left, top, right, bottom
 
 def pdf_markup(text):
     # Only generate a small fixed set of ReportLab tags. Raw HTML, URLs, images
     # and arbitrary attributes are always literal text, never parsed as markup.
-    pattern = re.compile(r"(\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*))")
+    pattern = re.compile(r"(`[^`\n]+`|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*))")
     parts = []
     pos = 0
     for match in pattern.finditer(text):
         parts.append(escape(text[pos:match.start()]))
         value = match.group()
-        if value.startswith("**"):
+        if value.startswith("`"):
+            parts.append('<font name="Courier">' + escape(value[1:-1]) + "</font>")
+        elif value.startswith("***"):
+            parts.append("<b><i>" + escape(value[3:-3]) + "</i></b>")
+        elif value.startswith("**"):
             parts.append("<b>" + escape(value[2:-2]) + "</b>")
         else:
             parts.append("<i>" + escape(value[1:-1]) + "</i>")
@@ -75,7 +79,7 @@ def pdf_markup(text):
     return "".join(parts)
 
 def build_pdf(text, page_size, options=None):
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak, Table, TableStyle, HRFlowable
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Preformatted, Spacer, PageBreak, Table, TableStyle, HRFlowable
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.pagesizes import A4, legal, letter, landscape
     from reportlab.lib import colors
@@ -86,16 +90,32 @@ def build_pdf(text, page_size, options=None):
     font_size = options.get("font_size", 11)
     styles = getSampleStyleSheet()
     body = ParagraphStyle("DocumentBody", parent=styles["BodyText"], fontSize=font_size, leading=font_size+4, spaceAfter=5)
+    subhead = ParagraphStyle("DocumentSubhead", parent=body, fontName="Helvetica-Bold", spaceBefore=6, spaceAfter=3)
+    quote = ParagraphStyle("DocumentQuote", parent=body, leftIndent=16, textColor=colors.HexColor("#475569"))
+    code_style = ParagraphStyle("DocumentCode", fontName="Courier", fontSize=max(7, font_size-1.5), leading=max(9, font_size+1.5), backColor=colors.HexColor("#f1f5f9"), spaceBefore=4, spaceAfter=6, leftIndent=6, rightIndent=6)
     table_text = ParagraphStyle("DocumentTable", parent=body, fontSize=max(8, font_size-1), leading=font_size+3, spaceAfter=0)
     item = ParagraphStyle("DocumentList", parent=body, leftIndent=18, firstLineIndent=-12)
     story = []
     lines = text.replace("\f", "\n---page---\n").splitlines()
     def row(line):
-        return [cell.strip() for cell in line.strip().strip("|").split("|")]
+        raw = line.strip()
+        if raw.startswith("|"): raw = raw[1:]
+        if raw.endswith("|") and not raw.endswith("\\|"): raw = raw[:-1]
+        return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", raw)]
     i = 0
     while i < len(lines):
         line = lines[i]
         i += 1
+        if line.strip().startswith("```"):
+            code_lines = []
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines): i += 1
+            if code_lines:
+                max_cols = max(40, int((dimensions[0]-2*margin-12)/(max(7, font_size-1.5)*0.6)))
+                story.append(Preformatted("\n".join(code_lines), code_style, maxLineLength=max_cols))
+            continue
         if "|" in line and i < len(lines) and "|" in lines[i]:
             headers, separator = row(line), row(lines[i])
             if 2 <= len(headers) <= 12 and len(headers) == len(separator) and all(re.fullmatch(r":?-{3,}:?", v) for v in separator):
@@ -124,15 +144,20 @@ def build_pdf(text, page_size, options=None):
         if not line.strip():
             story.append(Spacer(1, 6))
             continue
-        heading = re.match(r"^(#{1,3}) +(.+)$", line)
+        heading = re.match(r"^(#{1,6}) +(.+)$", line)
         bullet = re.match(r"^\s*[-*] +(.+)$", line)
         numbered = re.match(r"^\s*(\d{1,4}\.) +(.+)$", line)
+        quoted = re.match(r"^\s*>\s?(.+)$", line)
         if heading:
-            story.append(Paragraph(pdf_markup(heading.group(2)), styles["Heading" + str(len(heading.group(1)))]))
+            level = len(heading.group(1))
+            style = styles["Heading" + str(level)] if level <= 3 else subhead
+            story.append(Paragraph(pdf_markup(heading.group(2)), style))
         elif bullet:
             story.append(Paragraph(pdf_markup(bullet.group(1)), item, bulletText="•"))
         elif numbered:
             story.append(Paragraph(pdf_markup(numbered.group(2)), item, bulletText=numbered.group(1)))
+        elif quoted:
+            story.append(Paragraph(pdf_markup(quoted.group(1)), quote))
         else:
             story.append(Paragraph(pdf_markup(line), body))
     while story and isinstance(story[-1], PageBreak):
@@ -145,7 +170,7 @@ def build_pdf(text, page_size, options=None):
             canvas.setFillColor(colors.HexColor("#475569"))
             canvas.drawRightString(dimensions[0]-margin, max(10, margin/2), str(doc.page))
             canvas.restoreState()
-    SimpleDocTemplate(result, pagesize=dimensions, title=options.get("title", ""),
+    SimpleDocTemplate(result, pagesize=dimensions, title=options.get("title") or "",
         leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=margin).build(
             story or [Spacer(1, 8)], onFirstPage=footer, onLaterPages=footer)
     return result
@@ -168,7 +193,7 @@ def edit_pdf(src, out, operations, page_size, options=None):
         if kind in ("delete", "rotate"):
             indexes = operation["page_indexes"]
             if len(set(indexes)) != len(indexes) or not all(0 <= i < len(writer.pages) for i in indexes):
-                raise ValueError("Invalid or duplicate page index")
+                raise ValueError(f"Invalid or duplicate page index (document has {len(writer.pages)} pages).")
             if kind == "delete":
                 for i in sorted(indexes, reverse=True):
                     del writer.pages[i]
@@ -181,14 +206,14 @@ def edit_pdf(src, out, operations, page_size, options=None):
         elif kind in ("insert", "insert_pdf"):
             index = operation["page_index"]
             if not 0 <= index <= len(writer.pages):
-                raise ValueError("Invalid insertion index")
+                raise ValueError(f"Invalid insertion index {index} (document has {len(writer.pages)} pages).")
             generated = PdfReader(build_pdf(operation["text"], page_size, options)) if kind == "insert" else PdfReader(
                 io.BytesIO(base64.b64decode(operation["source_data"], validate=True)))
             if generated.is_encrypted:
                 raise ValueError("Encrypted source document")
             selected = operation.get("source_pages")
             if selected is not None and (not selected or not all(0 <= p < len(generated.pages) for p in selected)):
-                raise ValueError("Invalid source page")
+                raise ValueError(f"Invalid source page index (source has {len(generated.pages)} pages).")
             pages = [generated.pages[p] for p in selected] if selected is not None else generated.pages
             inserted_documents.append(generated)
             if len(writer.pages) + len(pages) > 10000:
@@ -213,13 +238,13 @@ def run(a):
         if op == "render":
             import pypdfium2 as pdfium
             with pdfium.PdfDocument(data) as doc:
-                if not 0 <= start < len(doc): raise ValueError("Page out of range")
+                if not 0 <= start < len(doc): raise ValueError(f"Page {start} out of range (document has {len(doc)} pages).")
                 page=doc[start]
                 try:
                     w, h = page.get_size()
                     if not (0 < w <= 20000 and 0 < h <= 20000): raise ValueError("Invalid page dimensions")
                     bitmap=page.render(scale=min(2.5, 1500/max(w,h)))
-                    try: return preview(bitmap.to_pil(), page=start+1, total=len(doc))
+                    try: return preview(bitmap.to_pil(), preview_format=a.get("preview_format", "jpeg"), max_dimension=a.get("max_dimension", 1200), page=start+1, total=len(doc))
                     finally: bitmap.close()
                 finally: page.close()
         if op == "read":
@@ -264,7 +289,7 @@ def run(a):
                     end=min(len(full),text_offset+text_limit)
                     blocks.append({"type":"paragraph","index":index,"text":full[text_offset:end],
                         "truncated":end<len(full),"textOffset":text_offset,"nextTextOffset":end if end<len(full) else None,
-                        "totalCharacters":len(full),"style":block.style.name})
+                        "totalCharacters":len(full),"style":block.style.name if block.style else None})
                 elif isinstance(block,Table):
                     rows=[]
                     clipped=False
@@ -304,19 +329,25 @@ def run(a):
         if op == "create":
             doc = Document()
             for line in a["text"].splitlines():
-                if line.startswith("# "): doc.add_heading(line[2:], 1)
-                elif line.startswith("## "): doc.add_heading(line[3:], 2)
+                heading = re.match(r"^(#{1,6}) +(.+)$", line)
+                bullet = re.match(r"^\s*[-*] +(.+)$", line)
+                numbered = re.match(r"^\s*\d{1,4}\. +(.+)$", line)
+                if heading: doc.add_heading(heading.group(2), len(heading.group(1)))
+                elif bullet: doc.add_paragraph(bullet.group(1), style="List Bullet")
+                elif numbered: doc.add_paragraph(numbered.group(1), style="List Number")
                 else: doc.add_paragraph(line)
             doc.save(out)
         if op == "edit":
             from lxml import etree
             with checked_zip(data) as z:
                 part = a.get("part", "word/document.xml")
-                if part not in z.namelist() or not (part == "word/document.xml" or __import__("re").fullmatch(r"word/(header|footer)\d+\.xml", part)):
+                if part not in z.namelist() or not (part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", part)):
                     raise ValueError("Unsupported document part")
                 old, new = a["old"], a["new"]
                 xml = z.read(part).decode("utf-8")
-                if xml.count(old) != a["expected"]: raise ValueError("Unexpected match count")
+                found = xml.count(old)
+                if found != a["expected"]:
+                    raise ValueError(f"Unexpected XML match count (found {found}, expected {a['expected']}). Word may split text across XML runs; inspect with read_docx_xml.")
                 updated = xml.replace(old, new).encode("utf-8")
                 parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
                 tree = etree.fromstring(updated, parser)
@@ -327,7 +358,7 @@ def run(a):
         if op == "xml":
             with checked_zip(data) as z:
                 part = a.get("part", "word/document.xml")
-                if not (part == "word/document.xml" or __import__("re").fullmatch(r"word/(header|footer)\d+\.xml", part)):
+                if not (part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", part)):
                     raise ValueError("Unsupported document part")
                 xml = z.read(part).decode("utf-8")
                 return {"part": part, "total": len(xml), "text": xml[start:start + count]}
@@ -336,12 +367,28 @@ def run(a):
         if op == "read":
             book=xlrd.open_workbook(file_contents=data, on_demand=True)
             try:
+                names=book.sheet_names()
+                if a.get("sheet") and a["sheet"] not in names:
+                    raise ValueError(f"Sheet not found. Available sheets: {', '.join(names[:20])}.")
                 sheet=book.sheet_by_name(a["sheet"]) if a.get("sheet") else book.sheet_by_index(0)
                 left, top, right, bottom=spreadsheet_range(a["range"],256,65536)
-                return {"sheets":book.sheet_names(), "sheet":sheet.name, "rows":[
-                    [sheet.cell_value(y,x) if y<sheet.nrows and x<sheet.ncols and sheet.cell_type(y,x)!=xlrd.XL_CELL_EMPTY else None
-                     for x in range(left-1,right)] for y in range(top-1,bottom)],
-                    "note":"Legacy XLS values only; formulas and formatting are not returned."}
+                def cell_value(y, x):
+                    if y>=sheet.nrows or x>=sheet.ncols: return None
+                    kind=sheet.cell_type(y,x)
+                    if kind==xlrd.XL_CELL_EMPTY: return None
+                    val=sheet.cell_value(y,x)
+                    if kind==xlrd.XL_CELL_BOOLEAN: return bool(val)
+                    if kind==xlrd.XL_CELL_DATE:
+                        try:
+                            dt=xlrd.xldate_as_datetime(val, book.datemode)
+                            return dt.date().isoformat() if (dt.hour,dt.minute,dt.second,dt.microsecond)==(0,0,0,0) else dt.isoformat()
+                        except Exception:
+                            return val
+                    if kind==xlrd.XL_CELL_ERROR: return xlrd.error_text_from_code.get(val, f"#ERR{val}")
+                    return val
+                return {"sheets":names, "sheet":sheet.name, "totalRows":sheet.nrows, "totalColumns":sheet.ncols, "rows":[
+                    [cell_value(y,x) for x in range(left-1,right)] for y in range(top-1,bottom)],
+                    "note":"Legacy XLS cached values only; formulas and formatting are not returned."}
             finally: book.release_resources()
         if op == "create":
             book=xlwt.Workbook()
@@ -353,7 +400,6 @@ def run(a):
             book.save(out)
     elif fmt in ("xlsx", "xlsm"):
         from openpyxl import Workbook, load_workbook
-        from openpyxl.utils.cell import range_boundaries
         if op == "create":
             if fmt == "xlsm": raise ValueError("Use XLSX to create a new workbook; macro files are only read or edited.")
             book = Workbook()
@@ -363,19 +409,25 @@ def run(a):
                 for row in rows: sheet.append(row)
             book.save(out)
         elif op in ("read", "edit"):
-            book = load_workbook(src, read_only=op == "read", data_only=False, keep_links=op=="edit", keep_vba=fmt=="xlsm")
-            sheet = book[a["sheet"]] if a.get("sheet") else book.active
-            left, top, right, bottom = spreadsheet_range(a["range"],16384,1048576)
-            if op == "read":
-                return {"sheets": book.sheetnames, "sheet": sheet.title, "rows": [
-                    [str(v) if v is not None and not isinstance(v,(str,int,float,bool)) else v for v in row]
-                    for row in sheet.iter_rows(min_row=top,max_row=bottom,min_col=left,max_col=right,values_only=True)]}
-            rows = a["rows"]
-            if len(rows) != bottom-top+1 or any(len(row) != right-left+1 for row in rows):
-                raise ValueError("Range and values must have identical dimensions")
-            for y,row in enumerate(rows,top):
-                for x,value in enumerate(row,left): sheet.cell(y,x).value = value
-            book.save(out)
+            book = load_workbook(src, read_only=op == "read", data_only=bool(op == "read" and a.get("data_only", False)), keep_links=op=="edit", keep_vba=fmt=="xlsm")
+            try:
+                if a.get("sheet") and a["sheet"] not in book.sheetnames:
+                    raise ValueError(f"Sheet not found. Available sheets: {', '.join(book.sheetnames[:20])}.")
+                sheet = book[a["sheet"]] if a.get("sheet") else book.active
+                left, top, right, bottom = spreadsheet_range(a["range"],16384,1048576)
+                if op == "read":
+                    return {"sheets": book.sheetnames, "sheet": sheet.title, "totalRows": sheet.max_row, "totalColumns": sheet.max_column, "rows": [
+                        [str(v) if v is not None and not isinstance(v,(str,int,float,bool)) else v for v in row]
+                        for row in sheet.iter_rows(min_row=top,max_row=bottom,min_col=left,max_col=right,values_only=True)]}
+                rows = a["rows"]
+                expected_rows, expected_cols = bottom-top+1, right-left+1
+                if len(rows) != expected_rows or any(len(row) != expected_cols for row in rows):
+                    raise ValueError(f"Range requires {expected_rows}x{expected_cols} cells, but rows dimensions did not match.")
+                for y,row in enumerate(rows,top):
+                    for x,value in enumerate(row,left): sheet.cell(y,x).value = value
+                book.save(out)
+            finally:
+                book.close()
     elif fmt == "image" and op == "read":
         from PIL import Image, ImageOps
         Image.MAX_IMAGE_PIXELS = 30_000_000
@@ -385,7 +437,7 @@ def run(a):
             frame = a.get("frame", 0)
             frames = getattr(original, "n_frames", 1)
             if not 0 <= frame < frames:
-                raise ValueError("Image frame out of range")
+                raise ValueError(f"Image frame {frame} out of range (image has {frames} frames).")
             original.seek(frame)
             return preview(ImageOps.exif_transpose(original), preview_format=a.get("preview_format", "jpeg"),
                            max_dimension=a.get("max_dimension", 1200), sourceFormat=original.format,
@@ -399,6 +451,11 @@ def run(a):
 try:
     request = json.load(sys.stdin)
     print(json.dumps(run(request), ensure_ascii=True, allow_nan=False))
+except ValueError as err:
+    msg = str(err).strip()[:280]
+    safe = msg if msg and all(ord(c) >= 32 for c in msg) and "/" not in msg and "\\" not in msg else "Document operation failed; check format, range, size, dependencies and encryption."
+    print(json.dumps({"error": safe}, ensure_ascii=True))
+    sys.exit(1)
 except Exception:
     print(json.dumps({"error":"Document operation failed; check format, range, size, dependencies and encryption."}))
     sys.exit(1)

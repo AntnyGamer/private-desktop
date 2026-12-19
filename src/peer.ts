@@ -2,7 +2,7 @@ import {spawn} from "node:child_process";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
 import {parsePeers,type Peer} from "./peer-policy.ts";
-import {base,env,helper,reject} from "./local.ts";
+import {base,env,helper,reject,redact} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
 export async function peers():Promise<Peer[]>{
@@ -43,7 +43,16 @@ async function exchange(device:string,request:object,signal:AbortSignal,approved
     reject(status?reason:reason+" The operation may have run. Check the target before retrying.");
   });
   let result:any;try{result=JSON.parse(answer);}catch{reject("Invalid peer response.");}
-  if(result.error||result.result?.isError)reject("Peer declined or failed the call. Check target state before retrying.");
+  if(result.error)reject("Peer declined or failed the call. Check target state before retrying.");
+  if(result.result?.isError){
+    let detail="";
+    try{
+      const parsed=JSON.parse(result.result.content?.[0]?.text??"");
+      if(typeof parsed?.code==="string"&&/^[a-z0-9_]{1,40}$/i.test(parsed.code))detail+=" ("+parsed.code+")";
+      if(typeof parsed?.error==="string"&&parsed.error.length<=240)detail+=": "+redact(parsed.error);
+    }catch{}
+    reject("Peer declined or failed the call"+detail+". Check target state before retrying.");
+  }
   return status?result:result.result;
 }
 
