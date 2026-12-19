@@ -12,13 +12,13 @@ def read_url(url, max_bytes):
         if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
             raise ValueError("Public HTTPS URL only")
         hostname=parsed.hostname.encode("idna").decode("ascii")
-        if hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home.arpa")):
+        if hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home.arpa",".test",".lan",".invalid")):
             raise ValueError("Local host refused")
         addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
         if not addresses or not all(allowed_ip(a[4][0]) for a in addresses):
             raise ValueError("Nonpublic destination refused")
-        # Pin the exact checked IP; TLS still authenticates the requested hostname.
-        addr=addresses[0]
+        # Pin the exact checked IP (preferring IPv4 on dual-stack hosts); TLS still authenticates the requested hostname.
+        addr=next((a for a in addresses if a[0]==socket.AF_INET), addresses[0])
         class PinnedHTTPS(http.client.HTTPSConnection):
             def connect(self):
                 sock=socket.socket(addr[0],addr[1],addr[2])

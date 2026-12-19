@@ -207,7 +207,7 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
-  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.9.1"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(()=>{
       ready=true;
       send({method:"ui/notifications/initialized",params:{}});
