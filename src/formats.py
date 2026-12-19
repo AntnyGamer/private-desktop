@@ -462,7 +462,7 @@ def handle_request(raw):
 
 if "--serve" in sys.argv[1:]:
     sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     for line in sys.stdin:
         if not line.strip():
             continue

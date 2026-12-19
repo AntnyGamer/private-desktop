@@ -493,6 +493,7 @@ export class BrowserSessions{
         signal.throwIfAborted();
         const batch=candidateList.slice(pos,pos+10);
         const inspected=await Promise.all(batch.map(inspectOne));
+        if(signal.aborted){await Promise.allSettled(inspected.map(x=>x?.handle.dispose()));signal.throwIfAborted();}
         for(let j=0;j<inspected.length;j++){
           const item=inspected[j];
           const index=batch[j]!;

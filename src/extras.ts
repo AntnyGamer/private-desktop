@@ -24,6 +24,7 @@ type FormatWorker={
   timer?:ReturnType<typeof setTimeout>;
 };
 const idleFormatWorkers:FormatWorker[]=[];
+let formatPoolGen=0;
 function setFormatRef(worker:FormatWorker,active:boolean){
   const fn=active?"ref":"unref";
   worker.child[fn]();
@@ -70,6 +71,7 @@ function releaseFormatWorker(worker:FormatWorker,recycle:boolean){
   idleFormatWorkers.push(worker);
 }
 export function closeFormatWorkers(){
+  formatPoolGen++;
   for(const worker of idleFormatWorkers.splice(0))destroyFormatWorker(worker);
 }
 async function runFormatWorker(payload:object,signal:AbortSignal){
@@ -77,12 +79,15 @@ async function runFormatWorker(payload:object,signal:AbortSignal){
   const encoded=JSON.stringify(payload);
   const timeout=AbortSignal.timeout(45000);
   const combined=AbortSignal.any([signal,timeout]);
+  const gen=formatPoolGen;
   const worker=acquireFormatWorker();
   let recycle=encoded.length>formatRecyclePayloadBytes;
   let failed=false;
   try{
     const value=await new Promise<any>((resolve,rejectPromise)=>{
       let settled=false;
+      const chunks:Buffer[]=[];
+      let bufferedBytes=0;
       const done=(fn:()=>void)=>{
         if(settled)return;
         settled=true;
@@ -105,16 +110,17 @@ async function runFormatWorker(payload:object,signal:AbortSignal){
         done(()=>rejectPromise(timeout.aborted?new Refusal("Document processing timed out after 45 seconds."):signal.reason));
       };
       const onData=(chunk:Buffer)=>{
-        const combinedLen=worker.buffer.length+chunk.length;
         const nl=chunk.indexOf(10);
         if(nl<0){
-          if(combinedLen>maxResponseBytes){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Document output exceeds the configured size limit.")));return;}
-          worker.buffer=worker.buffer.length?Buffer.concat([worker.buffer,chunk]):chunk;
+          bufferedBytes+=chunk.length;
+          if(bufferedBytes>maxResponseBytes){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Document output exceeds the configured size limit.")));return;}
+          chunks.push(chunk);
           return;
         }
-        const lineLen=worker.buffer.length+nl;
+        const lineLen=bufferedBytes+nl;
         if(lineLen>maxResponseBytes){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Document output exceeds the configured size limit.")));return;}
-        const line=worker.buffer.length?Buffer.concat([worker.buffer,chunk.subarray(0,nl)]):chunk.subarray(0,nl);
+        chunks.push(chunk.subarray(0,nl));
+        const line=chunks.length===1?chunks[0]!:Buffer.concat(chunks,lineLen);
         worker.buffer=chunk.subarray(nl+1);
         if(line.length>formatRecyclePayloadBytes)recycle=true;
         try{
@@ -144,7 +150,7 @@ async function runFormatWorker(payload:object,signal:AbortSignal){
     if(e instanceof Refusal)throw e;
     reject("Document processing failed or exceeded limits. Check dependencies and file format.");
   }finally{
-    releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted);
+    releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted||formatPoolGen!==gen);
   }
 }
 export async function downscaleImage(buffer:Buffer,signal:AbortSignal,maxDimension=1200){

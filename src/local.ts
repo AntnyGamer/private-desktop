@@ -46,6 +46,7 @@ type GuardWorker = {
 const idleGuards: GuardWorker[] = [];
 const maxIdleGuards = 4;
 const guardIdleMs = 60_000;
+let guardPoolGen = 0;
 function setGuardRef(worker: GuardWorker, active: boolean) {
   const fn = active ? "ref" : "unref";
   worker.child[fn]();
@@ -84,8 +85,9 @@ async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal
     worker.dead = true;
     throw new Refusal("Directory helper stopped. Check the installation and retry.");
   }
+  let timedOut = false;
   const cancel = () => destroyGuard(worker);
-  const timer = setTimeout(cancel, timeoutMs);
+  const timer = setTimeout(() => { timedOut = true; cancel(); }, timeoutMs);
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     worker.child.stdin.write(line + "\n");
@@ -93,7 +95,7 @@ async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal
     signal?.throwIfAborted();
     if (reply.done) {
       worker.dead = true;
-      throw new Refusal("Directory helper stopped. Check the installation and retry.");
+      throw new Refusal(timedOut ? "Directory helper timed out. Check the path and retry." : "Directory helper stopped. Check the installation and retry.");
     }
     return reply.value;
   } finally {
@@ -102,13 +104,14 @@ async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal
   }
 }
 async function releaseGuard(worker: GuardWorker) {
+  const gen = guardPoolGen;
   if (worker.dead || idleGuards.length >= maxIdleGuards || worker.child.exitCode !== null || worker.child.signalCode !== null || !worker.child.stdin.writable) {
     destroyGuard(worker);
     return;
   }
   try {
     const reply = await sendGuard(worker, "", undefined, 1500);
-    if (reply !== "released" || worker.dead || idleGuards.length >= maxIdleGuards) {
+    if (reply !== "released" || worker.dead || guardPoolGen !== gen || idleGuards.length >= maxIdleGuards) {
       destroyGuard(worker);
       return;
     }
@@ -126,6 +129,7 @@ async function releaseGuard(worker: GuardWorker) {
   idleGuards.push(worker);
 }
 export function closeGuardPool() {
+  guardPoolGen++;
   for (const worker of idleGuards.splice(0)) destroyGuard(worker);
 }
 // Reuse pooled guard helpers across directory steps without retaining a tree of
@@ -137,7 +141,7 @@ export function directoryReader(signal: AbortSignal) {
   return {
     async use<T>(dir: string, operation: () => Promise<T>) {
       signal.throwIfAborted();
-      if (closed || /[\r\n\0|]/.test(dir)) reject("Directory helper stopped. Restart the search.");
+      if (closed || !dir || /[\r\n\0|]/.test(dir)) reject("Directory helper stopped. Restart the search.");
       if (!worker) worker = acquireGuard();
       const current = worker;
       const reply = await sendGuard(current, dir, signal).catch(error => {

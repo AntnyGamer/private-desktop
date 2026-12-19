@@ -92,10 +92,11 @@ export function createTunnelLogParser(emit: (event: string) => void) {
     if (!["warn", "warning", "error", "fatal", "dpanic", "panic"].includes(level)) return;
     const rawStatus = obj.status_code ?? obj.statusCode ?? obj.http_status ?? obj.status;
     let status = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
-      ? rawStatus : undefined;
+      ? rawStatus
+      : typeof rawStatus === "string" && /^[45][0-9]{2}$/.test(rawStatus) ? Number(rawStatus) : undefined;
     const text = [obj.msg, obj.message, obj.error, obj.err, obj.component].filter(v => typeof v === "string").join(" ").slice(0, 1024);
     if (status === undefined) {
-      const match = /\b(?:status(?:[_\s-]*code)?[\s:=]+|HTTP\/?[0-9.]*\s+|returned\s+)([45][0-9]{2})\b/i.exec(text);
+      const match = /\b(?:status(?:[_\s-]*code)?[\s:=]+|code[\s:=]+|HTTP\/?[0-9.]*\s+|returned\s+|failed with\s+)([45][0-9]{2})\b/i.exec(text);
       if (match) status = Number(match[1]);
     }
     if (status !== undefined) {

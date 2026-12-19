@@ -39,7 +39,14 @@ async function main() {
         if (full === session) return undefined;
         try {
           const st = lstatSync(full);
-          return !st.isSymbolicLink() ? { full, mtime: st.mtimeMs } : undefined;
+          if (st.isSymbolicLink()) return undefined;
+          let mtime = st.mtimeMs;
+          // On NTFS, appending to events.log may not update its parent directory's mtime.
+          try {
+            const logSt = lstatSync(join(full, "events.log"));
+            if (!logSt.isSymbolicLink()) mtime = Math.max(mtime, logSt.mtimeMs);
+          } catch {}
+          return { full, mtime };
         } catch { return undefined; }
       })
       .filter((x): x is { full: string; mtime: number } => x !== undefined)
