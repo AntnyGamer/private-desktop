@@ -101,7 +101,8 @@ export function createTunnelLogParser(emit: (event: string) => void) {
     }
     if (status !== undefined) {
       const category = status === 429 ? "rate_limited" : status === 401 || status === 403 ? "auth_failed" : status >= 500 ? "upstream_error" : "http_error";
-      emitSafe("status:" + status, "tunnel.upstream_status | status=" + status + " | category=" + category);
+      const area = /\bpoll\b/i.test(text) ? "poll" : /\bresponse\b/i.test(text) ? "response" : /\b(?:mcp|sse|initialize|tools\/list)\b/i.test(text) ? "mcp" : /\bhealth\b/i.test(text) ? "health" : /\b(?:connect|dial|timeout|disconnect|eof|reset)\b/i.test(text) ? "connect" : "other";
+      emitSafe("status:" + status + ":" + area, "tunnel.upstream_status | status=" + status + " | category=" + category + " | area=" + area);
       return;
     }
     if (/\bpoll\b/i.test(text)) emitSafe("poll", "tunnel.poll_error | level=" + (level === "warning" ? "warn" : level));

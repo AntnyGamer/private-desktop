@@ -386,10 +386,12 @@ export class BrowserSessions{
       signal.throwIfAborted();
       // Do not expose tab inventory or attach to arbitrary contexts. Only the
       // uniquely matching requested tab becomes available to the tool layer.
+      const stripSlash=(value:string)=>value.length>1&&value.endsWith("/")?value.slice(0,-1):value;
       const matchesAddress=(page:Page)=>{
         if(page.isClosed())return false;
         const address=displayUrl(page.url());
-        return match==="origin"?safeOrigin(address)===primary.origin:address===primary.href;
+        return match==="origin"?safeOrigin(address)===primary.origin:
+          address===primary.href||stripSlash(address)===stripSlash(primary.href);
       };
       const matches=browser.contexts().flatMap(c=>c.pages()).filter(matchesAddress);
       if(matches.length===0)throw new BrowserFailure("attach","no_matching_tab","local_refusal",

@@ -200,11 +200,12 @@ function Status {
                     $state = 'Connection interrupted'; $detail = 'Check the key, tunnel association and installation.'
                 } else {
                     $upstream = $events | Where-Object { $_ -match '^[^ ]+ tunnel\.upstream_status \| status=([45][0-9]{2})\b' } | Select-Object -Last 1
-                    if ($upstream -and $upstream -match 'status=([45][0-9]{2})') {
+                    if ($upstream -and $upstream -match 'status=([45][0-9]{2})(?: \| category=[a-z_]+ \| area=(poll|response|mcp|health|connect))?') {
                         $code = $Matches[1]
-                        if ($code -eq '429') { $detail = 'OpenAI tunnel returned HTTP 429 (rate limited); retrying automatically.' }
-                        elseif ($code -in @('401','403')) { $detail = "OpenAI tunnel returned HTTP $code (authentication rejected); check your runtime key and tunnel association." }
-                        else { $detail = "OpenAI tunnel returned HTTP $code; retrying automatically." }
+                        $area = if ($Matches[2]) { " ($($Matches[2]))" } else { '' }
+                        if ($code -eq '429') { $detail = "OpenAI tunnel returned HTTP 429$area (rate limited); retrying automatically." }
+                        elseif ($code -in @('401','403')) { $detail = "OpenAI tunnel returned HTTP $code$area (authentication rejected); check your runtime key and tunnel association." }
+                        else { $detail = "OpenAI tunnel returned HTTP $code$area; retrying automatically." }
                     } elseif ($events -match '^[^ ]+ tunnel\.(poll|connect|mcp)_error\b') {
                         $detail = 'Tunnel client reported a temporary connection error; retrying. Choose View log for details.'
                     } else {
