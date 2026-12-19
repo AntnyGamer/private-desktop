@@ -301,9 +301,7 @@ export class Sessions {
 
 export type ProcessSort="pid"|"memory"|"cpu"|"name";
 export async function processes(offset:number,length:number,name?:string,sort:ProcessSort="pid",signal?:AbortSignal) {
-  const {stdout}=await promisify(execFile)(powershell,["-NoProfile","-NonInteractive","-Command",
-    "Get-Process | Select-Object Id,ProcessName,WorkingSet64,@{n='CPU';e={if($null -ne $_.CPU){[math]::Round($_.CPU,2)}else{$null}}} | ConvertTo-Json -Compress -AsArray"
-  ],{env,windowsHide:true,timeout:10000,maxBuffer:4*1024*1024,signal});
+  const {stdout}=await promisify(execFile)(helper,["processes"],{env,windowsHide:true,timeout:10000,maxBuffer:4*1024*1024,signal});
   const all=JSON.parse(stdout) as {Id:number;ProcessName:string;WorkingSet64:number;CPU:number|null}[];
   const needle=name?.toLowerCase();
   const rows=needle?all.filter(p=>p.ProcessName.toLowerCase().includes(needle)):all;

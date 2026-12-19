@@ -327,15 +327,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               // The terminal result has a fixed schema. Empty output carries only
               // owned-session metadata, not command text or new process output.
               const terminalStatusOnly=name==="read_process_output"&&!!data&&typeof data==="object"&&"output" in data&&data.output==="";
-              if(!localStatus&&!autoPreview&&needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,peerStatusCombined,previewGrant:previewCombined&&decision==="allow",image:!!image,screenshotGrant,terminalStatusOnly,routine})){
+              const autoFileImagePreview=routine&&policy.autoPreviewAuthorizedFiles&&!!image&&name==="read_file";
+              if(!localStatus&&!autoPreview&&!autoFileImagePreview&&needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,peerStatusCombined,previewGrant:previewCombined&&decision==="allow",image:!!image,screenshotGrant,terminalStatusOnly,routine})){
                 output={text,image};
                 // Never include protected bytes in the component metadata.
                 return ask("output",{action:"Share the result of "+name,arguments:args,
                   type:image?.mimeType??(name==="read_binary"?"binary":"text"),
                   encodedBytes:Buffer.byteLength(text)+(image?.data.length??0),
                   consent:"The operation already ran. Share the result only if you trust its contents. No preview has been sent."});
-              }else if(autoPreview||screenshotGrant||publicFetchCombined||peerStatusCombined||outputGrant||terminalStatusOnly||previewCombined&&decision==="allow"){
-                event("approval.not_required","phase=output | prior_consent="+(autoPreview?"authorized_preview":screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":peerStatusCombined?"peer_status":previewCombined&&decision==="allow"?"exact_preview":terminalStatusOnly?"terminal_status_only":"terminal_session"));
+              }else if(autoPreview||autoFileImagePreview||screenshotGrant||publicFetchCombined||peerStatusCombined||outputGrant||terminalStatusOnly||previewCombined&&decision==="allow"){
+                event("approval.not_required","phase=output | prior_consent="+(autoPreview||autoFileImagePreview?"authorized_preview":screenshotGrant?"browser_session":publicFetchCombined?"public_fetch":peerStatusCombined?"peer_status":previewCombined&&decision==="allow"?"exact_preview":terminalStatusOnly?"terminal_status_only":"terminal_session"));
               }
               signal.throwIfAborted();
               return deliver(text,image);
@@ -462,11 +463,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("read_file_sections","Read up to eight independently selected line ranges, possibly from different files, in one call. Each result has its own nextLine and full-file SHA-256; per-file errors do not discard the other results.",{
       sections:z.array(z.strictObject({path,line_offset:z.int().default(0),line_limit:z.int().min(1).max(2000).default(100)})).min(1).max(8)
     },true,async(a,s)=>{
-      const results=[];
-      for(const section of a.sections){
+      const budget=Math.floor(90000/a.sections.length);
+      const results:object[]=new Array(a.sections.length);
+      for(let i=0;i<a.sections.length;i+=4){
         s.throwIfAborted();
-        try{results.push(await readLines(section.path,section.line_offset,section.line_limit,Math.floor(90000/a.sections.length),s));}
-        catch(e:any){s.throwIfAborted();results.push({path:section.path,error:e instanceof Refusal?redact(e.message):e?.code==="ENOENT"?"File not found.":"Read failed."});}
+        const slice=a.sections.slice(i,i+4);
+        const batch=await Promise.all(slice.map(async section=>{
+          try{return await readLines(section.path,section.line_offset,section.line_limit,budget,s);}
+          catch(e:any){s.throwIfAborted();return {path:section.path,error:e instanceof Refusal?redact(e.message):e?.code==="ENOENT"?"File not found.":"Read failed."};}
+        }));
+        for(let j=0;j<batch.length;j++)results[i+j]=batch[j]!;
       }
       return results;
     });
@@ -624,7 +630,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         connection:"Open Private Desktop and choose Connect. The manager closes when the local tunnel is ready. Reopen to disconnect or enable Connect when I open Private Desktop. Hold Shift at launch to skip auto-connect once. The command-line launcher Start-Private-PC.cmd prints Tunnel client reports ready. Never paste a key into chat.",
         files:"Use absolute paths on locally authorized drives, home-relative (~), @ordinary-c-style drive aliases, @alias paths, or relative workspace paths. Repeated separators and dot components are accepted; parent traversal and protected paths are refused. Protected paths remain restricted. Use read_file_lines for source code and edit_blocks for multiple exact changes in one write. Linked and protected paths are refused. Use hash_file on files larger than one page. Security settings are changed locally only.",
         commands:"Routine mode permits basic local diagnostics and exact saved commands without prompts. Omit cwd for a saved workspace command. For review_required call review_device_call or get_tool_result with id=callId. After a decision in ChatGPT, use get_tool_result with the original ID. PowerShell, CMD and SSH depend on local settings and the installed executables. Start a session, use wait_for=exit for one-shot commands, use the returned cursor to read output, and stop owned jobs when finished. Use terminal=native for local ConPTY sessions and resize_terminal to resize. Each approved input may include subsequent output sharing. Shells run with your normal account permissions, not in a filesystem sandbox.",
-        formats:"Use read_file with automatic format detection for text, PDF, DOCX and Excel. Dedicated tools offer document, table, spreadsheet and image options. write_file supports PDF/DOCX text and XLSX/XLS JSON creation; structured files cannot be appended. Legacy XLS editing uses locally installed Excel on a temporary copy, with explicit ChatGPT approval. XLSM edits require ChatGPT approval.",
+        formats:"Use read_file with automatic format detection for text, PDF, DOCX, Excel and images. Dedicated tools offer document, table, spreadsheet and image options. In Routine mode, authorized image and PDF page previews are allowed automatically unless disabled locally in Settings. write_file supports PDF/DOCX text and XLSX/XLS JSON creation; structured files cannot be appended. Legacy XLS editing uses locally installed Excel on a temporary copy, with explicit ChatGPT approval. XLSM edits require ChatGPT approval.",
         security:"No public listener; private tunnel only. Use review mode rather than TRUST. Protected paths and redaction are defense-in-depth, not shell sandboxing. Close the launcher to disconnect, and revoke the key in Platform if needed.",
         devices:"Configure named peers in peers.json locally. device_status accepts local and registered peer IDs in one request. Use local tools directly for this PC. On each additional Windows PC, start Start-Private-PC-Peer.cmd as its normal user. Use authenticated Windows OpenSSH with verified host keys and the same user. No second tunnel is needed. Use device_status and device_call.",
         startup:"Enable-Private-PC-Unattended.ps1 configures a locally approved DPAPI-encrypted connection profile and optional sign-in task. ROUTINE includes basic local diagnostics and any exact workspace commands saved locally; REVIEW requests ChatGPT approval. Disable-Private-PC-Unattended.ps1 removes the saved profile and task. No automatic TRUST.",

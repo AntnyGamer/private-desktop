@@ -468,7 +468,7 @@ internal sealed class PrivateDesktopManager : Form
             workspace.Text = TextValue(cfg,"root"); drives.Text = string.Join(", ", Values(cfg,"ordinaryDrives"));
             writable.Checked = Flag(cfg,"writable"); review.Checked = Flag(cfg,"reviewOutput");
             autoDelete.Checked = Flag(cfg,"autoDeleteVerifiedFiles");
-            autoPreview.Checked = Flag(cfg,"autoPreviewAuthorizedFiles");
+            autoPreview.Checked = !cfg.ContainsKey("autoPreviewAuthorizedFiles") || Flag(cfg,"autoPreviewAuthorizedFiles");
             autoBrowser.Checked = Flag(cfg,"autoBrowserActions");
             string[] shells = Values(cfg,"shells");
             ps.Checked = shells.Contains("powershell"); cmd.Checked = shells.Contains("cmd"); ssh.Checked = shells.Contains("ssh");
@@ -713,7 +713,8 @@ internal sealed class PrivateDesktopManager : Form
         string warning = "";
         if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
             warning += "Anyone with access to this connection can permanently delete individual writable files without review in Routine mode. Hash matching checks file contents, not intent.\n\n";
-        if (autoPreview.Checked && !Flag(settings,"autoPreviewAuthorizedFiles"))
+        bool wasAutoPreview = !settings.ContainsKey("autoPreviewAuthorizedFiles") || Flag(settings,"autoPreviewAuthorizedFiles");
+        if (autoPreview.Checked && !wasAutoPreview)
             warning += "Image and PDF page previews from authorized ordinary folders will be shared with ChatGPT without asking in Routine mode.\n\n";
         if (autoBrowser.Checked && !Flag(settings,"autoBrowserActions"))
             warning += "After you approve a browser session for an HTTPS site, ordinary non-credential clicks and fills on that exact site will run without asking in Routine mode.\n\n";
