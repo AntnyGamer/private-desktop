@@ -14,7 +14,7 @@ if(-not $Action){
 }
 $task=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if($task){
-    if($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $exe -or $task.Actions[0].Arguments -ne $arguments -or
+    if($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $exe -or $task.Actions[0].Arguments -cne $arguments -or
         $task.Principal.RunLevel -ne 'Limited'){throw 'Task does not match this installation; no action taken.'}
     # Task Scheduler may store an account name or SID.
     $owner=$task.Principal.UserId
@@ -40,14 +40,14 @@ if($Action -eq 'Status'){
     return
 }
 if(-not $task){throw 'No automatic startup task is registered. Use EnableStartup with an existing saved profile.'}
-if($Action -in @('Stop','Restart') -and $task.State -eq 'Running'){
+if($Action -in @('Stop','Restart') -and $task.State -in @('Running','Queued')){
     if((Read-Host 'Type STOP to disconnect this task and stop its active work') -cne 'STOP'){return}
     Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
     $deadline=(Get-Date).AddSeconds(15)
-    do {Start-Sleep -Milliseconds 250;$task=Get-ScheduledTask -TaskName $taskName -TaskPath '\'} while($task.State -eq 'Running' -and (Get-Date) -lt $deadline)
-    if($task.State -eq 'Running'){throw 'Task is still running; no second launch attempted.'}
+    do {Start-Sleep -Milliseconds 250;$task=Get-ScheduledTask -TaskName $taskName -TaskPath '\'} while($task.State -in @('Running','Queued') -and (Get-Date) -lt $deadline)
+    if($task.State -in @('Running','Queued')){throw 'Task is still running; no second launch attempted.'}
 }
-if($Action -in @('Start','Restart') -and $task.State -ne 'Running'){
+if($Action -in @('Start','Restart') -and $task.State -notin @('Running','Queued')){
     Start-ScheduledTask -TaskName $taskName -TaskPath '\'
     Write-Host 'Start requested. Check tunnel readiness using ChatGPT.'
 }elseif($Action -eq 'Stop'){Write-Host 'Automatic connection task stopped; sign-in registration remains.'}

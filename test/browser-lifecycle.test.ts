@@ -50,7 +50,8 @@ test("request approval precedes browser startup and the session survives success
   assert.equal(browsers.list().length,1);
   assert.equal(body(await client.callTool({name:"browser_close",arguments:{browser}})).closed,true);
   assert.deepEqual(browsers.list(),[]);
-  const order=events.filter(e=>e.includes("tool.browser_open.")&&!e.includes("failed")).slice(0,6);
+  const order=events.filter(e=>e.includes("tool.browser_open.")&&!e.includes("failed"));
+  assert.ok(order.findIndex(e=>e.includes("approval.granted"))>=0);
   assert.ok(order.findIndex(e=>e.includes("approval.granted"))<order.findIndex(e=>e.includes("execution.started")));
 });
 

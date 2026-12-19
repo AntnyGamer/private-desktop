@@ -31,27 +31,36 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
     sha=createHash("sha256").update(b).digest("hex");
     if(expected && expected!==sha) reject("File changed.");
   }
+  const timeout=AbortSignal.timeout(45000);
   const result=await new Promise<any>((resolve,rejectPromise)=>{
     const child=spawn(python,["-I",join(base,"src","formats.py")],
-      {cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(45000)])});
+      {cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,timeout])});
     const chunks:Buffer[]=[];
-    let size=0;
+    let size=0,overflow=false;
     child.stdout.on("data",(chunk:Buffer)=>{
       size+=chunk.length;
-      if(size>Math.ceil(cap*4/3)+512000){child.kill();rejectPromise(new Error("Output limit"));}
+      if(size>Math.ceil(cap*4/3)+512000){overflow=true;child.kill();rejectPromise(new Refusal("Document output exceeds the configured size limit."));}
       else chunks.push(chunk);
     });
     child.stderr.resume();
     child.stdin.on("error",()=>{});
-    child.on("error",rejectPromise);
+    child.on("error",(err:NodeJS.ErrnoException)=>rejectPromise(new Refusal(err.code==="ENOENT"?"Python formats environment is missing. Run Setup-Private-Desktop.ps1.":"Could not start the document worker.")));
     child.on("close",code=>{
+      if(overflow)return;
+      if(timeout.aborted){rejectPromise(new Refusal("Document processing timed out after 45 seconds."));return;}
       try { const value=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if(code!==0 || value.error) rejectPromise(new Error("Document worker failed."));
-        else resolve(value);
-      } catch(e){rejectPromise(e);}
+        if(code!==0 || value.error) {
+          const msg=typeof value?.error==="string"&&value.error.length<=300?value.error:"Document processing failed. Check format, range, size, dependencies and encryption.";
+          rejectPromise(new Refusal(msg));
+        } else resolve(value);
+      } catch{rejectPromise(new Refusal("Document worker returned invalid output. Check dependencies and file integrity."));}
     });
     child.stdin.end(JSON.stringify({...args,format,op,data}));
-  }).catch(()=>reject("Document processing failed or exceeded limits. Check dependencies and file format."));
+  }).catch(e=>{
+    signal.throwIfAborted();
+    if(e instanceof Refusal)throw e;
+    reject("Document processing failed or exceeded limits. Check dependencies and file format.");
+  });
   signal.throwIfAborted();
   if(op==="create" || op==="edit") {
     if(typeof result.data!=="string") reject("Missing document output.");
@@ -105,7 +114,7 @@ export class Searches {
         s.truncated=!complete||!!s.stats.regexTruncated;
       } catch(e) {s.truncated=true;s.error=s.controller.signal.aborted?"Cancelled":e instanceof Refusal?e.message:
         e instanceof Error&&e.name==="TimeoutError"?"Search reached five minutes. Narrow the path or exclude generated folders.":"Search stopped. Check the folder path and access permissions.";}
-      finally {s.done=true;s.finished=Date.now();s.changed.emit("changed");s.changed.emit("done");const t=setTimeout(()=>this.entries.delete(s.id),600000);t.unref();}
+      finally {s.done=true;s.finished=Date.now();s.changed.emit("changed");s.changed.emit("done");if(this.entries.get(s.id)===s){const t=setTimeout(()=>{if(this.entries.get(s.id)===s)this.entries.delete(s.id);},600000);t.unref();}}
     })();
     return this.page(s.id,0,50);
   }
@@ -150,9 +159,17 @@ export function systemInfo(){return {hostname:hostname(),platform:platform(),arc
 
 const pwsh="C:\\Program Files\\PowerShell\\7\\pwsh.exe";
 export async function processInfo(pid:number,signal:AbortSignal) {
-  const cmd='$p=Get-Process -Id '+pid+' -ErrorAction Stop; [pscustomobject]@{pid=$p.Id;name=$p.ProcessName;started=$p.StartTime.ToUniversalTime().ToString("o");memoryBytes=$p.WorkingSet64}|ConvertTo-Json -Compress';
-  const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",cmd],{env,windowsHide:true,signal,timeout:8000});
-  return JSON.parse(stdout);
+  const cmd='$p=Get-Process -Id '+pid+' -ErrorAction Stop; [pscustomobject]@{pid=$p.Id;name=$p.ProcessName;started=$p.StartTime.ToUniversalTime().ToString("o");memoryBytes=$p.WorkingSet64;cpuSeconds=if($null -ne $p.CPU){[math]::Round($p.CPU,2)}else{$null}}|ConvertTo-Json -Compress';
+  try{
+    const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",cmd],{env,windowsHide:true,signal,timeout:8000});
+    return JSON.parse(stdout);
+  }catch(e:any){
+    signal.throwIfAborted();
+    const err=String(e?.stderr??e?.message??"");
+    if(/cannot find a process|not found/i.test(err))reject("Process not found or already exited.");
+    if(/access is denied/i.test(err))reject("Windows denied access to this process's details.");
+    throw e;
+  }
 }
 export async function killReviewedProcess(pid:number,name:string,started:string,signal:AbortSignal) {
   if(pid===process.pid || pid<5 || !/^[a-zA-Z0-9_. -]{1,120}$/.test(name) || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$/.test(started))
@@ -160,8 +177,18 @@ export async function killReviewedProcess(pid:number,name:string,started:string,
   if(/^(?:system|idle|lsass|csrss|smss|wininit|winlogon|services|svchost|explorer|node|pwsh|powershell|cmd|privatepc(?:-v[0-9]+)?|tunnel-client|desktop.?commander)$/i.test(name))
     reject("Protected process. Use the owned-session controls.");
   const command='$ErrorActionPreference="Stop"; $p=Get-Process -Id '+pid+'; $null=$p.Handle; if($p.ProcessName -cne "'+name+'" -or $p.StartTime.ToUniversalTime().ToString("o") -cne "'+started+'"){throw "Process changed"}; $c=Get-CimInstance Win32_Process -Filter "ProcessId = '+pid+'"; $o=Invoke-CimMethod -InputObject $c -MethodName GetOwner; if($o.ReturnValue -ne 0 -or ($o.Domain+"\\"+$o.User) -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name){throw "Different owner"}; $p.Kill(); $p.WaitForExit(5000)';
-  const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",command],{env,windowsHide:true,signal,timeout:10000});
-  return {pid,exited:stdout.trim().toLowerCase()==="true"};
+  try{
+    const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",command],{env,windowsHide:true,signal,timeout:10000});
+    return {pid,exited:stdout.trim().toLowerCase()==="true"};
+  }catch(e:any){
+    signal.throwIfAborted();
+    const err=String(e?.stderr??e?.message??"");
+    if(/cannot find a process/i.test(err))reject("Process not found or already exited.");
+    if(/Process changed/i.test(err))reject("Process identity changed since inspection. Run process_info again.");
+    if(/Different owner/i.test(err))reject("Process belongs to a different Windows user.");
+    if(/access is denied/i.test(err))reject("Windows denied termination of this process.");
+    throw e;
+  }
 }
 let editingConfig=false;
 export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"sessionMinutes",value:number) {
@@ -180,6 +207,6 @@ export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"ses
     const now=await lstat(p);
     if(now.ino!==st.ino||now.mtimeMs!==st.mtimeMs||now.size!==st.size)reject("Settings changed concurrently.");
     await rename(temp,p);
-    return {key,value,applies:"next manual launch"};
+    return {key,value,applies:"next connection"};
   }finally{editingConfig=false;await unlink(temp).catch(()=>{});}
 }

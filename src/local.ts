@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -32,7 +32,9 @@ export class ApprovalFailure extends Refusal {
 export function redact(value: string) {
   return value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi,"[private key removed]")
     .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]{10,}/g,"[redacted]")
-    .replace(/((?:authorization|api[_-]?key|token|password|secret|cookie|bearer)["']?\s*[:=\s]\s*).*/gi,"$1[redacted]");
+    .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi,"$1[redacted]")
+    .replace(/(\b(?:set-)?cookie["']?\s*:\s*)[^\r\n]+/gi,"$1[redacted]")
+    .replace(/((?:authorization|api[_-]?key|token|password|passwd|secret|cookie)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi,"$1[redacted]");
 }
 const options = { windowsHide: true, env, cwd: resolve(base) };
 // Each traversal owns a helper. Avoid a new process per directory without
@@ -105,17 +107,19 @@ export function authorizedFolders(){
 }
 // Ordinary project configuration files and repository metadata folders.
 const ordinaryDotFiles=new Set([
-  ".babelrc",".babelrc.json",".browserslistrc",".clang-format",".clang-tidy",".commitlintrc.json",
+  ".babelrc",".babelrc.cjs",".babelrc.js",".babelrc.json",".babelrc.mjs",".biome.json",".browserslistrc",".clang-format",".clang-tidy",
+  ".commitlintrc.cjs",".commitlintrc.json",".commitlintrc.mjs",".commitlintrc.yml",
   ".coveragerc",".cspell.json",".dockerfile",".dockerignore",".editorconfig",".eslintcache",
-  ".eslintignore",".eslintrc",".eslintrc.json",".eslintrc.yaml",".eslintrc.yml",".flake8",
+  ".eslintignore",".eslintrc",".eslintrc.cjs",".eslintrc.js",".eslintrc.json",".eslintrc.mjs",".eslintrc.yaml",".eslintrc.yml",".flake8",
   ".gem-version",".git-blame-ignore-revs",".gitattributes",".gitignore",".gitkeep",".gitlab-ci.yml",
-  ".gitmodules",".ignore",".java-version",".keep",".lintstagedrc",".lintstagedrc.json",
+  ".gitmodules",".ignore",".java-version",".keep",".lintstagedrc",".lintstagedrc.cjs",".lintstagedrc.json",".lintstagedrc.mjs",".lintstagedrc.yml",
   ".mailmap",".markdownlint-cli2.jsonc",".markdownlint.json",".markdownlint.yaml",".markdownlint.yml",".markdownlintignore",
   ".mocharc.json",".node-version",".npm-packlist",".npmignore",".nvmrc",".nycrc",
-  ".nycrc.json",".postcssrc",".postcssrc.json",".pre-commit-config.yaml",".prettierignore",".prettierrc",
-  ".prettierrc.json",".prettierrc.toml",".prettierrc.yaml",".prettierrc.yml",".pylintrc",".python-version",
+  ".nycrc.json",".oxlintrc.json",".postcssrc",".postcssrc.cjs",".postcssrc.js",".postcssrc.json",".postcssrc.mjs",
+  ".pre-commit-config.yaml",".prettierignore",".prettierrc",".prettierrc.cjs",".prettierrc.js",
+  ".prettierrc.json",".prettierrc.mjs",".prettierrc.toml",".prettierrc.yaml",".prettierrc.yml",".pylintrc",".python-version",
   ".rgignore",".ruby-version",".ruffignore",".rustfmt.toml",".stylelintignore",".stylelintrc",
-  ".stylelintrc.json",".tool-versions",".yamllint",".yarnclean",".yarnignore"
+  ".stylelintrc.cjs",".stylelintrc.json",".stylelintrc.mjs",".swcrc",".tool-versions",".yamllint",".yarnclean",".yarnignore"
 ]);
 const ordinaryProjectDirectories=new Set([
   ".azuredevops",".changeset",".circleci",".devcontainer",".github",".gitlab",

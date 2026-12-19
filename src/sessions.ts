@@ -12,6 +12,7 @@ type Session={
   text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; changed:EventEmitter;
 };
 const capacity=policy.outputKiB*1024;
+const trimSlack=Math.min(262144,Math.max(32768,Math.floor(capacity/4)));
 const powershell="C:\\Program Files\\PowerShell\\7\\pwsh.exe";
 const ssh="C:\\Windows\\System32\\OpenSSH\\ssh.exe";
 type WaitFor="output"|"exit"|"prompt"|"idle";
@@ -127,7 +128,7 @@ export class Sessions {
     const began=Date.now();
     signal.throwIfAborted();
     const {native,bin,args,directory}=this.validateStart(mode,command,host,cwd,terminal);
-    const program=native?"C:\\Program Files\\nodejs\\node.exe":bin;
+    const program=native?process.execPath:bin;
     const parameters=native?'"'+join(base,"src","pty-worker.ts")+'"':args;
     // No await between the capacity check and reserving this session.
     const child=spawn(helper,["guarded-session",program,parameters,directory],{
@@ -142,7 +143,7 @@ export class Sessions {
       record.firstOutput??=Date.now();record.lastOutput=Date.now();
       record.text+=data;
       const over=record.text.length-capacity;
-      if(over>0){
+      if(over>trimSlack){
         const boundary=record.text.charCodeAt(over);
         const cut=over+(boundary>=0xDC00&&boundary<=0xDFFF?1:0);
         record.text=record.text.slice(cut);record.dropped+=cut;
@@ -163,21 +164,22 @@ export class Sessions {
     if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows})+"\n");
     child.on("error",()=>{record.launchFailed=true;append("[Launch failed]");});
     const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
+    let launchTimedOut=false;
     child.once("close",code=>{
       clearTimeout(timer);
       if(!started){
         this.entries.delete(record.id);
-        ready.reject(new DirectoryUnavailable());
+        ready.reject(code===2?new DirectoryUnavailable():launchTimedOut?new Error("Terminal launch timed out before becoming ready."):new Error("Terminal process failed to start."));
         return;
       }
       record.done=true;record.status=code;record.finished=Date.now();record.changed.emit("output");record.changed.emit("exit");
       setTimeout(()=>this.entries.delete(record.id),10*60000).unref();
-      const finished=Array.from(this.entries.values()).filter(x=>x.done);
+      const finished=Array.from(this.entries.values()).filter(x=>x.done).sort((a,b)=>(a.finished??0)-(b.finished??0));
       if(finished.length>policy.maxSessions) this.entries.delete(finished[0]!.id);
     });
     const s=record;
     const cancelLaunch=()=>{child.kill();};
-    const watchdog=setTimeout(cancelLaunch,10000);
+    const watchdog=setTimeout(()=>{launchTimedOut=true;cancelLaunch();},10000);
     signal.addEventListener("abort",cancelLaunch,{once:true});
     try{
       await ready.promise;
@@ -297,13 +299,18 @@ export class Sessions {
   }
 }
 
-export async function processes(offset:number,length:number,name?:string) {
+export type ProcessSort="pid"|"memory"|"cpu"|"name";
+export async function processes(offset:number,length:number,name?:string,sort:ProcessSort="pid",signal?:AbortSignal) {
   const {stdout}=await promisify(execFile)(powershell,["-NoProfile","-NonInteractive","-Command",
-    "Get-Process | Sort-Object Id | Select-Object Id,ProcessName,WorkingSet64 | ConvertTo-Json -Compress -AsArray"
-  ],{env,windowsHide:true,timeout:10000});
-  const all=JSON.parse(stdout) as {ProcessName:string}[];
+    "Get-Process | Select-Object Id,ProcessName,WorkingSet64,@{n='CPU';e={if($null -ne $_.CPU){[math]::Round($_.CPU,2)}else{$null}}} | ConvertTo-Json -Compress -AsArray"
+  ],{env,windowsHide:true,timeout:10000,maxBuffer:4*1024*1024,signal});
+  const all=JSON.parse(stdout) as {Id:number;ProcessName:string;WorkingSet64:number;CPU:number|null}[];
   const needle=name?.toLowerCase();
   const rows=needle?all.filter(p=>p.ProcessName.toLowerCase().includes(needle)):all;
+  rows.sort((a,b)=>sort==="memory"?(b.WorkingSet64??0)-(a.WorkingSet64??0)||a.Id-b.Id
+    :sort==="cpu"?(b.CPU??-1)-(a.CPU??-1)||a.Id-b.Id
+    :sort==="name"?a.ProcessName.localeCompare(b.ProcessName)||a.Id-b.Id
+    :a.Id-b.Id);
   const page=rows.slice(offset,offset+length);
-  return {total:rows.length,processes:page,next:offset+page.length<rows.length?offset+page.length:null};
+  return {total:rows.length,sort,processes:page,next:offset+page.length<rows.length?offset+page.length:null};
 }

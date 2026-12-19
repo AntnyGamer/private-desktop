@@ -5,6 +5,7 @@ import { replaceExact } from "../vendor/desktop-commander/replace.ts";
 import { file, guard, root, policy, reject, env, Refusal, workspacePath, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable } from "./local.ts";
 import {setImmediate as yieldIO} from "node:timers/promises";
 import {spawn} from "node:child_process";
+import {createInterface} from "node:readline";
 import {regexMatches,verifyRipgrep} from "./regex.ts";
 
 const maxEdit = policy.editMiB * 1024 * 1024;
@@ -91,7 +92,7 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
   try{
     const now=await h.stat({bigint:true});
     if(stampOf(now)!==stampOf(original)||now.nlink!==1n)reject("File changed or linked.");
-    const n=Number(now.size),chunk=Buffer.alloc(65536),hash=createHash("sha256");
+    const n=Number(now.size),chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
     const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
     let total=0,last=-1,startByte=offset===0?0:undefined as number|undefined;
     for(let pos=0;pos<n;){
@@ -165,8 +166,9 @@ export async function readLines(path:string,offset:number,limit:number,budget=90
     let end=start,used=0;
     while(end<totalLines && end-start<limit){
       const nl=text.indexOf("\n",pos),after=nl<0?text.length:nl+1;
+      const slice=text.slice(pos,after);
       // Count escaped content and UTF-8 bytes, not just characters.
-      const size=Math.max(JSON.stringify(text.slice(pos,after)).length,Buffer.byteLength(text.slice(pos,after)));
+      const size=Math.max(JSON.stringify(slice).length,Buffer.byteLength(slice));
       if(used+size>budget)break;
       used+=size;end++;pos=after;
     }
@@ -274,11 +276,12 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
   const p=file(path);
   return guard([dirname(p)], async () => {
     let next=content;
-    let originalHash:string|undefined;
+    let originalHash:string|undefined,originalStamp:string|undefined;
     signal?.throwIfAborted();
     if (op !== "create") {
-      const {b}=await bytes(p,0,maxEdit,true);
+      const {b,stamp}=await bytes(p,0,maxEdit,true);
       originalHash=sha(b);
+      originalStamp=stamp;
       if (hash && originalHash!==hash) reject("File changed. Read it again.");
       const old=decode(b);
       if (op==="replace" && !hash) reject("Supply sha256 from a full read to replace.");
@@ -307,8 +310,7 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
       signal?.throwIfAborted();
       if (op==="create") await link(temp,p);
       else {
-        const {b}=await bytes(p,0,maxEdit,true);
-        if(sha(b)!==originalHash)reject("File changed during edit. Read it again.");
+        if(stampOf(await checked(p))!==originalStamp)reject("File changed during edit. Read it again.");
         signal?.throwIfAborted();
         await rename(temp,p);
       }
@@ -316,6 +318,7 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
     return {path,bytes:data.length,sha256:sha(data)};
   });
 }
+type Mover=(p:string,to:string,directory:boolean,signal?:AbortSignal)=>Promise<void>;
 // Windows .NET Move without an overwrite flag fails atomically if a destination
 // appears after the precheck. Do not use Node rename here: it may replace it.
 async function moveNoReplace(p:string,to:string,directory:boolean,signal?:AbortSignal) {
@@ -330,6 +333,30 @@ async function moveNoReplace(p:string,to:string,directory:boolean,signal?:AbortS
   });
   if(code===3)reject("Move could not complete without overwriting. Check destination, locks and volume.");
   if(code!==0)reject("Windows could not move this item.");
+}
+function batchMover(signal:AbortSignal):{move:Mover;close:()=>void}{
+  const script='$ErrorActionPreference="Stop";[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);while($null -ne ($line=[Console]::In.ReadLine())){$v=$line|ConvertFrom-Json;try{if($v.directory){[IO.Directory]::Move($v.source,$v.target)}else{[IO.File]::Move($v.source,$v.target,$false)};[Console]::WriteLine("0")}catch [IO.IOException]{[Console]::WriteLine("3")}catch{[Console]::WriteLine("2")};[Console]::Out.Flush()}';
+  const child=spawn("C:\\Program Files\\PowerShell\\7\\pwsh.exe",["-NoProfile","-NonInteractive","-EncodedCommand",Buffer.from(script,"utf16le").toString("base64")],
+    {env,windowsHide:true,signal});
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  child.stderr.resume();child.stdin.on("error",()=>{});child.on("error",()=>{});
+  return {
+    move:async(p,to,directory,itemSignal)=>{
+      itemSignal?.throwIfAborted();
+      if(!child.stdin.writable)reject("Windows could not move this item.");
+      const timer=setTimeout(()=>child.kill(),10000);
+      try{
+        child.stdin.write(JSON.stringify({source:p,target:to,directory})+"\n");
+        const reply=await lines.next();
+        itemSignal?.throwIfAborted();
+        if(reply.done)reject("Windows could not move this item.");
+        const code=reply.value.trim();
+        if(code==="3")reject("Move could not complete without overwriting. Check destination, locks and volume.");
+        if(code!=="0")reject("Windows could not move this item.");
+      }finally{clearTimeout(timer);}
+    },
+    close:()=>{child.stdin.end();}
+  };
 }
 export type FileEdits={path:string;sha256:string;edits:{old_text:string;new_text:string;expected:number}[]};
 export async function editFiles(files:FileEdits[],apply:boolean,signal:AbortSignal){
@@ -388,7 +415,7 @@ export async function makeTree(path:string,signal:AbortSignal){
     return {path,createdCount:count,alreadyExists:count===0};
   }finally{reader.close();}
 }
-export async function organize(path:string, destination?:string,signal?:AbortSignal) {
+export async function organize(path:string, destination?:string,signal?:AbortSignal,mover:Mover=moveNoReplace) {
   const p=file(path);
   const to=destination ? file(destination) : null;
   if(!to && basename(p).startsWith(".")&&!ordinaryHiddenDirectory(basename(p)))reject("Hidden directory creation is protected.");
@@ -399,7 +426,7 @@ export async function organize(path:string, destination?:string,signal?:AbortSig
     if(s.isDirectory() && p.slice(0,2).toLowerCase()!==to.slice(0,2).toLowerCase())reject("Cross-drive directory moves are not supported. Use a reviewed operation.");
     if(s.isDirectory() && basename(to).startsWith(".")&&!ordinaryHiddenDirectory(basename(to)))reject("Hidden directory creation is protected.");
     if (!(await missing(to))) reject("Destination exists.");
-    await moveNoReplace(p,to,s.isDirectory(),signal);
+    await mover(p,to,s.isDirectory(),signal);
     return {moved:path,destination};
   });
 }
@@ -417,14 +444,14 @@ export async function browse(path:string, query:string|undefined, contents:boole
   const results:object[]=[];
   const needle=query?.toLowerCase();
   const deadline=Date.now()+18000;
-  let responseCost=0, pageFull=false;
+  let responseCost=0, pageFull=false, truncated=false;
   const add=(row:object)=>{
     if(seen<offset){seen++;return;}
+    if(results.length>=limit){pageFull=true;return;}
     const encoded=JSON.stringify(row),cost=Math.max(encoded.length,Buffer.byteLength(encoded))+1;
-    if(responseCost+cost>90000 || results.length>=limit){pageFull=true;return;}
+    if(responseCost+cost>90000){pageFull=true;return;}
     responseCost+=cost;
     seen++;results.push(row);
-    if(results.length>=limit)pageFull=true;
   };
   const reader=directoryReader(signal);
   try{
@@ -435,15 +462,16 @@ export async function browse(path:string, query:string|undefined, contents:boole
         await checked(dir);
         for await (const entry of await opendir(dir,{bufferSize:128})) {
           signal.throwIfAborted();
-          if (++scanned>50000 || Date.now()>deadline) reject("Narrow the search to a subdirectory.");
+          if (++scanned>50000 || Date.now()>deadline) {truncated=true;return true;}
           try {
             const name=workspacePath(join(dir,entry.name));
             const p=file(name,true);
             const s=await checked(p);
             if ((recursive||maxDepth!==undefined) && depth+1<(maxDepth??Infinity) && s.isDirectory()) dirs.push({dir:p,depth:depth+1});
             if (!contents) {
-              if (!needle || name.toLowerCase().includes(needle)) add({path:name,folder:s.isDirectory(),bytes:Number(s.size)});
+              if (!needle || name.toLowerCase().includes(needle)) add({path:name,folder:s.isDirectory(),bytes:Number(s.size),modified:s.mtime.toISOString()});
             } else if (s.isFile() && needle) {
+              if(s.size>65536n && await hasNullPrefix(p,s,signal)){skipped++;continue;}
               const {b}=await bytes(p,0,maxEdit,true,s,signal);
               const lines=decode(b).split(/\r?\n/);
               for (let i=0;i<lines.length;i++) {
@@ -460,7 +488,7 @@ export async function browse(path:string, query:string|undefined, contents:boole
         skipped++;
         return false;
       });
-      if (more) return {results,next:seen,skipped,scanned,complete:false};
+      if (more) return {results,next:truncated&&seen===offset?null:seen,skipped,scanned,complete:false,...(truncated?{truncated:true,note:"Scan hit its limit before finishing. Narrow the path or use start_search for persistent large-tree searches."}:{})};
     }
     return {results,next:null,skipped,scanned,complete:true};
   }finally{reader.close();}
@@ -497,14 +525,27 @@ export async function digest(path:string,signal?:AbortSignal) {
     } finally {await h.close();}
   });
 }
+async function hasNullPrefix(p:string,expected:{dev:bigint;ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint},signal?:AbortSignal){
+  const h=await open(p,"r");
+  try{
+    signal?.throwIfAborted();
+    const now=await h.stat({bigint:true});
+    if(stampOf(now)!==stampOf(expected)||now.nlink!==1n||!now.isFile())reject("File changed or linked.");
+    const probe=Buffer.alloc(8192);
+    const {bytesRead}=await h.read(probe,0,probe.length,0);
+    return probe.subarray(0,bytesRead).includes(0);
+  }finally{await h.close();}
+}
 export async function putBinary(path:string,data:Buffer,expected?:string,signal?:AbortSignal) {
   const p=file(path);
   if(data.length>maxEdit) reject("File exceeds editing limit.");
   return guard([dirname(p)],async()=>{
     signal?.throwIfAborted();
+    let originalStamp:string|undefined;
     if(expected) {
-      const {b}=await bytes(p,0,maxEdit,true);
+      const {b,stamp}=await bytes(p,0,maxEdit,true);
       if(sha(b)!==expected) reject("File changed. Read it again.");
+      originalStamp=stamp;
     } else if(!(await missing(p))) reject("Destination exists. Supply current SHA-256 to replace.");
     const temp=join(dirname(p),".private-pc-"+randomUUID());
     const h=await open(temp,"wx");
@@ -512,8 +553,7 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
       try {await h.writeFile(data);await h.sync();} finally {await h.close();}
       signal?.throwIfAborted();
       if(expected) {
-        const {b}=await bytes(p,0,maxEdit,true);
-        if(sha(b)!==expected) reject("File changed during edit.");
+        if(stampOf(await checked(p))!==originalStamp) reject("File changed during edit.");
         signal?.throwIfAborted();
         await rename(temp,p);
       } else await link(temp,p);
@@ -564,10 +604,9 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
 export async function removeRegular(path:string,expected:string,signal?:AbortSignal) {
   const p=file(path);
   return guard([dirname(p)],async()=>{
-    const {b}=await bytes(p,0,maxEdit,true);
+    const {b,stamp}=await bytes(p,0,maxEdit,true);
     if(sha(b)!==expected) reject("File changed.");
-    const {b:current}=await bytes(p,0,maxEdit,true);
-    if(sha(current)!==expected)reject("File changed before deletion.");
+    if(stampOf(await checked(p))!==stamp)reject("File changed before deletion.");
     signal?.throwIfAborted();
     await unlink(p);
     return {removed:path};
@@ -586,18 +625,21 @@ export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSi
     destinations.add(target);
   }
   const completed:object[]=[];
-  for(const [index,item] of items.entries()){
-    signal.throwIfAborted();
-    try{
-      const result=move?await organize(item.path,item.destination,signal):await copyRegular(item.path,item.destination,signal);
-      completed.push({index,...result});
-    }catch(e){
+  const mover=move&&items.length>1?batchMover(signal):undefined;
+  try{
+    for(const [index,item] of items.entries()){
       signal.throwIfAborted();
-      return {status:"partial_or_failed",completed,failedIndex:index,error:fileError(e),unattempted:items.length-index-1,
-        note:"Check the failed destination before retrying. Completed items are retained."};
+      try{
+        const result=move?await organize(item.path,item.destination,signal,mover?.move):await copyRegular(item.path,item.destination,signal);
+        completed.push({index,...result});
+      }catch(e){
+        signal.throwIfAborted();
+        return {status:"partial_or_failed",completed,failedIndex:index,error:fileError(e),unattempted:items.length-index-1,
+          note:"Check the failed destination before retrying. Completed items are retained."};
+      }
     }
-  }
-  return {status:"completed",completed};
+    return {status:"completed",completed};
+  }finally{mover?.close();}
 }
 export type ScanStats={scanned:number;skipped:number;oversize:number;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
 type NativeRow={line:number;column:number};
@@ -729,6 +771,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
         if(!onMatch({path:item.path,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
       }catch(e){if(signal.aborted)throw e;stats.skipped++;}
     }
+    if(result.rows.length>=maxMatches)stats.regexTruncated=(stats.regexTruncated??0)+1;
     return true;
   }
   const reader=directoryReader(signal);
@@ -777,6 +820,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             if(found&&!onMatch({path:name,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
             if(contents && st.isFile() && included) {
               if(st.size>BigInt(fileCap)){stats.oversize++;continue;}
+              if(st.size>65536n && await hasNullPrefix(p,st,signal)){stats.skipped++;continue;}
               const {b}=await bytes(p,0,fileCap,true,st,signal);
               stats.filesRead=(stats.filesRead??0)+1;
               stats.bytesRead=(stats.bytesRead??0)+b.length;

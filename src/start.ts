@@ -124,7 +124,7 @@ async function main() {
     if (config) delete config.env.CONTROL_PLANE_API_KEY;
     const closing = bridge.stop();
     if (client?.pid && client.exitCode === null && client.signalCode === null) {
-      const exited = once(client, "exit");
+      const exited = once(client, "exit", { signal: AbortSignal.timeout(5000) });
       kill();
       await exited.catch(() => {});
     }
