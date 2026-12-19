@@ -99,6 +99,15 @@ export function consoleMessage(event:string, description?:string):string|undefin
   if(!tool) {
     const message=description ?? event;
     if(event==="tunnel.ready") return "✅ "+message;
+    if(event.startsWith("tunnel.upstream_status | ")){
+      const status=/\bstatus=([45][0-9]{2})\b/.exec(event)?.[1];
+      if(status==="429") return "⚠️ Upstream tunnel returned HTTP 429 (rate limited); tunnel client will retry.";
+      if(status==="401"||status==="403") return "⚠️ Upstream tunnel returned HTTP "+status+" (authentication rejected); check runtime key and tunnel association.";
+      return "⚠️ Upstream tunnel returned HTTP "+(status??"error")+"; check service status.";
+    }
+    if(event.startsWith("tunnel.poll_error | ")) return "⚠️ Tunnel polling error reported by tunnel client; retrying.";
+    if(event.startsWith("tunnel.mcp_error | ")) return "⚠️ Tunnel MCP error reported by tunnel client.";
+    if(event.startsWith("tunnel.connect_error | ")) return "⚠️ Tunnel connection error reported by tunnel client; retrying.";
     if(/^(?:tunnel\.(?:restart_limit|integrity_failed|stop_timeout)|doctor\.failed|request\.failed)(?:\s|$)/.test(event))
       return "⚠️ "+message;
     return message;

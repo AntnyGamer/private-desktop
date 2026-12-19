@@ -1,4 +1,4 @@
-import { openSync, writeSync, closeSync, mkdtempSync } from "node:fs";
+import { openSync, writeSync, closeSync, mkdtempSync, readdirSync, lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { supervise } from "./supervisor.ts";
@@ -29,6 +29,34 @@ async function main() {
   const credentials = local ? { id: testId, key: "offline-placeholder" } : await readCredentials();
   const runtime = fileURLToPath(new URL("../.runtime/", import.meta.url));
   const session = mkdtempSync(join(runtime, local ? "local-" : "session-"));
+  // Keep runtime logs bounded without touching the active session or reparse points.
+  try {
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const old = readdirSync(runtime, { withFileTypes: true })
+      .filter(d => d.isDirectory() && /^(?:session|local)-/.test(d.name))
+      .map(d => {
+        const full = join(runtime, d.name);
+        if (full === session) return undefined;
+        try {
+          const st = lstatSync(full);
+          if (st.isSymbolicLink()) return undefined;
+          let mtime = st.mtimeMs;
+          // On NTFS, appending to events.log may not update its parent directory's mtime.
+          try {
+            const logSt = lstatSync(join(full, "events.log"));
+            if (!logSt.isSymbolicLink()) mtime = Math.max(mtime, logSt.mtimeMs);
+          } catch {}
+          return { full, mtime };
+        } catch { return undefined; }
+      })
+      .filter((x): x is { full: string; mtime: number } => x !== undefined)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const item of old.slice(30)) {
+      if (item.mtime < cutoff) {
+        try { rmSync(item.full, { recursive: true, force: true }); } catch {}
+      }
+    }
+  } catch {}
   const auditFile = join(session, "events.log");
   const fd = openSync(auditFile, "wx", 0o600);
   let count = 0;
@@ -114,7 +142,7 @@ async function main() {
     // authorized session ends, to permit bounded tunnel-client restarts.
     const ok=await supervise({
       verify:checkExecutable,
-      launch:attempt=>client=runClient(config!,join(session,"health-"+attempt+".url")),
+      launch:attempt=>client=runClient(config!,join(session,"health-"+attempt+".url"),audit),
       ready:(attempt,signal)=>ready(join(session,"health-"+attempt+".url"),signal),
       signal:controller.signal,audit
     });

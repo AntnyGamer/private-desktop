@@ -27,7 +27,12 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox connectOnOpen = new CheckBox(), autoDelete = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), showKey = new CheckBox();
+    private readonly Panel statusDot = new Panel();
+    private readonly Panel noticeBar = new Panel();
+    private Color statusDotColor = Color.FromArgb(123, 138, 156);
+    private string latestLog = "";
+    private readonly List<Label> wrappingLabels = new List<Label>();
     private readonly DataGridView devices = new DataGridView();
     private string originalDevices;
     private bool devicesEdited;
@@ -36,7 +41,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
     private readonly Label profileState = new Label(), startupState = new Label();
     private readonly TabControl tabs = new TabControl();
-    private readonly Button connect, disconnect, refresh, startup, saveProfile, saveReconnect, saveSettings, saveAdvanced;
+    private readonly Button connect, disconnect, refresh, startup, viewLog, saveProfile, saveReconnect, saveSettings, saveAdvanced;
     private readonly List<Button> actionButtons = new List<Button>();
     private const int NormalPoll = 12000, ConnectingPoll = 1000;
     private readonly Timer timer = new Timer { Interval = NormalPoll };
@@ -189,11 +194,13 @@ internal sealed class PrivateDesktopManager : Form
         b.Click += delegate { if (!busy) click(); };
         actionButtons.Add(b); return b;
     }
-    private static Label LabelOf(string text, bool bold = false)
+    private static Label LabelOf(string text, bool bold = false, List<Label> track = null)
     {
-        return new Label { Text = text, AutoSize = true, ForeColor = bold ? Ink : Muted,
+        var label = new Label { Text = text, AutoSize = true, ForeColor = bold ? Ink : Muted,
             Font = new Font("Segoe UI", bold ? 10.5f : 9.5f, bold ? FontStyle.Bold : FontStyle.Regular),
             Margin = new Padding(0, 3, 0, 6), MaximumSize = new Size(690, 0) };
+        if (track != null) track.Add(label);
+        return label;
     }
     private static FlowLayoutPanel Row(params Control[] children)
     {
@@ -203,7 +210,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
-        var page = new TabPage(title) { BackColor = Color.White, Padding = new Padding(18), AutoScroll = true };
+        var page = new TabPage(title) { BackColor = Color.White, Padding = new Padding(16), AutoScroll = true };
         var table = new TableLayoutPanel { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
@@ -214,7 +221,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Field(TableLayoutPanel table, string label, Control control)
     {
-        Add(table, LabelOf(label, true)); control.Margin = new Padding(0, 0, 0, 12); Add(table, control);
+        Add(table, LabelOf(label, true)); control.Margin = new Padding(0, 0, 0, 8); Add(table, control);
     }
     private static void LineBox(TextBox box)
     {
@@ -243,7 +250,7 @@ internal sealed class PrivateDesktopManager : Form
     {
         Text = "Private Desktop"; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10); ForeColor = Ink; BackColor = Background;
-        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(800, 700); MinimumSize = new Size(720, 560);
+        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(820, 760); MinimumSize = new Size(720, 560);
         StartPosition = FormStartPosition.CenterScreen;
         var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 86, ColumnCount = 2, RowCount = 2, Padding = new Padding(22, 12, 22, 10), BackColor = Background };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -252,12 +259,28 @@ internal sealed class PrivateDesktopManager : Form
         header.Controls.Add(title, 0, 0); header.Controls.Add(version, 1, 0);
         header.Controls.Add(LabelOf("Manage access to this PC through your private ChatGPT tunnel."), 0, 1);
         header.SetColumnSpan(header.GetControlFromPosition(0, 1), 2);
-        notice.Dock = DockStyle.Bottom; notice.Height = 38; notice.Padding = new Padding(16, 8, 8, 2); notice.ForeColor = Muted;
+        noticeBar.Dock = DockStyle.Bottom; noticeBar.AutoSize = true; noticeBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        noticeBar.MinimumSize = new Size(0, 40); noticeBar.Padding = new Padding(22, 9, 22, 10); noticeBar.BackColor = Background;
+        noticeBar.Paint += delegate(object sender, PaintEventArgs pe) {
+            using (var pen = new Pen(Color.FromArgb(220, 226, 232))) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
+        };
+        notice.AutoSize = true; notice.ForeColor = Muted; notice.Dock = DockStyle.Fill; notice.MaximumSize = new Size(740, 0);
+        noticeBar.Controls.Add(notice);
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
         var connection = Page(tabs, "Connection");
-        SetLabel(state, "Loading connection…", 17); Add(connection, state);
+        SetLabel(state, "Loading connection…", 17);
+        statusDot.Size = new Size(12, 12); statusDot.Margin = new Padding(0, 11, 9, 0); statusDot.BackColor = Color.White;
+        statusDot.AccessibleName = "Connection indicator";
+        statusDot.Paint += delegate(object sender, PaintEventArgs pe) {
+            pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var color = SystemInformation.HighContrast ? SystemColors.WindowText : statusDotColor;
+            using (var brush = new SolidBrush(color)) pe.Graphics.FillEllipse(brush, 1, 1, statusDot.Width - 2, statusDot.Height - 2);
+        };
+        var stateRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = new Padding(0, 0, 0, 2) };
+        stateRow.Controls.Add(statusDot); stateRow.Controls.Add(state);
+        Add(connection, stateRow);
         detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0);
-        detail.Margin = new Padding(3, 2, 3, 12); Add(connection, detail);
+        detail.Margin = new Padding(21, 2, 3, 12); wrappingLabels.Add(detail); Add(connection, detail);
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -286,12 +309,16 @@ internal sealed class PrivateDesktopManager : Form
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(connection, "Tunnel ID", tunnel);
         Field(connection, "New API key", key);
-        Add(connection, LabelOf("Leave blank to keep your saved key. Windows encrypts it for your account."));
+        showKey.Text = "Show API key while typing"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 0, 18, 2);
+        showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
+        Add(connection, showKey);
+        Add(connection, LabelOf("Leave blank to keep your saved key. Windows encrypts it for your account.", false, wrappingLabels));
         mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Routine — ordinary authorized actions", "Review — individual approvals"});
         mode.SelectedIndex = 1; Field(connection, "Approval mode", mode);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
-        Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
+        viewLog = ButtonOf("View log", OpenLatestLog);
+        Add(connection, Row(saveReconnect, saveProfile, viewLog, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
 
         var general = Page(tabs, "Settings");
         Add(general, LabelOf("Save settings at any time. Changes apply on the next connection."));
@@ -329,6 +356,15 @@ internal sealed class PrivateDesktopManager : Form
         Add(peers, LabelOf("Use an existing SSH alias and the Private Desktop folder on each PC. Start the peer launcher on that PC before connecting."));
         devices.Height = 270;
         devices.BackgroundColor = Color.White;
+        devices.BorderStyle = BorderStyle.FixedSingle;
+        devices.GridColor = Color.FromArgb(220, 226, 232);
+        devices.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(246, 248, 251);
+        devices.EnableHeadersVisualStyles = false;
+        devices.ColumnHeadersDefaultCellStyle.BackColor = Background;
+        devices.ColumnHeadersDefaultCellStyle.ForeColor = Ink;
+        devices.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
         devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         devices.AllowUserToResizeRows = false;
         devices.RowHeadersWidth = 36;
@@ -337,29 +373,67 @@ internal sealed class PrivateDesktopManager : Form
         devices.Columns.Add("host","SSH alias");
         devices.Columns.Add("install","Remote installation folder");
         devices.Columns["install"].FillWeight=200;
-        devices.CellValueChanged += delegate { if(!updating)devicesEdited=true; };
-        devices.UserDeletedRow += delegate { if(!updating)devicesEdited=true; };
+        devices.CurrentCellDirtyStateChanged += delegate { if(!updating && devices.IsCurrentCellDirty){ devicesEdited=true; UpdateTabTitles(); } };
+        devices.CellValueChanged += delegate { if(!updating){ devicesEdited=true; UpdateTabTitles(); } };
+        devices.UserDeletedRow += delegate { if(!updating){ devicesEdited=true; UpdateTabTitles(); } };
         Add(peers,devices);
-        Add(peers,LabelOf(@"Type in the blank row to add a PC. Select a row and press Delete to remove it. Never enter passwords or keys."));
+        Add(peers,LabelOf(@"Type in the blank row to add a PC. Select a row and press Delete to remove it. Never enter passwords or keys.", false, wrappingLabels));
         Add(peers,Row(ButtonOf("Save devices",async()=>await EditDevices(true),true),
             ButtonOf("Reload",async()=>await EditDevices(false))));
         tabs.SelectedIndexChanged += async delegate {
             if (tabs.SelectedTab == peers.Parent && originalDevices == null && !busy && !string.IsNullOrEmpty(root))
                 await EditDevices(false);
         };
-        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating) dirty = true; };
-        foreach (CheckBox b in new[]{writable, review, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating) dirty = true; };
-        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating) dirty = true; };
-        Controls.Add(tabs); Controls.Add(notice); Controls.Add(header);
+        foreach (TextBox b in new[]{tunnel, key}) b.TextChanged += delegate { if(!updating) UpdateTabTitles(); };
+        mode.SelectedIndexChanged += delegate { if(!updating) UpdateTabTitles(); };
+        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        foreach (CheckBox b in new[]{writable, review, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        Controls.Add(tabs); Controls.Add(noticeBar); Controls.Add(header);
+        KeyPreview = true;
+        KeyDown += async delegate(object sender, KeyEventArgs e) {
+            if (e.KeyCode == Keys.F5 && !busy && !refreshing) {
+                e.Handled = true;
+                if (string.IsNullOrEmpty(root)) await Initialize(false);
+                else await RefreshStatus(false);
+            }
+        };
+        Resize += delegate { UpdateWrapWidths(); };
+        UpdateWrapWidths();
         timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
         Shown += async delegate { await Initialize(true); };
         FormClosing += delegate(object sender, FormClosingEventArgs args) {
             if (busy) { args.Cancel = true; return; }
             if (HasEdits() && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
-            revision++; key.Clear(); timer.Stop();
+            revision++; key.Clear(); showKey.Checked = false; timer.Stop();
         };
         FormClosed += delegate { timer.Dispose(); };
         UpdateButtons();
+    }
+    private void UpdateWrapWidths() {
+        int max = Math.Max(420, ClientSize.Width - 76);
+        notice.MaximumSize = new Size(Math.Max(420, ClientSize.Width - 48), 0);
+        foreach (var label in wrappingLabels) label.MaximumSize = new Size(max, 0);
+    }
+    private void UpdateTabTitles() {
+        if (tabs.TabPages.Count < 4) return;
+        tabs.TabPages[0].Text = ProfileEdited() ? "Connection •" : "Connection";
+        tabs.TabPages[1].Text = dirty ? "Settings •" : "Settings";
+        tabs.TabPages[2].Text = dirty ? "Advanced •" : "Advanced";
+        tabs.TabPages[3].Text = devicesEdited ? "Devices •" : "Devices";
+    }
+    private void OpenLatestLog() {
+        try {
+            if (string.IsNullOrEmpty(root) || string.IsNullOrEmpty(latestLog)) { ShowError("No session log is available yet."); return; }
+            string runtimeDir = Path.GetFullPath(Path.Combine(root, ".runtime")) + Path.DirectorySeparatorChar;
+            string full = Path.GetFullPath(latestLog);
+            if (!full.StartsWith(runtimeDir, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Path.GetFileName(full), "events.log", StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(full) || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) {
+                ShowError("Session log unavailable."); return;
+            }
+            Process.Start(new ProcessStartInfo("notepad.exe", "\"" + full + "\"") { UseShellExecute = false });
+        } catch { ShowError("Could not open the session log."); }
     }
     private bool ProfileEdited() {
         return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text != savedTunnel || mode.SelectedIndex != savedMode));
@@ -409,15 +483,23 @@ internal sealed class PrivateDesktopManager : Form
         running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); valid = Flag(data,"valid");
         connectOnOpen.Checked = Flag(data,"autoConnect");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
-        state.ForeColor = Flag(data,"ready") ? Color.FromArgb(22,112,75) : Flag(data,"failed") ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
+        bool isReady = Flag(data,"ready"), isFailed = Flag(data,"failed");
+        statusDotColor = isReady ? Color.FromArgb(22,112,75) : isFailed ? Color.FromArgb(165,45,45) : running ? Accent : Color.FromArgb(123,138,156);
+        state.ForeColor = isReady ? Color.FromArgb(22,112,75) : isFailed ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
+        statusDot.Invalidate();
+        latestLog = TextValue(data,"latestLog");
         version.Text = "Version " + TextValue(data,"version");
         profileState.Text = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
         startupState.Text = autoStart ? "  •  Connects at Windows sign-in" : "  •  Windows startup off";
         if (loadProfile) {
-            savedTunnel = tunnel.Text = TextValue(data,"tunnel");
-            savedMode = mode.SelectedIndex = TextValue(data,"mode") == "routine" ? 0 : 1;
+            updating = true;
+            try {
+                savedTunnel = tunnel.Text = TextValue(data,"tunnel");
+                savedMode = mode.SelectedIndex = TextValue(data,"mode") == "routine" ? 0 : 1;
+            } finally { updating = false; }
         }
         if (reload) LoadSettings(TextValue(data,"settings"));
+        UpdateTabTitles();
     }
     private void EndWait()
     {
@@ -460,6 +542,7 @@ internal sealed class PrivateDesktopManager : Form
         bool idle = ready && !connecting.IsRunning && !running;
         connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
         startup.Enabled = ready && (autoStart || valid); startup.Text = autoStart ? "Disable Windows startup" : "Enable Windows startup"; startup.AccessibleName = startup.Text;
+        viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
         saveProfile.Enabled = idle; saveReconnect.Enabled = idle || (ready && managed && !connecting.IsRunning);
         saveSettings.Enabled = saveAdvanced.Enabled = ready && settings != null;
         tabs.Enabled = !busy;
@@ -514,6 +597,7 @@ internal sealed class PrivateDesktopManager : Form
             // Retry the status check only, never the operation that started it.
             statusUnavailable = true;
             if (connecting.Elapsed.TotalSeconds >= 60) EndWait();
+            statusDotColor = Color.FromArgb(165, 45, 45); statusDot.Invalidate();
             state.Text = "Status unavailable"; state.ForeColor = Ink;
             detail.Text = connecting.IsRunning ? "Checking again shortly. The connection may still be starting."
                 : "Status will refresh automatically. You can also choose Refresh.";
@@ -552,7 +636,7 @@ internal sealed class PrivateDesktopManager : Form
         if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits ordinary authorized file reads and edits without repeated approval. Sensitive operations require review in ChatGPT. Continue?")) return;
         var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 0 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
-        key.Clear(); await Execute(r,false);
+        key.Clear(); showKey.Checked = false; UpdateTabTitles(); await Execute(r,false);
     }
     private async Task ReloadSettings()
     {
@@ -588,7 +672,7 @@ internal sealed class PrivateDesktopManager : Form
             devices.Rows.Clear();
             foreach(var item in records)
                 devices.Rows.Add(item["id"],item["name"],item["host"],item["install"]);
-            originalDevices=raw; devicesEdited=false;
+            originalDevices=raw; devicesEdited=false; UpdateTabTitles();
             notice.ForeColor=Muted;
             notice.Text=save?"Devices saved. Changes apply on the next device call.":"";
         }catch(Exception ex){ShowError(ex.Message);}
@@ -604,7 +688,7 @@ internal sealed class PrivateDesktopManager : Form
             if (split < 1 || split == line.Length-1 || aliases.ContainsKey(line.Substring(0,split).Trim())) { ShowError("Additional folders must have unique alias=path entries."); return; }
             aliases.Add(line.Substring(0,split).Trim(),line.Substring(split+1).Trim());
         }
-        c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.ToUpperInvariant()).Distinct().ToArray();
+        c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.TrimEnd('\\',':').ToUpperInvariant()).Distinct().ToArray();
         c["writable"] = writable.Checked; c["reviewOutput"] = review.Checked;
         c["autoDeleteVerifiedFiles"] = autoDelete.Checked;
         var approved = Lines(workspaceCommands);

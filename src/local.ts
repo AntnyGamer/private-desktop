@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,63 +37,152 @@ export function redact(value: string) {
     .replace(/((?:authorization|api[_-]?key|token|password|passwd|secret|cookie)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi,"$1[redacted]");
 }
 const options = { windowsHide: true, env, cwd: resolve(base) };
-// Each traversal owns a helper. Avoid a new process per directory without
-// passing raw filesystem paths to ripgrep or retaining a directory tree of locks.
-export function directoryReader(signal:AbortSignal) {
-  signal.throwIfAborted();
-  const child=spawn(helper,["guard-stream"],options);
-  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
-  child.stderr.resume();
-  child.stdin.on("error",()=>{});
-  child.on("error",()=>{});
-  return {
-    async use<T>(dir:string, operation:()=>Promise<T>){
-      signal.throwIfAborted();
-      if(/[\r\n\0]/.test(dir)||!child.stdin.writable)reject("Directory helper stopped. Restart the search.");
-      const cancel=()=>child.kill();
-      const timer=setTimeout(cancel,5000);
-      signal.addEventListener("abort",cancel,{once:true});
-      try{
-        child.stdin.write(dir+"\n");
-        const reply=await lines.next();
-        signal.throwIfAborted();
-        if(reply.done)reject("Directory helper stopped. Check the installation and retry.");
-        if(reply.value!=="ready")throw new DirectoryUnavailable();
-      }finally{
-        clearTimeout(timer);
-        signal.removeEventListener("abort",cancel);
-      }
-      return operation();
-    },
-    close(){child.stdin.end();}
-  };
+type GuardWorker = {
+  child: ChildProcessWithoutNullStreams;
+  lines: AsyncIterator<string>;
+  dead: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+};
+const idleGuards: GuardWorker[] = [];
+const maxIdleGuards = 4;
+const guardIdleMs = 60_000;
+let guardPoolGen = 0;
+function setGuardRef(worker: GuardWorker, active: boolean) {
+  const fn = active ? "ref" : "unref";
+  worker.child[fn]();
+  for (const stream of [worker.child.stdin, worker.child.stdout, worker.child.stderr]) {
+    (stream as { ref?: () => void; unref?: () => void })[fn]?.();
+  }
 }
-export async function guard<T>(paths: string[], operation: () => Promise<T>) {
-  const lock = spawn(helper, ["guard"], { ...options });
-  lock.stdin.on("error", () => {});
-  const ready = new Promise<void>((ok, fail) => {
-    lock.once("error", fail);
-    lock.once("exit", () => fail(new Refusal("Directory unavailable, linked, or could not be locked.")));
-    let notice="";
-    lock.stdout.on("data",chunk=>{
-      notice+=chunk.toString();
-      if(notice.includes("\n")){
-        if(notice.trim()==="ready")ok();
-        else fail(new Refusal("Directory guard returned an invalid response."));
-      }
-      if(notice.length>64){lock.kill();fail(new Refusal("Directory guard returned an oversized response."));}
-    });
-    lock.stderr.resume();
-  });
-  const timer = setTimeout(() => lock.kill(), 5000);
+function destroyGuard(worker: GuardWorker) {
+  worker.dead = true;
+  if (worker.timer) { clearTimeout(worker.timer); worker.timer = undefined; }
+  try { worker.child.stdin.end(); } catch {}
+  try { if (worker.child.exitCode === null && worker.child.signalCode === null) worker.child.kill(); } catch {}
+}
+function acquireGuard(): GuardWorker {
+  while (idleGuards.length) {
+    const worker = idleGuards.pop()!;
+    if (worker.timer) { clearTimeout(worker.timer); worker.timer = undefined; }
+    if (!worker.dead && worker.child.exitCode === null && worker.child.signalCode === null && worker.child.stdin.writable) {
+      setGuardRef(worker, true);
+      return worker;
+    }
+    destroyGuard(worker);
+  }
+  const child = spawn(helper, ["guard-stream"], options);
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  const worker: GuardWorker = { child, lines, dead: false };
+  child.stderr.resume();
+  child.stdin.on("error", () => { worker.dead = true; });
+  child.on("error", () => { worker.dead = true; });
+  child.once("exit", () => { worker.dead = true; });
+  return worker;
+}
+async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal, timeoutMs = 5000): Promise<string> {
+  signal?.throwIfAborted();
+  if (worker.dead || worker.child.exitCode !== null || worker.child.signalCode !== null || !worker.child.stdin.writable) {
+    worker.dead = true;
+    throw new Refusal("Directory helper stopped. Check the installation and retry.");
+  }
+  let timedOut = false;
+  const cancel = () => destroyGuard(worker);
+  const timer = setTimeout(() => { timedOut = true; cancel(); }, timeoutMs);
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
-    lock.stdin.write([...new Set(paths)].join("\n") + "\n\n");
-    await ready;
-    clearTimeout(timer);
-    return await operation();
+    worker.child.stdin.write(line + "\n");
+    const reply = await worker.lines.next();
+    signal?.throwIfAborted();
+    if (reply.done) {
+      worker.dead = true;
+      throw new Refusal(timedOut ? "Directory helper timed out. Check the path and retry." : "Directory helper stopped. Check the installation and retry.");
+    }
+    return reply.value;
   } finally {
     clearTimeout(timer);
-    lock.stdin.end();
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+async function releaseGuard(worker: GuardWorker) {
+  const gen = guardPoolGen;
+  if (worker.dead || idleGuards.length >= maxIdleGuards || worker.child.exitCode !== null || worker.child.signalCode !== null || !worker.child.stdin.writable) {
+    destroyGuard(worker);
+    return;
+  }
+  try {
+    const reply = await sendGuard(worker, "", undefined, 1500);
+    if (reply !== "released" || worker.dead || guardPoolGen !== gen || idleGuards.length >= maxIdleGuards) {
+      destroyGuard(worker);
+      return;
+    }
+  } catch {
+    destroyGuard(worker);
+    return;
+  }
+  worker.timer = setTimeout(() => {
+    const idx = idleGuards.indexOf(worker);
+    if (idx >= 0) idleGuards.splice(idx, 1);
+    destroyGuard(worker);
+  }, guardIdleMs);
+  worker.timer.unref();
+  setGuardRef(worker, false);
+  idleGuards.push(worker);
+}
+export function closeGuardPool() {
+  guardPoolGen++;
+  for (const worker of idleGuards.splice(0)) destroyGuard(worker);
+}
+// Reuse pooled guard helpers across directory steps without retaining a tree of
+// open handles or passing raw filesystem paths to ripgrep.
+export function directoryReader(signal: AbortSignal) {
+  signal.throwIfAborted();
+  let worker: GuardWorker | undefined;
+  let closed = false;
+  return {
+    async use<T>(dir: string, operation: () => Promise<T>) {
+      signal.throwIfAborted();
+      if (closed || !dir || /[\r\n\0|]/.test(dir)) reject("Directory helper stopped. Restart the search.");
+      if (!worker) worker = acquireGuard();
+      const current = worker;
+      const reply = await sendGuard(current, dir, signal).catch(error => {
+        destroyGuard(current);
+        if (worker === current) worker = undefined;
+        throw error;
+      });
+      if (reply !== "ready") throw new DirectoryUnavailable();
+      return operation();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const current = worker;
+      worker = undefined;
+      if (!current) return;
+      if (signal.aborted || current.dead) destroyGuard(current);
+      else void releaseGuard(current);
+    }
+  };
+}
+export async function guard<T>(paths: string[], operation: () => Promise<T>, signal?: AbortSignal) {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const p of paths) {
+    if (!p || /[\r\n\0|]/.test(p)) throw new DirectoryUnavailable();
+    const key = p.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); unique.push(p); }
+  }
+  if (!unique.length) throw new DirectoryUnavailable();
+  signal?.throwIfAborted();
+  const worker = acquireGuard();
+  let locked = false;
+  try {
+    const reply = await sendGuard(worker, unique.join("|"), signal);
+    if (reply !== "ready") throw new DirectoryUnavailable();
+    locked = true;
+    return await operation();
+  } finally {
+    if (!locked || worker.dead || signal?.aborted) destroyGuard(worker);
+    else await releaseGuard(worker);
   }
 }
 

@@ -428,34 +428,49 @@ def run(a):
                 book.save(out)
             finally:
                 book.close()
-    elif fmt == "image" and op == "read":
+    elif fmt == "image" and op in ("read", "preview"):
         from PIL import Image, ImageOps
         Image.MAX_IMAGE_PIXELS = 30_000_000
         import warnings
-        warnings.simplefilter("error", Image.DecompressionBombWarning)
-        with Image.open(src) as original:
-            frame = a.get("frame", 0)
-            frames = getattr(original, "n_frames", 1)
-            if not 0 <= frame < frames:
-                raise ValueError(f"Image frame {frame} out of range (image has {frames} frames).")
-            original.seek(frame)
-            return preview(ImageOps.exif_transpose(original), preview_format=a.get("preview_format", "jpeg"),
-                           max_dimension=a.get("max_dimension", 1200), sourceFormat=original.format,
-                           frame=frame, totalFrames=frames)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(src) as original:
+                frame = a.get("frame", 0)
+                frames = getattr(original, "n_frames", 1)
+                if not 0 <= frame < frames:
+                    raise ValueError(f"Image frame {frame} out of range (image has {frames} frames).")
+                original.seek(frame)
+                return preview(ImageOps.exif_transpose(original), preview_format=a.get("preview_format", "jpeg"),
+                               max_dimension=a.get("max_dimension", 1200), sourceFormat=original.format,
+                               frame=frame, totalFrames=frames)
     else:
         raise ValueError("Unsupported format")
     if not out.tell(): raise ValueError("Unsupported operation")
     if out.tell() > 64*1024*1024: raise ValueError("Output exceeds limit")
     return {"data":base64.b64encode(out.getvalue()).decode("ascii")}
 
-try:
-    request = json.load(sys.stdin)
-    print(json.dumps(run(request), ensure_ascii=True, allow_nan=False))
-except ValueError as err:
-    msg = str(err).strip()[:280]
-    safe = msg if msg and all(ord(c) >= 32 for c in msg) and "/" not in msg and "\\" not in msg else "Document operation failed; check format, range, size, dependencies and encryption."
-    print(json.dumps({"error": safe}, ensure_ascii=True))
-    sys.exit(1)
-except Exception:
-    print(json.dumps({"error":"Document operation failed; check format, range, size, dependencies and encryption."}))
-    sys.exit(1)
+def handle_request(raw):
+    try:
+        request = json.loads(raw)
+        return True, json.dumps(run(request), ensure_ascii=True, allow_nan=False)
+    except ValueError as err:
+        msg = str(err).strip()[:280]
+        safe = msg if msg and all(ord(c) >= 32 for c in msg) and "/" not in msg and "\\" not in msg else "Document operation failed; check format, range, size, dependencies and encryption."
+        return False, json.dumps({"error": safe}, ensure_ascii=True)
+    except Exception:
+        return False, json.dumps({"error": "Document operation failed; check format, range, size, dependencies and encryption."})
+
+if "--serve" in sys.argv[1:]:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        _ok, payload = handle_request(line)
+        sys.stdout.write(payload + "\n")
+        sys.stdout.flush()
+else:
+    ok, payload = handle_request(sys.stdin.read())
+    print(payload)
+    if not ok:
+        sys.exit(1)

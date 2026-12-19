@@ -1,4 +1,4 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {EventEmitter,once} from "node:events";
 import { promisify } from "node:util";
 import { readFile, writeFile, rename, unlink, lstat, statfs } from "node:fs/promises";
@@ -9,7 +9,155 @@ import { base, env, policy, reject, file, Refusal } from "./local.ts";
 import { binary, putBinary, scanMatches, type ScanStats } from "./files.ts";
 
 const cap=policy.editMiB*1024*1024;
+const maxResponseBytes=Math.ceil(cap*4/3)+512000;
 const python=join(base,".runtime","formats-env","Scripts","python.exe");
+const formatWorkerScript=join(base,"src","formats.py");
+const maxIdleFormatWorkers=2;
+const formatIdleMs=120_000;
+const formatRecycleCalls=200;
+const formatRecyclePayloadBytes=8*1024*1024;
+type FormatWorker={
+  child:ChildProcessWithoutNullStreams;
+  dead:boolean;
+  calls:number;
+  buffer:Buffer;
+  timer?:ReturnType<typeof setTimeout>;
+};
+const idleFormatWorkers:FormatWorker[]=[];
+let formatPoolGen=0;
+function setFormatRef(worker:FormatWorker,active:boolean){
+  const fn=active?"ref":"unref";
+  worker.child[fn]();
+  for(const stream of [worker.child.stdin,worker.child.stdout,worker.child.stderr]){
+    (stream as {ref?:()=>void;unref?:()=>void})[fn]?.();
+  }
+}
+function destroyFormatWorker(worker:FormatWorker){
+  worker.dead=true;
+  if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
+  try{worker.child.stdin.end();}catch{}
+  try{if(worker.child.exitCode===null&&worker.child.signalCode===null)worker.child.kill();}catch{}
+}
+function acquireFormatWorker():FormatWorker{
+  while(idleFormatWorkers.length){
+    const worker=idleFormatWorkers.pop()!;
+    if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
+    if(!worker.dead&&worker.child.exitCode===null&&worker.child.signalCode===null&&worker.child.stdin.writable){
+      setFormatRef(worker,true);
+      return worker;
+    }
+    destroyFormatWorker(worker);
+  }
+  const child=spawn(python,["-I",formatWorkerScript,"--serve"],{cwd:base,env,windowsHide:true});
+  const worker:FormatWorker={child,dead:false,calls:0,buffer:Buffer.alloc(0)};
+  child.stderr.resume();
+  child.stdin.on("error",()=>{worker.dead=true;});
+  child.on("error",()=>{worker.dead=true;});
+  child.once("exit",()=>{worker.dead=true;});
+  return worker;
+}
+function releaseFormatWorker(worker:FormatWorker,recycle:boolean){
+  if(recycle||worker.dead||worker.calls>=formatRecycleCalls||idleFormatWorkers.length>=maxIdleFormatWorkers||worker.child.exitCode!==null||worker.child.signalCode!==null||!worker.child.stdin.writable||worker.buffer.length>0){
+    destroyFormatWorker(worker);
+    return;
+  }
+  worker.timer=setTimeout(()=>{
+    const idx=idleFormatWorkers.indexOf(worker);
+    if(idx>=0)idleFormatWorkers.splice(idx,1);
+    destroyFormatWorker(worker);
+  },formatIdleMs);
+  worker.timer.unref();
+  setFormatRef(worker,false);
+  idleFormatWorkers.push(worker);
+}
+export function closeFormatWorkers(){
+  formatPoolGen++;
+  for(const worker of idleFormatWorkers.splice(0))destroyFormatWorker(worker);
+}
+async function runFormatWorker(payload:object,signal:AbortSignal){
+  signal.throwIfAborted();
+  const encoded=JSON.stringify(payload);
+  const timeout=AbortSignal.timeout(45000);
+  const combined=AbortSignal.any([signal,timeout]);
+  const gen=formatPoolGen;
+  const worker=acquireFormatWorker();
+  let recycle=encoded.length>formatRecyclePayloadBytes;
+  let failed=false;
+  try{
+    const value=await new Promise<any>((resolve,rejectPromise)=>{
+      let settled=false;
+      const chunks:Buffer[]=[];
+      let bufferedBytes=0;
+      const done=(fn:()=>void)=>{
+        if(settled)return;
+        settled=true;
+        worker.child.stdout.off("data",onData);
+        worker.child.off("error",onError);
+        worker.child.off("close",onClose);
+        combined.removeEventListener("abort",onAbort);
+        fn();
+      };
+      const onError=(err:NodeJS.ErrnoException)=>{
+        worker.dead=true;
+        done(()=>rejectPromise(new Refusal(err.code==="ENOENT"?"Python formats environment is missing. Run Setup-Private-Desktop.ps1.":"Could not start the document worker.")));
+      };
+      const onClose=()=>{
+        worker.dead=true;
+        done(()=>rejectPromise(new Refusal(timeout.aborted?"Document processing timed out after 45 seconds.":"Document worker returned invalid output. Check dependencies and file integrity.")));
+      };
+      const onAbort=()=>{
+        destroyFormatWorker(worker);
+        done(()=>rejectPromise(timeout.aborted?new Refusal("Document processing timed out after 45 seconds."):signal.reason));
+      };
+      const onData=(chunk:Buffer)=>{
+        const nl=chunk.indexOf(10);
+        if(nl<0){
+          bufferedBytes+=chunk.length;
+          if(bufferedBytes>maxResponseBytes){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Document output exceeds the configured size limit.")));return;}
+          chunks.push(chunk);
+          return;
+        }
+        const lineLen=bufferedBytes+nl;
+        if(lineLen>maxResponseBytes){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Document output exceeds the configured size limit.")));return;}
+        chunks.push(chunk.subarray(0,nl));
+        const line=chunks.length===1?chunks[0]!:Buffer.concat(chunks,lineLen);
+        worker.buffer=chunk.subarray(nl+1);
+        if(line.length>formatRecyclePayloadBytes)recycle=true;
+        try{
+          const parsed=JSON.parse(line.toString("utf8"));
+          if(parsed?.error){
+            const msg=typeof parsed.error==="string"&&parsed.error.length<=300?parsed.error:"Document processing failed. Check format, range, size, dependencies and encryption.";
+            done(()=>rejectPromise(new Refusal(msg)));
+          }else done(()=>resolve(parsed));
+        }catch{
+          destroyFormatWorker(worker);
+          done(()=>rejectPromise(new Refusal("Document worker returned invalid output. Check dependencies and file integrity.")));
+        }
+      };
+      worker.child.stdout.on("data",onData);
+      worker.child.once("error",onError);
+      worker.child.once("close",onClose);
+      combined.addEventListener("abort",onAbort,{once:true});
+      if(combined.aborted){onAbort();return;}
+      if(!worker.child.stdin.writable){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Could not start the document worker.")));return;}
+      worker.calls++;
+      worker.child.stdin.write(encoded+"\n");
+    });
+    return value;
+  }catch(e){
+    failed=!(e instanceof Refusal)||worker.dead;
+    signal.throwIfAborted();
+    if(e instanceof Refusal)throw e;
+    reject("Document processing failed or exceeded limits. Check dependencies and file format.");
+  }finally{
+    releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted||formatPoolGen!==gen);
+  }
+}
+export async function downscaleImage(buffer:Buffer,signal:AbortSignal,maxDimension=1200){
+  const result=await runFormatWorker({format:"image",op:"preview",data:buffer.toString("base64"),preview_format:"jpeg",max_dimension:maxDimension},signal);
+  if(typeof result?.image!=="string"||result.image.length>120000)reject("Browser screenshot exceeds preview limit.");
+  return result as {image:string;width:number;height:number;previewWidth:number;previewHeight:number};
+}
 export class ImageResult {
   readonly metadata:object;
   readonly data:string;
@@ -31,36 +179,7 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
     sha=createHash("sha256").update(b).digest("hex");
     if(expected && expected!==sha) reject("File changed.");
   }
-  const timeout=AbortSignal.timeout(45000);
-  const result=await new Promise<any>((resolve,rejectPromise)=>{
-    const child=spawn(python,["-I",join(base,"src","formats.py")],
-      {cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,timeout])});
-    const chunks:Buffer[]=[];
-    let size=0,overflow=false;
-    child.stdout.on("data",(chunk:Buffer)=>{
-      size+=chunk.length;
-      if(size>Math.ceil(cap*4/3)+512000){overflow=true;child.kill();rejectPromise(new Refusal("Document output exceeds the configured size limit."));}
-      else chunks.push(chunk);
-    });
-    child.stderr.resume();
-    child.stdin.on("error",()=>{});
-    child.on("error",(err:NodeJS.ErrnoException)=>rejectPromise(new Refusal(err.code==="ENOENT"?"Python formats environment is missing. Run Setup-Private-Desktop.ps1.":"Could not start the document worker.")));
-    child.on("close",code=>{
-      if(overflow)return;
-      if(timeout.aborted){rejectPromise(new Refusal("Document processing timed out after 45 seconds."));return;}
-      try { const value=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if(code!==0 || value.error) {
-          const msg=typeof value?.error==="string"&&value.error.length<=300?value.error:"Document processing failed. Check format, range, size, dependencies and encryption.";
-          rejectPromise(new Refusal(msg));
-        } else resolve(value);
-      } catch{rejectPromise(new Refusal("Document worker returned invalid output. Check dependencies and file integrity."));}
-    });
-    child.stdin.end(JSON.stringify({...args,format,op,data}));
-  }).catch(e=>{
-    signal.throwIfAborted();
-    if(e instanceof Refusal)throw e;
-    reject("Document processing failed or exceeded limits. Check dependencies and file format.");
-  });
+  const result=await runFormatWorker({...args,format,op,data},signal);
   signal.throwIfAborted();
   if(op==="create" || op==="edit") {
     if(typeof result.data!=="string") reject("Missing document output.");

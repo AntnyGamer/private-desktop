@@ -60,7 +60,20 @@ class Helper {
                 if (sequential) {
                     foreach (var handle in held) handle.Dispose();
                     held.Clear();
-                    Console.WriteLine(HoldDirectory(line,held) ? "ready" : "unavailable");
+                    if (line.Length == 0) {
+                        Console.WriteLine("released");
+                        Console.Out.Flush();
+                        continue;
+                    }
+                    bool ok = true;
+                    foreach (string part in line.Split('|')) {
+                        if (part.Length == 0 || !HoldDirectory(part, held)) { ok = false; break; }
+                    }
+                    if (!ok) {
+                        foreach (var handle in held) handle.Dispose();
+                        held.Clear();
+                    }
+                    Console.WriteLine(ok ? "ready" : "unavailable");
                     Console.Out.Flush();
                     continue;
                 }

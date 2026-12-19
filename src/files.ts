@@ -154,7 +154,7 @@ export async function readLines(path:string,offset:number,limit:number,budget=90
     signal?.throwIfAborted();
     const stat=await checked(p);
     if(stat.size>BigInt(maxEdit))return largeLineRead(p,path,offset,limit,budget,signal);
-    const {b,n,stamp}=await bytes(p,0,maxEdit,true);
+    const {b,n,stamp}=await bytes(p,0,maxEdit,true,stat,signal);
     const text=decode(b);
     // Count lines without building an array of every line in a large file.
     let totalLines=0;
@@ -175,16 +175,19 @@ export async function readLines(path:string,offset:number,limit:number,budget=90
     if(start<totalLines && end===start)reject("A line exceeds the response budget. Read this file using byte pagination instead.");
     return {path,stamp,size:n,totalLines,startLine:start+1,lineCount:end-start,nextLine:end<totalLines?end:null,
       text:text.slice(first,pos),sha256:sha(b)};
-  });
+  },signal);
 }
-export async function info(path: string) {
+export async function info(path: string, includeSha256=false, signal?:AbortSignal) {
   const p = file(path,true);
-  return guard([p===root ? root : dirname(p)],()=>metadata(p,path));
+  return guard([p===root ? root : dirname(p)],()=>metadata(p,path,includeSha256,signal),signal);
 }
-async function metadata(p:string,path:string){
+async function metadata(p:string,path:string,includeSha256=false,signal?:AbortSignal){
     const s=await checked(p);
-    return { path, type:s.isDirectory() ? "directory" : "file", bytes:Number(s.size),
+    const base={ path, type:s.isDirectory() ? "directory" : "file", bytes:Number(s.size),
       modified:s.mtime.toISOString(), created:s.birthtime.toISOString(),stamp:stampOf(s) };
+    if(!includeSha256||!s.isFile())return base;
+    const {sha256}=await hashRegular(p,path,s,signal);
+    return {...base,sha256};
 }
 function fileError(e:unknown){
   if(e instanceof Refusal)return e.message;
@@ -196,7 +199,7 @@ function fileError(e:unknown){
   return messages[(e as NodeJS.ErrnoException)?.code??""]??"File operation failed. Check its path and permissions.";
 }
 // Group siblings under one lock, retain request order and bound read fan-out.
-export async function readBatch(paths:string[],signal:AbortSignal,partial:boolean,read?:{offset:number;length:number;stamp?:string}){
+export async function readBatch(paths:string[],signal:AbortSignal,partial:boolean,read?:{offset:number;length:number;stamp?:string},includeSha256=false){
   if(JSON.stringify(paths).length>60000)reject("Paths exceed the batch response budget. Split this request into smaller batches.");
   const entries=new Map<string,{p:string;path:string;i:number}[]>();
   const results:object[]=new Array(paths.length);
@@ -222,7 +225,7 @@ export async function readBatch(paths:string[],signal:AbortSignal,partial:boolea
             signal.throwIfAborted();
             const batch=group.slice(i,i+8);
             const pages=await Promise.allSettled(batch.map(({p,path})=>read?
-              readGuarded(p,path,read.offset,read.length,read.stamp):metadata(p,path)));
+              readGuarded(p,path,read.offset,read.length,read.stamp):metadata(p,path,includeSha256,signal)));
             for(const [j,page] of pages.entries()){
               const index=batch[j]!.i;
               if(page.status==="fulfilled")results[index]=page.value;
@@ -316,7 +319,7 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
       }
     } finally { await unlink(temp).catch(()=>{}); }
     return {path,bytes:data.length,sha256:sha(data)};
-  });
+  },signal);
 }
 type Mover=(p:string,to:string,directory:boolean,signal?:AbortSignal)=>Promise<void>;
 // Windows .NET Move without an overwrite flag fails atomically if a destination
@@ -428,7 +431,7 @@ export async function organize(path:string, destination?:string,signal?:AbortSig
     if (!(await missing(to))) reject("Destination exists.");
     await mover(p,to,s.isDirectory(),signal);
     return {moved:path,destination};
-  });
+  },signal);
 }
 
 function canSkipDirectory(error:unknown){
@@ -500,30 +503,31 @@ export async function binary(path:string, offset:number, length:number, whole=fa
   const p=file(path);
   return guard([dirname(p)],()=>bytes(p,offset,length,whole));
 }
+async function hashRegular(p:string,path:string,prior?:Awaited<ReturnType<typeof checked>>,signal?:AbortSignal){
+  const s=prior??await checked(p);
+  if(!s.isFile()) reject("Expected a regular file.");
+  const h=await open(p,"r");
+  try {
+    const now=await h.stat({bigint:true});
+    if(now.ino!==s.ino || now.dev!==s.dev || now.nlink!==1n) reject("File changed or linked.");
+    const hash=createHash("sha256");
+    const chunk=Buffer.alloc(65536);
+    while(true){
+      signal?.throwIfAborted();
+      const {bytesRead}=await h.read(chunk,0,chunk.length,null);
+      if(!bytesRead)break;
+      hash.update(chunk.subarray(0,bytesRead));
+    }
+    signal?.throwIfAborted();
+    const end=await h.stat({bigint:true});
+    if(end.size!==now.size || end.mtimeNs!==now.mtimeNs || end.ctimeNs!==now.ctimeNs || end.nlink!==1n) reject("File changed during hashing.");
+    return {path,bytes:Number(now.size),sha256:hash.digest("hex")};
+  } finally {await h.close();}
+}
 export async function digest(path:string,signal?:AbortSignal) {
   signal?.throwIfAborted();
   const p=file(path);
-  return guard([dirname(p)],async()=>{
-    const s=await checked(p);
-    if(!s.isFile()) reject("Expected a regular file.");
-    const h=await open(p,"r");
-    try {
-      const now=await h.stat({bigint:true});
-      if(now.ino!==s.ino || now.dev!==s.dev || now.nlink!==1n) reject("File changed or linked.");
-      const hash=createHash("sha256");
-      const chunk=Buffer.alloc(65536);
-      while(true){
-        signal?.throwIfAborted();
-        const {bytesRead}=await h.read(chunk,0,chunk.length,null);
-        if(!bytesRead)break;
-        hash.update(chunk.subarray(0,bytesRead));
-      }
-      signal?.throwIfAborted();
-      const end=await h.stat({bigint:true});
-      if(end.size!==now.size || end.mtimeNs!==now.mtimeNs || end.ctimeNs!==now.ctimeNs || end.nlink!==1n) reject("File changed during hashing.");
-      return {path,bytes:Number(now.size),sha256:hash.digest("hex")};
-    } finally {await h.close();}
-  });
+  return guard([dirname(p)],()=>hashRegular(p,path,undefined,signal),signal);
 }
 async function hasNullPrefix(p:string,expected:{dev:bigint;ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint},signal?:AbortSignal){
   const h=await open(p,"r");
@@ -559,7 +563,7 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
       } else await link(temp,p);
     } finally {await unlink(temp).catch(()=>{});}
     return {path,bytes:data.length,sha256:sha(data)};
-  });
+  },signal);
 }
 export async function copyRegular(path:string,destination:string,signal?:AbortSignal) {
   const source=file(path),target=file(destination);
@@ -599,7 +603,7 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
       await output?.close().catch(()=>{});
       try{await input.close();}finally{if(created)await unlink(temp).catch(()=>{});}
     }
-  });
+  },signal);
 }
 export async function removeRegular(path:string,expected:string,signal?:AbortSignal) {
   const p=file(path);
@@ -610,7 +614,7 @@ export async function removeRegular(path:string,expected:string,signal?:AbortSig
     signal?.throwIfAborted();
     await unlink(p);
     return {removed:path};
-  });
+  },signal);
 }
 export type Transfer={path:string;destination:string};
 export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSignal){
@@ -786,6 +790,44 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
         stats.directories=(stats.directories??0)+1;
         const depth=dir===initial?1:relative(initial,dir).split("\\").length+1;
         const descend=filters.depth===undefined||depth<filters.depth;
+        const contentQueue:{p:string;name:string}[]=[];
+        const drainContent=async()=>{
+          if(!contentQueue.length)return true;
+          const items=contentQueue.splice(0);
+          const loaded=await Promise.allSettled(items.map(async item=>{
+            const st=await checked(item.p);
+            if(!st.isFile())return undefined;
+            if(st.size>BigInt(fileCap))return {oversize:true as const};
+            if(st.size>65536n && await hasNullPrefix(item.p,st,signal))return {skipped:true as const};
+            const {b}=await bytes(item.p,0,fileCap,true,st,signal);
+            const text=decode(b);
+            return {name:item.name,b,text};
+          }));
+          for(const res of loaded){
+            signal.throwIfAborted();
+            if(res.status==="rejected"){stats.skipped++;continue;}
+            const value=res.value;
+            if(!value)continue;
+            if("oversize" in value){stats.oversize++;continue;}
+            if("skipped" in value){stats.skipped++;continue;}
+            stats.filesRead=(stats.filesRead??0)+1;
+            stats.bytesRead=(stats.bytesRead??0)+value.b.length;
+            if(!filters.regex){if(!await publish(value.name,value.text))return false;continue;}
+            if(!value.b.length)continue;
+            const f={name:value.name,data:value.b,text:value.text};
+            // BOMs, whole-file anchors and large inputs retain individual
+            // ripgrep semantics. Small ordinary files share an input batch.
+            if(isolated||value.text.startsWith("\ufeff")||value.b.length>maxBatch){
+              if(!await flush()||!await single(f))return false;
+            }else{
+              if(batch.length>=64||batchBytes+value.b.length+1>maxBatch){
+                if(!await flush())return false;
+              }
+              batch.push(f);batchBytes+=value.b.length+1;
+            }
+          }
+          return true;
+        };
         for await(const entry of await opendir(dir,{bufferSize:128})) {
           signal.throwIfAborted();
           // Slow disks should not collapse batching into one native process per file.
@@ -816,31 +858,20 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
               if((isolated||pendingNames.length>=512)&&!await flushNames())return false;
               continue;
             }
+            if(contents && !found && entry.isFile() && included){
+              contentQueue.push({p,name});
+              if(contentQueue.length>=8 && !await drainContent())return false;
+              continue;
+            }
             const st=await checked(p);
             if(found&&!onMatch({path:name,folder:st.isDirectory(),bytes:Number(st.size)}))return false;
             if(contents && st.isFile() && included) {
-              if(st.size>BigInt(fileCap)){stats.oversize++;continue;}
-              if(st.size>65536n && await hasNullPrefix(p,st,signal)){stats.skipped++;continue;}
-              const {b}=await bytes(p,0,fileCap,true,st,signal);
-              stats.filesRead=(stats.filesRead??0)+1;
-              stats.bytesRead=(stats.bytesRead??0)+b.length;
-              const text=decode(b);
-              if(!filters.regex){if(!await publish(name,text))return false;continue;}
-              if(!b.length)continue;
-              const f={name,data:b,text};
-              // BOMs, whole-file anchors and large inputs retain individual
-              // ripgrep semantics. Small ordinary files share an input batch.
-              if(isolated||text.startsWith("\ufeff")||b.length>maxBatch){
-                if(!await flush()||!await single(f))return false;
-              }else{
-                if(batch.length>=64||batchBytes+b.length+1>maxBatch){
-                  if(!await flush())return false;
-                }
-                batch.push(f);batchBytes+=b.length+1;
-              }
+              contentQueue.push({p,name});
+              if(contentQueue.length>=8 && !await drainContent())return false;
             }
           } catch(e) {if(signal.aborted) throw e;stats.skipped++;}
         }
+        if(!await drainContent())return false;
         return flushNames();
       }).catch(e=>{
         if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
