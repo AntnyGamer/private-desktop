@@ -39,7 +39,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
     private readonly TextBox workspaceCommands = new TextBox();
     private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
-    private readonly Label profileState = new Label(), startupState = new Label();
+    private readonly Label profileState = new Label();
     private readonly TabControl tabs = new TabControl();
     private readonly Button connect, disconnect, refresh, startup, viewLog, saveProfile, saveReconnect, saveSettings, saveAdvanced;
     private readonly List<Button> actionButtons = new List<Button>();
@@ -205,7 +205,7 @@ internal sealed class PrivateDesktopManager : Form
     private static FlowLayoutPanel Row(params Control[] children)
     {
         var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
-            FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 8), Dock = DockStyle.Fill };
+            FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 4), Dock = DockStyle.Fill };
         row.Controls.AddRange(children); return row;
     }
     private static TableLayoutPanel Page(TabControl tabs, string title)
@@ -221,7 +221,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Field(TableLayoutPanel table, string label, Control control)
     {
-        Add(table, LabelOf(label, true)); control.Margin = new Padding(0, 0, 0, 8); Add(table, control);
+        Add(table, LabelOf(label, true)); control.Margin = new Padding(0, 0, 0, 6); Add(table, control);
     }
     private static void LineBox(TextBox box)
     {
@@ -229,7 +229,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void MultiBox(TextBox box)
     {
-        LineBox(box); box.Multiline = true; box.ScrollBars = ScrollBars.Vertical; box.Height = 75; box.AcceptsReturn = true;
+        LineBox(box); box.Multiline = true; box.ScrollBars = ScrollBars.Vertical; box.Height = 64; box.AcceptsReturn = true;
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
@@ -261,9 +261,6 @@ internal sealed class PrivateDesktopManager : Form
         header.SetColumnSpan(header.GetControlFromPosition(0, 1), 2);
         noticeBar.Dock = DockStyle.Bottom; noticeBar.AutoSize = true; noticeBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         noticeBar.MinimumSize = new Size(0, 40); noticeBar.Padding = new Padding(22, 9, 22, 10); noticeBar.BackColor = Background;
-        noticeBar.Paint += delegate(object sender, PaintEventArgs pe) {
-            using (var pen = new Pen(Color.FromArgb(220, 226, 232))) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
-        };
         notice.AutoSize = true; notice.ForeColor = Muted; notice.Dock = DockStyle.Fill; notice.MaximumSize = new Size(740, 0);
         noticeBar.Controls.Add(notice);
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
@@ -302,10 +299,11 @@ internal sealed class PrivateDesktopManager : Form
             await Execute(request, false);
         };
         Add(connection, connectOnOpen);
-        profileState.AutoSize = startupState.AutoSize = true;
-        profileState.ForeColor = startupState.ForeColor = Muted;
-        profileState.Margin = startupState.Margin = new Padding(0, 3, 8, 6);
-        Add(connection, Row(profileState, startupState));
+        profileState.AutoSize = true;
+        profileState.ForeColor = Muted;
+        profileState.Margin = new Padding(0, 3, 0, 6);
+        wrappingLabels.Add(profileState);
+        Add(connection, profileState);
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(connection, "Tunnel ID", tunnel);
         Field(connection, "New API key", key);
@@ -489,8 +487,9 @@ internal sealed class PrivateDesktopManager : Form
         statusDot.Invalidate();
         latestLog = TextValue(data,"latestLog");
         version.Text = "Version " + TextValue(data,"version");
-        profileState.Text = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
-        startupState.Text = autoStart ? "  •  Connects at Windows sign-in" : "  •  Windows startup off";
+        string profileText = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
+        string startupText = autoStart ? "Connects at Windows sign-in" : "Windows startup off";
+        profileState.Text = profileText + "   \u2022   " + startupText;
         if (loadProfile) {
             updating = true;
             try {

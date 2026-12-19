@@ -4,7 +4,9 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome tabs. It does not use the Desktop Commander hosted service.
 
-## Version 1.9.1
+## Version 2.0.0
+
+Pooled persistent directory-guard and Python document workers, light-DOM batched `browser_snapshot` with high-DPI screenshot downscaling, parallel directory reads in content search, safe metadata-only upstream tunnel HTTP status logging (`429`/`401`/`403`/`5xx`), optional `include_sha256` on `file_info`, leaner tool schemas, and Windows manager UI polish (status indicator dot, wrapping footer notice, unsaved-tab indicators, `View log`, API key show/hide toggle, and `F5` refresh).
 
 ### Saving while connected
 
