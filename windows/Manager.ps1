@@ -1,4 +1,4 @@
-# Embedded local-only controller. Requests are supplied via stdin, not arguments.
+﻿# Embedded local-only controller. Requests are supplied via stdin, not arguments.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
@@ -160,6 +160,19 @@ function Status {
     $helpers = @(Remaining-Helpers)
     $remaining = $helpers.Count -gt 0
     $ready = $failed = $false
+    $latestLog = ''
+    try {
+        $newestSession = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        if ($newestSession) {
+            $candidateLog = Join-Path $newestSession.FullName 'events.log'
+            if ([IO.File]::Exists($candidateLog)) {
+                $logInfo = [IO.FileInfo]::new($candidateLog)
+                if (-not ($logInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $latestLog = $candidateLog }
+            }
+        }
+    } catch {}
     $valid = $saved -and $id -and $profileId -ceq $id
     $state = if ($taskRunning) { 'Connecting…' } elseif ($running) { 'Manual connection running' } elseif ($remaining) { 'Previous host still running' } else { 'Disconnected' }
     $detail = if ($taskRunning) { 'Waiting for the local tunnel.' }
@@ -181,15 +194,28 @@ function Status {
             if ($ready) {
                 $state = 'Tunnel ready'; $detail = 'You can close this window and stay connected.'
             } elseif ([IO.File]::Exists($log)) {
-                $events = Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue
+                $events = @(Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue)
                 $failed = [bool]($events -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
-                if ($failed) { $state = 'Connection interrupted'; $detail = 'Check the key, tunnel association and installation.' }
-                else { $detail = 'Waiting for the tunnel. If this continues, check your network and runtime key.' }
+                if ($failed) {
+                    $state = 'Connection interrupted'; $detail = 'Check the key, tunnel association and installation.'
+                } else {
+                    $upstream = $events | Where-Object { $_ -match '^[^ ]+ tunnel\.upstream_status \| status=([45][0-9]{2})\b' } | Select-Object -Last 1
+                    if ($upstream -and $upstream -match 'status=([45][0-9]{2})') {
+                        $code = $Matches[1]
+                        if ($code -eq '429') { $detail = 'OpenAI tunnel returned HTTP 429 (rate limited); retrying automatically.' }
+                        elseif ($code -in @('401','403')) { $detail = "OpenAI tunnel returned HTTP $code (authentication rejected); check your runtime key and tunnel association." }
+                        else { $detail = "OpenAI tunnel returned HTTP $code; retrying automatically." }
+                    } elseif ($events -match '^[^ ]+ tunnel\.(poll|connect|mcp)_error\b') {
+                        $detail = 'Tunnel client reported a temporary connection error; retrying. Choose View log for details.'
+                    } else {
+                        $detail = 'Waiting for the tunnel. If this continues, check your network and runtime key.'
+                    }
+                }
             }
         }
     }
     return @{
-        saved=$saved; valid=$valid; mode=$mode; tunnel=$id
+        saved=$saved; valid=$valid; mode=$mode; tunnel=$id; latestLog=$latestLog
         running=($running -or $taskRunning -or $remaining); managed=$taskRunning
         ready=$ready; failed=$failed; started=$script:started; autoConnect=(Get-AutoConnect)
         startup=($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1)
