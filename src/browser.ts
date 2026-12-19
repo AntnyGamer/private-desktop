@@ -10,7 +10,7 @@ import {homedir} from "node:os";
 import {env,reject,Refusal,redact} from "./local.ts";
 import {ImageResult} from "./extras.ts";
 
-const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=switch],[contenteditable=true]";
+const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=switch],[contenteditable]:not([contenteditable=false])";
 const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
 const ranges=new BlockList();
 for(const [network,bits] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const)ranges.addSubnet(network,bits,"ipv4");
@@ -140,7 +140,7 @@ function describe(el:HTMLElement|SVGElement){
   const blocked=credential||["password","file","hidden"].includes(type);
   return {tag,type,role,label,disabled,blocked,destination,fingerprint,
     ...(checked!==undefined?{checked}:{}),...(selected!==undefined?{selected}:{}),...(expanded!==undefined?{expanded}:{}),
-    editable:!blocked&&!disabled&&!readOnly&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||el.getAttribute("contenteditable")==="true")};
+    editable:!blocked&&!disabled&&!readOnly&&((tag==="input"&&["","text","search","email","url","tel","number"].includes(type))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable))};
 }
 type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
@@ -189,15 +189,18 @@ function nativeAttachFailure(engine:NativeEngine,error:unknown){
   const inspect=engine+"://inspect/#remote-debugging";
   const enable=" Open "+inspect+" in the existing browser, enable Allow remote debugging for this browser instance (if already enabled, turn it off and back on), and retry. Accept the browser's own permission prompt when shown.";
   let detail:string,message:string;
+  const nestedCodes=error instanceof AggregateError?error.errors.map(e=>String((e as {code?:unknown}|null)?.code??"")):[];
+  const isRefused=os==="ECONNREFUSED"||nestedCodes.includes("ECONNREFUSED")||/\bECONNREFUSED\b|connection refused/i.test(raw);
+  const isTimeout=error instanceof errors.TimeoutError||os==="ETIMEDOUT"||nestedCodes.includes("ETIMEDOUT")||/timed out|timeout.*exceeded/i.test(raw);
   if(/DevToolsActivePort file not found|no default user data directory/i.test(raw)){
     detail="native_debugging_not_enabled";message="The browser has not published a native debugging endpoint."+enable;
   }else if(/invalid DevToolsActivePort/i.test(raw)){
     detail="native_debugging_marker_invalid";message="The browser's native debugging endpoint is invalid."+enable;
-  }else if(os==="ECONNREFUSED"||/\bECONNREFUSED\b|connection refused/i.test(raw)){
+  }else if(isRefused){
     detail="native_debugging_endpoint_inactive";message="The existing browser's saved debugging endpoint is not listening."+enable;
   }else if(/permission (?:was )?denied|access (?:was )?denied|declined|rejected by (?:the )?user|(?:HTTP|response)[: ]+?(?:status )?403/i.test(raw)){
     detail="native_browser_permission_denied";message="The browser refused the debugging connection. Approve its own permission prompt if you want to connect."+enable;
-  }else if(error instanceof errors.TimeoutError||os==="ETIMEDOUT"||/timed out|timeout.*exceeded/i.test(raw)){
+  }else if(isTimeout){
     detail="native_attach_timeout";message="The native browser connection timed out. Check the browser's permission prompt."+enable;
   }else if(/\bECONNRESET\b|socket hang up|websocket.*closed|browser.*closed/i.test(raw)){
     detail="native_browser_disconnected";message="The browser disconnected before attachment completed."+enable;

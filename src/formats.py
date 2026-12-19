@@ -54,7 +54,7 @@ def spreadsheet_range(value, max_col, max_row):
     from openpyxl.utils.cell import range_boundaries
     left, top, right, bottom = range_boundaries(value)
     if None in (left, top, right, bottom) or not (1 <= left <= right <= max_col and 1 <= top <= bottom <= max_row) or (right-left+1)*(bottom-top+1)>10000:
-        raise ValueError("Range exceeds limits")
+        raise ValueError("Invalid cell range or range exceeds sheet or 10,000-cell limits.")
     return left, top, right, bottom
 
 def pdf_markup(text):
@@ -379,8 +379,11 @@ def run(a):
                     val=sheet.cell_value(y,x)
                     if kind==xlrd.XL_CELL_BOOLEAN: return bool(val)
                     if kind==xlrd.XL_CELL_DATE:
-                        dt=xlrd.xldate_as_datetime(val, book.datemode)
-                        return dt.date().isoformat() if (dt.hour,dt.minute,dt.second,dt.microsecond)==(0,0,0,0) else dt.isoformat()
+                        try:
+                            dt=xlrd.xldate_as_datetime(val, book.datemode)
+                            return dt.date().isoformat() if (dt.hour,dt.minute,dt.second,dt.microsecond)==(0,0,0,0) else dt.isoformat()
+                        except Exception:
+                            return val
                     if kind==xlrd.XL_CELL_ERROR: return xlrd.error_text_from_code.get(val, f"#ERR{val}")
                     return val
                 return {"sheets":names, "sheet":sheet.name, "totalRows":sheet.nrows, "totalColumns":sheet.ncols, "rows":[
