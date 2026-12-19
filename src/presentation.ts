@@ -101,9 +101,11 @@ export function consoleMessage(event:string, description?:string):string|undefin
     if(event==="tunnel.ready") return "✅ "+message;
     if(event.startsWith("tunnel.upstream_status | ")){
       const status=/\bstatus=([45][0-9]{2})\b/.exec(event)?.[1];
-      if(status==="429") return "⚠️ Upstream tunnel returned HTTP 429 (rate limited); tunnel client will retry.";
-      if(status==="401"||status==="403") return "⚠️ Upstream tunnel returned HTTP "+status+" (authentication rejected); check runtime key and tunnel association.";
-      return "⚠️ Upstream tunnel returned HTTP "+(status??"error")+"; check service status.";
+      const area=/\barea=(poll|response|mcp|health|connect)\b/.exec(event)?.[1];
+      const suffix=area?" ("+area+")":"";
+      if(status==="429") return "⚠️ Upstream tunnel returned HTTP 429"+suffix+" (rate limited); tunnel client will retry.";
+      if(status==="401"||status==="403") return "⚠️ Upstream tunnel returned HTTP "+status+suffix+" (authentication rejected); check runtime key and tunnel association.";
+      return "⚠️ Upstream tunnel returned HTTP "+(status??"error")+suffix+"; check service status.";
     }
     if(event.startsWith("tunnel.poll_error | ")) return "⚠️ Tunnel polling error reported by tunnel client; retrying.";
     if(event.startsWith("tunnel.mcp_error | ")) return "⚠️ Tunnel MCP error reported by tunnel client.";

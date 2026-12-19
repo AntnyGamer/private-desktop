@@ -27,7 +27,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), showKey = new CheckBox();
+    private readonly CheckBox connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), showKey = new CheckBox();
     private readonly Panel statusDot = new Panel();
     private readonly Panel noticeBar = new Panel();
     private Color statusDotColor = Color.FromArgb(123, 138, 156);
@@ -240,7 +240,7 @@ internal sealed class PrivateDesktopManager : Form
         var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, RowCount = 0, Margin = new Padding(0, 0, 14, 0) };
         Add(t, LabelOf(text)); Add(t, box); return t;
     }
-    private static void Check(CheckBox box, string text) { box.Text = text; box.AutoSize = true; box.Margin = new Padding(0, 3, 18, 7); }
+    private static void Check(CheckBox box, string text) { box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.Margin = new Padding(0, 3, 18, 5); }
     private static void SetLabel(Label label, string text, int size)
     {
         label.Text = text; label.AutoSize = true; label.Font = new Font("Segoe UI", size, FontStyle.Bold); label.ForeColor = Ink;
@@ -250,7 +250,7 @@ internal sealed class PrivateDesktopManager : Form
     {
         Text = "Private Desktop"; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10); ForeColor = Ink; BackColor = Background;
-        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(820, 760); MinimumSize = new Size(720, 560);
+        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(820, 790); MinimumSize = new Size(720, 560);
         StartPosition = FormStartPosition.CenterScreen;
         var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 86, ColumnCount = 2, RowCount = 2, Padding = new Padding(22, 12, 22, 10), BackColor = Background };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -333,6 +333,9 @@ internal sealed class PrivateDesktopManager : Form
         Check(autoDelete, "Allow verified file deletions without asking (Routine mode)");
         Add(general, Row(autoDelete));
         Add(general, LabelOf("Permanently deletes one file with a matching SHA-256. No Recycle Bin. Folders and protected paths stay blocked."));
+        Check(autoPreview, "Auto-allow image/PDF previews (Routine)");
+        Check(autoBrowser, "Auto-allow browser clicks/fills (Routine)");
+        Add(general, Row(autoPreview, autoBrowser));
         Check(ps, "PowerShell"); Check(cmd, "CMD"); Check(ssh, "SSH"); Add(general, LabelOf("Allowed shells", true)); Add(general, Row(ps, cmd, ssh));
         Limit(minutes, 1, 30000); Limit(sessions, 1, 64); Limit(output, 16, 65536); Limit(edit, 1, 64);
         Add(general, LabelOf("Resource limits", true)); Add(general, Row(LimitField("Session minutes", minutes), LimitField("Terminal sessions", sessions), LimitField("Output KiB", output), LimitField("Edit MiB", edit)));
@@ -385,7 +388,7 @@ internal sealed class PrivateDesktopManager : Form
         foreach (TextBox b in new[]{tunnel, key}) b.TextChanged += delegate { if(!updating) UpdateTabTitles(); };
         mode.SelectedIndexChanged += delegate { if(!updating) UpdateTabTitles(); };
         foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
-        foreach (CheckBox b in new[]{writable, review, autoDelete, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        foreach (CheckBox b in new[]{writable, review, autoDelete, autoPreview, autoBrowser, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
         foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
         Controls.Add(tabs); Controls.Add(noticeBar); Controls.Add(header);
         KeyPreview = true;
@@ -465,6 +468,8 @@ internal sealed class PrivateDesktopManager : Form
             workspace.Text = TextValue(cfg,"root"); drives.Text = string.Join(", ", Values(cfg,"ordinaryDrives"));
             writable.Checked = Flag(cfg,"writable"); review.Checked = Flag(cfg,"reviewOutput");
             autoDelete.Checked = Flag(cfg,"autoDeleteVerifiedFiles");
+            autoPreview.Checked = Flag(cfg,"autoPreviewAuthorizedFiles");
+            autoBrowser.Checked = Flag(cfg,"autoBrowserActions");
             string[] shells = Values(cfg,"shells");
             ps.Checked = shells.Contains("powershell"); cmd.Checked = shells.Contains("cmd"); ssh.Checked = shells.Contains("ssh");
             SetLimit(minutes,cfg,"sessionMinutes"); SetLimit(sessions,cfg,"maxSessions"); SetLimit(output,cfg,"outputKiB"); SetLimit(edit,cfg,"editMiB");
@@ -690,6 +695,8 @@ internal sealed class PrivateDesktopManager : Form
         c["root"] = workspace.Text.Trim(); c["ordinaryDrives"] = drives.Text.Split(new[]{',',' ',';'},StringSplitOptions.RemoveEmptyEntries).Select(s=>s.TrimEnd('\\',':').ToUpperInvariant()).Distinct().ToArray();
         c["writable"] = writable.Checked; c["reviewOutput"] = review.Checked;
         c["autoDeleteVerifiedFiles"] = autoDelete.Checked;
+        c["autoPreviewAuthorizedFiles"] = autoPreview.Checked;
+        c["autoBrowserActions"] = autoBrowser.Checked;
         var approved = Lines(workspaceCommands);
         if (approved.Length > 32 || approved.Any(line => line.Length > 1024 ||
             !(line.StartsWith("cmd ",StringComparison.Ordinal) || line.StartsWith("powershell ",StringComparison.Ordinal)))) {
@@ -706,6 +713,10 @@ internal sealed class PrivateDesktopManager : Form
         string warning = "";
         if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
             warning += "Anyone with access to this connection can permanently delete individual writable files without review in Routine mode. Hash matching checks file contents, not intent.\n\n";
+        if (autoPreview.Checked && !Flag(settings,"autoPreviewAuthorizedFiles"))
+            warning += "Image and PDF page previews from authorized ordinary folders will be shared with ChatGPT without asking in Routine mode.\n\n";
+        if (autoBrowser.Checked && !Flag(settings,"autoBrowserActions"))
+            warning += "After you approve a browser session for an HTTPS site, ordinary non-credential clicks and fills on that exact site will run without asking in Routine mode.\n\n";
         if (!Confirm(warning + "Save these settings for the next connection?")) return;
         var r = Request("saveSettings"); r["settings"] = c; r["original"] = original;
         r["validator"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("settings-policy.ts")));
