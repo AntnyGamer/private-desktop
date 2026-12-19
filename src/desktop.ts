@@ -22,7 +22,7 @@ const limit=z.int().min(1).max(150).default(50);
 const directoryLimit=z.int().min(1).max(500).default(100);
 const session=uuid.describe("Session ID.");
 const wait_ms=z.int().min(0).max(60000).default(1500).describe("Max wait ms.");
-const share_text_output=z.boolean().optional().describe("Combine approval for launch/input and output text (ROUTINE default); false reviews output separately.");
+const share_text_output=z.boolean().optional().describe("Combine approval for launch/input and output text (default); false reviews output separately.");
 const wait_for=z.enum(["output","exit","prompt","idle"]).default("output").describe("Wait target (idle/prompt are hints).");
 const terminalPage={
   wait_ms,wait_for,
@@ -60,10 +60,12 @@ function documentArgs(a:z.output<z.ZodObject<typeof docPagination>>){
   return {offset:document_offset,limit:document_limit,...rest};
 }
 
+// Strictly read-only local metadata/help/status tools that expose no file contents, commands, network, or credentials.
+export const readOnlyMetaTools=new Set(["who_am_i","get_config","get_capabilities","get_usage_stats","get_recent_tool_calls","list_remote_tool_calls","get_local_help","list_devices","list_sessions","list_searches","browser_list"]);
 // Routine tools never authorize a general shell. The two narrow local command checks run separately.
 export const routineTools=new Set(["file_info","read_files","read_file","read_file_lines","read_file_sections","read_multiple_files","get_file_info","hash_file","list_directory","search_files","start_search","get_more_search_results","list_searches","stop_search","write_file","edit_block","edit_blocks","edit_files","create_directory","move_file","copy_file","read_document","read_docx_xml","write_docx","edit_docx","write_pdf","read_spreadsheet","write_spreadsheet","edit_spreadsheet","list_sessions","stop_process","force_terminate","resize_terminal","list_processes","process_info","list_devices","system_info","list_local_drives","browser_list","browser_close","browser_snapshot","browser_scroll","browser_navigate","who_am_i","get_config","get_capabilities","get_usage_stats","get_recent_tool_calls","list_remote_tool_calls","get_local_help"]);
 export function needsReview(name:string,trusted:boolean,routine:boolean,alwaysReview:boolean,external:boolean) {
-  return alwaysReview || (!trusted && !(routine && !external && routineTools.has(name)));
+  return alwaysReview || (!trusted && !(!external && readOnlyMetaTools.has(name)) && !(routine && !external && routineTools.has(name)));
 }
 const reviewedResults=new Set(["start_process","send_input","interact_with_process","read_process_output","write_binary","delete_file","edit_legacy_spreadsheet","edit_macro_spreadsheet","kill_process"]);
 export function recoverWithoutReview(tool:string,status:string,includeResult:boolean,hasCachedResult:boolean){
@@ -81,6 +83,7 @@ export function needsOutputReview(a:{
   if(a.outputGrant&&["start_process","send_input","interact_with_process","read_process_output"].includes(a.name))return false;
   if(a.name==="read_url")return !a.publicFetchCombined;
   if(a.name==="device_status")return !a.peerStatusCombined;
+  if(a.name==="read_process_output"&&a.terminalStatusOnly)return false;
   if(a.name==="read_process_output"&&a.routine)return !a.terminalStatusOnly;
   return a.reviewOutput||a.sharedSession||a.combined;
 }
@@ -148,13 +151,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           let recoverSession:string|undefined,openedBrowser:string|undefined;
           const combinedStart=name==="start_process" && args.shell!=="ssh";
           const combinedInput=["send_input","interact_with_process"].includes(name)&&sessions.isLocal(args.session);
-          const combined=(combinedStart||combinedInput)&&(args.share_text_output===true||(routine&&args.share_text_output!==false))&&!trusted;
+          const combined=(combinedStart||combinedInput)&&args.share_text_output!==false&&!trusted;
           // In ROUTINE, review exact output of read-only preview tools instead of asking twice.
           const outputOnly=routine && (name==="read_process_output"||["read_image","render_pdf_page","read_binary","browser_screenshot"].includes(name));
           const recoveryEntry=name==="get_tool_result"?activity.find(x=>x.id===args.id):undefined;
           const reviewLookup=recoveryEntry?.reviewed;
-          const statusOnly=reviewLookup||routine && name==="get_tool_result" && (!args.include_result||
-            (!!recoveryEntry&&recoverWithoutReview(recoveryEntry.tool,recoveryEntry.status,args.include_result,results.has(args.id))));
+          const statusOnly=reviewLookup||name==="get_tool_result" && (!args.include_result||
+            (routine&&!!recoveryEntry&&recoverWithoutReview(recoveryEntry.tool,recoveryEntry.status,args.include_result,results.has(args.id))));
           const publicFetchCombined=!trusted&&name==="read_url"&&args.share_text_output!==false;
           const peerStatusCombined=!trusted&&name==="device_status"&&args.share_text_output!==false;
           const previewCombined=!trusted&&!routine&&["read_image","render_pdf_page","read_file","browser_screenshot"].includes(name);
@@ -262,7 +265,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 event("approval.not_required","phase=request | scope=authorized_preview");
               }else if(autoBrowser){
                 event("approval.not_required","phase=request | scope=authorized_browser_action");
-              }else if(routine&&localStatus){
+              }else if(localStatus){
                 event("approval.not_required","phase=request | scope=local_status");
               }else if(saved){
                 totals.savedCommandRuns++;
@@ -323,7 +326,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               const screenshotGrant=!!image&&routine&&name==="browser_screenshot"&&browsers.canShareScreenshot(args.browser);
               // The terminal result has a fixed schema. Empty output carries only
               // owned-session metadata, not command text or new process output.
-              const terminalStatusOnly=routine&&name==="read_process_output"&&!!data&&typeof data==="object"&&"output" in data&&data.output==="";
+              const terminalStatusOnly=name==="read_process_output"&&!!data&&typeof data==="object"&&"output" in data&&data.output==="";
               if(!localStatus&&!autoPreview&&needsOutputReview({name,trusted,external,reviewOutput:policy.reviewOutput,combined,sharedSession,outputGrant,publicFetchCombined,peerStatusCombined,previewGrant:previewCombined&&decision==="allow",image:!!image,screenshotGrant,terminalStatusOnly,routine})){
                 output={text,image};
                 // Never include protected bytes in the component metadata.
