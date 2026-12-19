@@ -2,11 +2,11 @@ import pkg from "../package.json" with { type: "json" };
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Audit } from "./probe.ts";
-import { policy, redact, Refusal, ApprovalFailure, reject, root, authorizedFolders } from "./local.ts";
+import { policy, redact, Refusal, ApprovalFailure, reject, root, authorizedFolders, closeGuardPool } from "./local.ts";
 import { readBatch, makeTree, transferBatch, browse, readText, readLines, editFiles, info, organize, change, binary, digest, putBinary, copyRegular, removeRegular } from "./files.ts";
-import {routineDiagnostic,savedWorkspaceCommand,Reviews,reviewMs,reviewUI,type Decision} from "./terminal-review.ts";
+import {routineDiagnostic,savedWorkspaceCommand,Reviews,reviewMs,reviewUI,uuid,type Decision} from "./terminal-review.ts";
 import { Sessions, processes } from "./sessions.ts";
-import { Searches, formatOp, pdfSource, ImageResult, systemInfo, localDriveInfo, processInfo, killReviewedProcess, setLocalLimit } from "./extras.ts";
+import { Searches, formatOp, pdfSource, ImageResult, systemInfo, localDriveInfo, processInfo, killReviewedProcess, setLocalLimit, closeFormatWorkers } from "./extras.ts";
 import { randomUUID } from "node:crypto";
 import {verifyRipgrep} from "./regex.ts";
 import {extname} from "node:path";
@@ -20,7 +20,7 @@ const path=z.string().min(1).max(8192).describe("Authorized path (. for root).")
 const offset=z.int().min(0).default(0);
 const limit=z.int().min(1).max(150).default(50);
 const directoryLimit=z.int().min(1).max(500).default(100);
-const session=z.string().uuid().describe("Session ID.");
+const session=uuid.describe("Session ID.");
 const wait_ms=z.int().min(0).max(60000).default(1500).describe("Max wait ms.");
 const share_text_output=z.boolean().optional().describe("Combine approval for launch/input and output text (ROUTINE default); false reviews output separately.");
 const wait_for=z.enum(["output","exit","prompt","idle"]).default("output").describe("Wait target (idle/prompt are hints).");
@@ -364,9 +364,9 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         return await Promise.race([run,cancelled.promise]);
       } finally {signal.removeEventListener("abort",abort);}
     }
-    tool("file_info","Inspect up to 64 authorized paths. Return timestamps, size and change stamps.",{
-      paths:z.array(path).min(1).max(64),continue_on_error:z.boolean().default(false)
-    },true,(a,s)=>readBatch(a.paths,s,a.continue_on_error));
+    tool("file_info","Inspect up to 64 authorized paths. Return timestamps, size and change stamps (optionally SHA-256 for regular files).",{
+      paths:z.array(path).min(1).max(64),include_sha256:z.boolean().default(false),continue_on_error:z.boolean().default(false)
+    },true,(a,s)=>readBatch(a.paths,s,a.continue_on_error,undefined,a.include_sha256));
     tool("read_files","Read up to 32 UTF-8 files, sharing a byte budget. Use next per file. A negative byte offset reads the tail. Use known_stamp on a single file to skip unchanged data.",{
       paths:z.array(path).min(1).max(32),byte_offset:z.int().default(0),bytes:z.int().min(8).max(96000).default(12000),
       known_stamp:z.string().optional(),continue_on_error:z.boolean().default(false)
@@ -432,7 +432,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       (a,s)=>sessions.stopAndWait(a.session,s));
 
     const shaRequired=z.string().regex(/^[0-9a-f]{64}$/);
-    const search=z.string().uuid();
+    const search=uuid;
     tool("read_file","Read text with byte pagination, PDF, DOCX, spreadsheets or image previews by extension. Images require local output consent.",{
       path,format:readableFormat,...imageOptions,byte_offset:z.int().default(0),bytes:z.int().min(8).max(48000).default(12000),
       ...docPagination,sheet:z.string().optional(),range:z.string().default("A1:J20")
@@ -494,7 +494,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       options:z.strictObject({landscape:z.boolean().default(false),margin_points:z.number().min(24).max(100).default(54),font_size:z.number().min(8).max(20).default(11),page_numbers:z.boolean().default(false),title:z.string().max(250).optional()}).optional(),
       page_operations:z.array(z.discriminatedUnion("type",[
         z.strictObject({type:z.literal("delete"),page_indexes:z.array(z.int().min(0).max(9999)).min(1).max(100)}),
-        z.strictObject({type:z.literal("rotate"),page_indexes:z.array(z.int().min(0).max(9999)).min(1).max(100),degrees:z.union([z.literal(90),z.literal(180),z.literal(270)])}),
+        z.strictObject({type:z.literal("rotate"),page_indexes:z.array(z.int().min(0).max(9999)).min(1).max(100),degrees:z.literal([90,180,270])}),
         z.strictObject({type:z.literal("insert"),page_index:z.int().min(0).max(10000),text:z.string().max(40000)}),
         z.strictObject({type:z.literal("insert_pdf"),page_index:z.int().min(0).max(10000),source_path:path,source_sha256:shaRequired,source_pages:z.array(z.int().min(0).max(9999)).min(1).max(1000).optional()})
       ])).min(1).max(20).optional()
@@ -587,16 +587,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     });
     tool("get_recent_tool_calls","Return bounded session metadata, excluding arguments and outputs.",{limit:z.int().min(1).max(100).default(20)},true,async a=>activity.slice(-a.limit));
     tool("list_remote_tool_calls","Page recent session tool-call metadata.",{offset,limit},true,async a=>({calls:activity.slice(a.offset,a.offset+a.limit),total:activity.length}));
-    tool("get_tool_result","Recover a call by original id without replaying it. If review_device_call is unavailable, use this tool with the original callId as id to show Run once, Share once or Deny in ChatGPT. Do not poll an unanswered review. Approved results are available without another prompt. Sensitive deliveries expire in five minutes, ordinary results in thirty minutes, or earlier at capacity. Set include_result=false for status only.",{id:z.string().uuid(),include_result:z.boolean().default(true)},true,async a=>{
+    tool("get_tool_result","Recover a call by original id without replaying it. If review_device_call is unavailable, use this tool with the original callId as id to show Run once, Share once or Deny in ChatGPT. Do not poll an unanswered review. Approved results are available without another prompt. Sensitive deliveries expire in five minutes, ordinary results in thirty minutes, or earlier at capacity. Set include_result=false for status only.",{id:uuid,include_result:z.boolean().default(true)},true,async a=>{
       const entry=activity.find(x=>x.id===a.id)??reject("Unknown or expired call.");
       pruneResults();const cached=results.get(a.id)??deliveries.get(a.id);
       return { ...entry, result:a.include_result&&cached?JSON.parse(cached.text):undefined, resultAvailable:!!cached,expiresAt:cached?new Date(cached.expires).toISOString():undefined };
     },false,true);
     tool("read_url","Fetch explicitly requested public HTTPS text from the PC, with ChatGPT approval. Combines approval of the fetch and text sharing unless share_text_output=false. Private/loopback addresses, credentials, proxies, and unsupported response types are refused.",{url:z.string().url().max(2048),bytes:z.int().min(1).max(24000).default(12000),share_text_output:z.boolean().default(true)},true,
       (a,s)=>publicUrl(a.url,a.bytes,s),true,true);
-    const browser=z.string().uuid();
+    const browser=uuid;
     const browserUrl=z.string().url().max(2048);
-    const browserTarget={browser,snapshot:z.string().uuid(),ref:z.string().uuid(),page_url:browserUrl,label:z.string().max(160)};
+    const browserTarget={browser,snapshot:uuid,ref:uuid,page_url:browserUrl,label:z.string().max(160)};
     tool("browser_open","Open an isolated Edge session on an approved public HTTPS origin (20 min). Use manual_sign_in for local auth before browser_resume. Does not touch existing profiles or cookies.",{url:browserUrl,additional_origins:z.array(browserUrl).max(8).default([]),headless:z.boolean().default(false),manual_sign_in:z.boolean().default(false).describe("Visible window; blocks access until browser_resume approval."),share_screenshots:z.boolean().default(true).describe("ROUTINE: include screenshot sharing for this session.")},false,(a,s)=>browsers.open(a.url,a.additional_origins,a.headless,s,routine&&a.share_screenshots,a.manual_sign_in),false,true);
     tool("browser_attach","Attach to one existing signed-in Edge/Chrome tab without an extension. Requires native remote debugging enabled in edge:// or chrome://inspect/#remote-debugging and browser consent. Omit query and fragment.",{engine:z.enum(["edge","chrome"]).default("edge"),url:browserUrl,match:z.enum(["address","origin"]).default("address").describe("origin requires bare HTTPS origin and one matching tab."),share_screenshots:z.boolean().default(false).describe("ROUTINE: include screenshot sharing for this tab.")},false,(a,s)=>browsers.attach(a.engine,a.url,s,a.match,routine&&a.share_screenshots),false,true);
     tool("browser_resume","After the user signs in locally, request explicit ChatGPT approval to resume page inspection and approved interactions on that session. Never submit credentials or read authentication tokens.",{browser},false,async(a,s)=>browsers.resume(a.browser,s),false,true);
@@ -636,5 +636,5 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     },false,true);
     return m;
   }
-  return {directory:root,server,close:async()=>{shutdown.abort();await reviews.close();searches.close();sessions.close();await browsers.shutdown();clearInterval(cleanup);results.clear();deliveries.clear();resultBytes=0;}};
+  return {directory:root,server,close:async()=>{shutdown.abort();await reviews.close();searches.close();sessions.close();await browsers.shutdown();closeFormatWorkers();closeGuardPool();clearInterval(cleanup);results.clear();deliveries.clear();resultBytes=0;}};
 }

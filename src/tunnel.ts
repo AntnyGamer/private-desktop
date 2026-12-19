@@ -59,10 +59,89 @@ export function doctor(config: Options, stop?: AbortSignal) {
   }), 20_000, "Tunnel doctor");
 }
 
-export function runClient(config: Options, healthFile: string) {
-  return spawn(config.exe, ["run", ...config.args, "--health.url-file", healthFile], {
-    env: config.env, stdio: "ignore", windowsHide: true
+// Emit only fixed event names and HTTP status codes from tunnel-client JSON logs.
+// Never log raw messages, URLs, headers, tunnel IDs, keys, or response bodies.
+export function createTunnelLogParser(emit: (event: string) => void) {
+  const maxLineBytes = 8192;
+  const lastByKey = new Map<string, number>();
+  let windowStart = Date.now();
+  let windowCount = 0;
+  function emitSafe(key: string, event: string) {
+    const now = Date.now();
+    if (now - windowStart >= 60_000) { windowStart = now; windowCount = 0; }
+    if (windowCount >= 30) return;
+    const prev = lastByKey.get(key) ?? 0;
+    if (now - prev < 15_000) return;
+    lastByKey.set(key, now);
+    if (lastByKey.size > 64) {
+      const oldest = lastByKey.keys().next().value;
+      if (oldest !== undefined) lastByKey.delete(oldest);
+    }
+    windowCount++;
+    try { emit(event); } catch {}
+  }
+  function inspect(line: string) {
+    if (!line || line[0] !== "{") return;
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      obj = parsed as Record<string, unknown>;
+    } catch { return; }
+    const level = typeof obj.level === "string" ? obj.level.toLowerCase() : "";
+    if (!["warn", "warning", "error", "fatal", "dpanic", "panic"].includes(level)) return;
+    const rawStatus = obj.status_code ?? obj.statusCode ?? obj.http_status ?? obj.status;
+    let status = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+      ? rawStatus : undefined;
+    const text = [obj.msg, obj.message, obj.error, obj.err, obj.component].filter(v => typeof v === "string").join(" ").slice(0, 1024);
+    if (status === undefined) {
+      const match = /\b(?:status(?:[_\s-]*code)?[\s:=]+|HTTP\/?[0-9.]*\s+|returned\s+)([45][0-9]{2})\b/i.exec(text);
+      if (match) status = Number(match[1]);
+    }
+    if (status !== undefined) {
+      const category = status === 429 ? "rate_limited" : status === 401 || status === 403 ? "auth_failed" : status >= 500 ? "upstream_error" : "http_error";
+      emitSafe("status:" + status, "tunnel.upstream_status | status=" + status + " | category=" + category);
+      return;
+    }
+    if (/\bpoll\b/i.test(text)) emitSafe("poll", "tunnel.poll_error | level=" + (level === "warning" ? "warn" : level));
+    else if (/\b(?:mcp|sse|initialize|tools\/list)\b/i.test(text)) emitSafe("mcp", "tunnel.mcp_error | level=" + (level === "warning" ? "warn" : level));
+    else if (/\b(?:connect|dial|timeout|disconnect|eof|reset)\b/i.test(text)) emitSafe("connect", "tunnel.connect_error | level=" + (level === "warning" ? "warn" : level));
+  }
+  return function attach(stream: NodeJS.ReadableStream | null) {
+    if (!stream) return;
+    let buf = "";
+    let dropping = false;
+    stream.setEncoding("utf8");
+    stream.on("data", (chunk: string) => {
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf("\n", start);
+        if (nl < 0) {
+          if (!dropping) {
+            if (buf.length + (chunk.length - start) > maxLineBytes) { buf = ""; dropping = true; }
+            else buf += chunk.slice(start);
+          }
+          break;
+        }
+        const piece = chunk.slice(start, nl);
+        start = nl + 1;
+        if (dropping) { dropping = false; continue; }
+        if (buf.length + piece.length <= maxLineBytes) inspect((buf + piece).trim());
+        buf = "";
+      }
+    });
+    stream.on("error", () => {});
+  };
+}
+
+export function runClient(config: Options, healthFile: string, onDiagnostic?: (event: string) => void) {
+  const child = spawn(config.exe, ["run", ...config.args, "--health.url-file", healthFile], {
+    env: config.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true
   });
+  const attach = createTunnelLogParser(onDiagnostic ?? (() => {}));
+  attach(child.stdout);
+  attach(child.stderr);
+  return child;
 }
 
 export async function ready(healthFile: string, stop?: AbortSignal) {

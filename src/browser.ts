@@ -8,7 +8,7 @@ import {stat} from "node:fs/promises";
 import {join,parse,isAbsolute} from "node:path";
 import {homedir} from "node:os";
 import {env,reject,Refusal,redact} from "./local.ts";
-import {ImageResult} from "./extras.ts";
+import {ImageResult,downscaleImage} from "./extras.ts";
 
 const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=switch],[contenteditable]:not([contenteditable=false])";
 const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
@@ -445,24 +445,62 @@ export class BrowserSessions{
     return this.use(id,signal,async e=>{
       this.ensureScope(e);await this.clearTargets(e);
       const generation=e.generation,pageUrl=e.page.url(),locator=e.page.locator(candidates),count=await locator.count();
-      const body=await e.page.evaluate(({offset,limit,origin})=>{
+      const body=await e.page.evaluate(({offset,limit,origin,selector,elOffset,elLimit})=>{
         if(location.origin!==origin)throw new Error("Page origin changed");
         const text=document.body?.innerText??"";
-        return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length};
-      },{offset:textOffset,limit:textLimit,origin:e.origin});
+        // Avoid sequential CDP roundtrips for light-DOM pages. Shadow DOM
+        // pages fall back to Playwright locators so order and visibility match.
+        let hasShadow=false;
+        const all=document.querySelectorAll("*");
+        for(let i=0;i<all.length;i++){if((all[i] as Element).shadowRoot){hasShadow=true;break;}}
+        let visibleIndices:number[]|undefined;
+        let nextCandidate:number|undefined;
+        if(!hasShadow){
+          const matched=document.querySelectorAll(selector);
+          const scanCap=Math.min(matched.length,elOffset+Math.max(elLimit*16,2000));
+          const indices:number[]=[];
+          let cursor=elOffset;
+          for(let i=elOffset;i<scanCap&&indices.length<elLimit*2;i++){
+            cursor=i+1;
+            const el=matched[i] as HTMLElement;
+            const style=getComputedStyle(el);
+            if(style.visibility==="hidden"||style.visibility==="collapse")continue;
+            if(typeof el.checkVisibility==="function"&&!el.checkVisibility({checkVisibilityCSS:true})&&style.display!=="contents")continue;
+            if(el.getClientRects().length===0&&style.display!=="contents")continue;
+            indices.push(i);
+          }
+          visibleIndices=indices;
+          nextCandidate=cursor;
+        }
+        return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length,visibleIndices,nextCandidate};
+      },{offset:textOffset,limit:textLimit,origin:e.origin,selector:candidates,elOffset:elementOffset,elLimit:elementLimit});
       const snapshot=randomUUID(),elements:object[]=[];
-      const scanCap=Math.min(count,elementOffset+Math.max(elementLimit*4,120));
-      let nextCandidate=elementOffset;
-      for(let i=elementOffset;i<scanCap&&elements.length<elementLimit;i++){
-        nextCandidate=i+1;
-        signal.throwIfAborted();
+      const inspectOne=async(i:number)=>{
         let handle:Handle|undefined;
         try{
           handle=await locator.nth(i).elementHandle({timeout:1000});
-          if(!handle||!await handle.isVisible())continue;
-          const descriptor=await handle.evaluate(describe);
-          if(descriptor.blocked)continue;
-          const ref=randomUUID();e.targets.set(ref,{handle,descriptor});handle=undefined;
+          if(!handle)return undefined;
+          const [visible,descriptor]=await Promise.all([handle.isVisible(),handle.evaluate(describe)]);
+          if(!visible||descriptor.blocked)return undefined;
+          const owned=handle;handle=undefined;
+          return {index:i,handle:owned,descriptor};
+        }catch{return undefined;}
+        finally{await handle?.dispose().catch(()=>{});}
+      };
+      const candidateList=body.visibleIndices??Array.from({length:Math.max(0,Math.min(count,elementOffset+Math.max(elementLimit*4,120))-elementOffset)},(_,k)=>elementOffset+k);
+      let nextCandidate=body.visibleIndices?elementOffset:Math.min(count,elementOffset);
+      for(let pos=0;pos<candidateList.length&&elements.length<elementLimit;pos+=10){
+        signal.throwIfAborted();
+        const batch=candidateList.slice(pos,pos+10);
+        const inspected=await Promise.all(batch.map(inspectOne));
+        for(let j=0;j<inspected.length;j++){
+          const item=inspected[j];
+          const index=batch[j]!;
+          if(elements.length>=elementLimit){await item?.handle.dispose().catch(()=>{});continue;}
+          nextCandidate=index+1;
+          if(!item)continue;
+          const {handle,descriptor}=item;
+          const ref=randomUUID();e.targets.set(ref,{handle,descriptor});
           const {fingerprint:_fingerprint,destination:_destination,...visible}=descriptor;
           // Expose ordinary same-origin link destinations for navigation
           // without dispatching a click or running its event handlers.
@@ -475,8 +513,10 @@ export class BrowserSessions{
             }catch{}
           }
           elements.push({ref,...visible,label:redact(descriptor.label),...(navigationUrl?{navigationUrl}:{})});
-        }catch{/* Dynamic elements may disappear during inspection. */}
-        finally{await handle?.dispose().catch(()=>{});}
+        }
+      }
+      if(body.visibleIndices&&elements.length<elementLimit&&body.nextCandidate!==undefined){
+        nextCandidate=Math.max(nextCandidate,body.nextCandidate);
       }
       this.ensureScope(e);
       if(e.generation!==generation||e.page.url()!==pageUrl){await this.clearTargets(e);reject("Page navigated during inspection. Read it again.");}
@@ -539,11 +579,19 @@ export class BrowserSessions{
       const generation=e.generation,url=e.page.url();
       const size=e.attached?await e.page.evaluate(()=>({width:innerWidth,height:innerHeight})):{width:1200,height:800};
       if(size.width*size.height>12_000_000)reject("Viewport is too large for a bounded preview. Resize the browser locally.");
+      let lastBuffer:Buffer|undefined;
       for(const quality of [75,55,35,15]){
         const b=await e.page.screenshot({type:"jpeg",quality,timeout:6500,mask:[e.page.locator(sensitive)],scale:"css",animations:e.attached?"allow":"disabled"});
         this.ensureScope(e);
         if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
         if(b.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size},b.toString("base64"));
+        lastBuffer=b;
+      }
+      if(lastBuffer){
+        const scaled=await downscaleImage(lastBuffer,signal,1200);
+        this.ensureScope(e);
+        if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
+        return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight},scaled.image);
       }
       reject("Browser screenshot exceeds preview limit.");
     });

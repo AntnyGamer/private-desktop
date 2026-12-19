@@ -38,9 +38,11 @@ type Review={id:string;proof:string;exact:string;phase:"request"|"output";tool:s
 type Pending={review:Review;displayed?:boolean;finish:(choice:Decision)=>Promise<void>;timer:NodeJS.Timeout};
 type Receipt={status:string;failureCode?:string;operationMayHaveRun:boolean};
 
+const uuidPattern=/^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
+export const uuid=z.string().refine(v=>uuidPattern.test(v),"Invalid UUID").meta({format:"uuid"});
 const statusSchema=z.strictObject({
   status:z.enum(["awaiting_user","running","completed","denied","cancelled","expired","failed","unavailable"]),
-  callId:z.uuid(),tool:z.string().optional(),phase:z.enum(["request","output"]).optional(),
+  callId:uuid,tool:z.string().optional(),phase:z.enum(["request","output"]).optional(),
   operationMayHaveRun:z.boolean().optional(),resultAvailable:z.boolean().optional(),expiresAt:z.string().optional(),note:z.string()
 });
 const proofSchema=z.string().regex(/^[\w-]{43}$/);
@@ -107,7 +109,7 @@ export class Reviews {
         note:"Wait for the user's choice before starting another review. If controls are missing, refresh the existing plugin and reopen review_device_call with the same id. After the decision use get_tool_result. Never repeat the operation."}),
         _meta:{review}};
     };
-    const idSchema=z.strictObject({id:z.uuid().describe("The original callId from review_required.")});
+    const idSchema=z.strictObject({id:uuid.describe("The original callId from review_required.")});
     server.registerTool("review_device_call",{
       title:"Review device call",
       description:"Call immediately for a Private Desktop review_required response. Shows the exact pending request or output-sharing decision inside ChatGPT. Takes only the original callId as id. Cannot execute, approve or change an operation. Never use to retry a blocked or declined call.",
@@ -129,7 +131,7 @@ export class Reviews {
     // tools/list, resources/read or model lookup as evidence of a mounted view.
     server.registerTool("review_status",{
       title:"Check review status",description:"Verify the displayed decision is still pending. Cannot approve, cancel or execute.",
-      inputSchema:z.strictObject({id:z.uuid(),proof:proofSchema}),outputSchema:statusSchema,
+      inputSchema:z.strictObject({id:uuid,proof:proofSchema}),outputSchema:statusSchema,
       annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Checking review…","openai/toolInvocation/invoked":"Review checked"}
@@ -145,7 +147,7 @@ export class Reviews {
     // Preserve the existing private tool identity. No command or arguments can be supplied here.
     server.registerTool("terminal_review_decision",{
       title:"Review Private Desktop request",description:"Only the Private Desktop component can submit a user's choice.",
-      inputSchema:z.strictObject({id:z.uuid(),proof:proofSchema,choice:z.enum(["allow","deny"])}),outputSchema:statusSchema,
+      inputSchema:z.strictObject({id:uuid,proof:proofSchema,choice:z.enum(["allow","deny"])}),outputSchema:statusSchema,
       annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}
