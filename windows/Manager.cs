@@ -299,10 +299,18 @@ internal sealed class PrivateDesktopManager : Form
             FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 4), Dock = DockStyle.Fill };
         row.Controls.AddRange(children); return row;
     }
+    private sealed class BufferedTabPage : TabPage
+    {
+        public BufferedTabPage(string title) : base(title) { DoubleBuffered = true; }
+    }
+    private sealed class BufferedTable : TableLayoutPanel
+    {
+        public BufferedTable() { DoubleBuffered = true; }
+    }
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
-        var page = new TabPage(title) { BackColor = Color.White, Padding = new Padding(16), AutoScroll = true };
-        var table = new TableLayoutPanel { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        var page = new BufferedTabPage(title) { BackColor = Color.White, UseVisualStyleBackColor = false, Padding = new Padding(16), AutoScroll = true };
+        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
     private static void Add(TableLayoutPanel table, Control control)
@@ -511,13 +519,17 @@ internal sealed class PrivateDesktopManager : Form
         pairCode.MaxLength = 1024;
         pairCode.AccessibleName = "Pairing code";
         pairBtn = ButtonOf("Pair", async () => await PairWithCode(), true);
-        pairBtn.MinimumSize = new Size(50, 37);
-        pairBtn.Padding = new Padding(6, 4, 6, 4);
+        pairBtn.AutoSize = false;
+        pairBtn.MinimumSize = Size.Empty;
+        pairBtn.Size = new Size(50, pairCode.Height);
+        pairBtn.Padding = new Padding(6, 0, 6, 0);
+        pairBtn.Anchor = AnchorStyles.None;
+        pairCode.SizeChanged += delegate { pairBtn.Height = pairCode.Height; };
         var pairTable = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 2, 0, 4) };
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         pairCode.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        pairCode.Margin = new Padding(0, 4, 8, 5);
+        pairCode.Margin = new Padding(0, 0, 8, 5);
         pairBtn.Margin = new Padding(0, 0, 0, 5);
         pairTable.Controls.Add(pairCode, 0, 0);
         pairTable.Controls.Add(pairBtn, 1, 0);
@@ -738,12 +750,15 @@ internal sealed class PrivateDesktopManager : Form
         if (restrictionControls.Count > 0 && restrictionControls[0].Parent != null) restrictionControls[0].Parent.PerformLayout();
         if (tabs.TabPages.Count > 1) tabs.TabPages[1].PerformLayout();
     }
+    private static void SetTabTitle(TabPage page, string title) {
+        if (page.Text != title) page.Text = title;
+    }
     private void UpdateTabTitles() {
         if (tabs.TabPages.Count < 4) return;
-        tabs.TabPages[0].Text = ProfileEdited() ? "Connection •" : "Connection";
-        tabs.TabPages[1].Text = dirty ? "Settings •" : "Settings";
-        tabs.TabPages[2].Text = dirty ? "Advanced •" : "Advanced";
-        tabs.TabPages[3].Text = devicesEdited ? "Devices •" : "Devices";
+        SetTabTitle(tabs.TabPages[0], ProfileEdited() ? "Connection •" : "Connection");
+        SetTabTitle(tabs.TabPages[1], dirty ? "Settings •" : "Settings");
+        SetTabTitle(tabs.TabPages[2], dirty ? "Advanced •" : "Advanced");
+        SetTabTitle(tabs.TabPages[3], devicesEdited ? "Devices •" : "Devices");
     }
     private void OpenLatestLog() {
         try {
