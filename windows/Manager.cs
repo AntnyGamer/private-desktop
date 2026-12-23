@@ -87,7 +87,8 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Stopwatch connecting = new Stopwatch();
     private string root, original, savedTunnel, latestVersion = "", rollbackVersion = "";
     private int savedMode, lastMode = 0, revision;
-    private bool running, managed, autoStart, valid, busy, dirty, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
+    private string savedSettingsState, savedAdvancedState;
+    private bool running, managed, autoStart, valid, busy, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
     private bool updateAvailable, rollbackAvailable, updateCheckRunning, autoUpdateChecked, updateErrorShown, launchingUpdater;
     private Process activeUpdaterProc;
     private Dictionary<string, object> settings;
@@ -683,9 +684,9 @@ internal sealed class PrivateDesktopManager : Form
             UpdateModeVisibility();
             UpdateTabTitles();
         };
-        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
-        foreach (CheckBox b in new[]{writable, review, autoDelete, autoPreview, autoBrowser, autoGitHub, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
-        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ UpdateTabTitles(); } };
+        foreach (CheckBox b in new[]{writable, review, autoDelete, autoPreview, autoBrowser, autoGitHub, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ UpdateTabTitles(); } };
+        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ UpdateTabTitles(); } };
         Controls.Add(tabs); Controls.Add(noticeBar); Controls.Add(header);
         KeyPreview = true;
         KeyDown += async delegate(object sender, KeyEventArgs e) {
@@ -763,11 +764,18 @@ internal sealed class PrivateDesktopManager : Form
     private static void SetTabTitle(TabPage page, string title) {
         if (page.Text != title) page.Text = title;
     }
+    private string SettingsState() {
+        return Json.Serialize(new object[] { workspace.Text, drives.Text, writable.Checked, review.Checked, autoDelete.Checked, autoPreview.Checked, autoBrowser.Checked, autoGitHub.Checked, ps.Checked, cmd.Checked, ssh.Checked, minutes.Value, sessions.Value, output.Value, edit.Value, roots.Text, paths.Text, hosts.Text, blocked.Text });
+    }
+    private string AdvancedState() { return workspaceCommands.Text; }
+    private bool SettingsEdited() { return savedSettingsState != null && SettingsState() != savedSettingsState; }
+    private bool AdvancedEdited() { return savedAdvancedState != null && AdvancedState() != savedAdvancedState; }
+    private bool dirty { get { return SettingsEdited() || AdvancedEdited(); } }
     private void UpdateTabTitles() {
         if (tabs.TabPages.Count < 4) return;
         SetTabTitle(tabs.TabPages[0], ProfileEdited() ? "Connection •" : "Connection");
-        SetTabTitle(tabs.TabPages[1], dirty ? "Settings •" : "Settings");
-        SetTabTitle(tabs.TabPages[2], dirty ? "Advanced •" : "Advanced");
+        SetTabTitle(tabs.TabPages[1], SettingsEdited() ? "Settings •" : "Settings");
+        SetTabTitle(tabs.TabPages[2], AdvancedEdited() ? "Advanced •" : "Advanced");
         SetTabTitle(tabs.TabPages[3], devicesEdited ? "Devices •" : "Devices");
     }
     private void OpenLatestLog() {
@@ -825,7 +833,7 @@ internal sealed class PrivateDesktopManager : Form
             roots.Lines = extra == null ? new string[0] : extra.Select(pair => pair.Key + "=" + Convert.ToString(pair.Value)).ToArray();
             workspaceCommands.Lines = Values(cfg,"workspaceCommands");
             paths.Lines = Values(cfg,"terminalPath"); hosts.Lines = Values(cfg,"sshHosts"); blocked.Lines = Values(cfg,"blockedTerms");
-            settings = cfg; original = json; dirty = false;
+            settings = cfg; original = json; savedSettingsState = SettingsState(); savedAdvancedState = AdvancedState();
         } finally { updating = false; }
     }
     private void ApplyStatus(Dictionary<string,object> data, bool reload, bool loadProfile = false)
