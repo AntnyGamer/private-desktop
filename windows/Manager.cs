@@ -85,7 +85,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Timer timer = new Timer { Interval = NormalPoll };
     private readonly Stopwatch connecting = new Stopwatch();
     private string root, original, savedTunnel, latestVersion = "", rollbackVersion = "";
-    private int savedMode, lastMode = 1, revision;
+    private int savedMode, lastMode = 0, revision;
     private bool running, managed, autoStart, valid, busy, dirty, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
     private bool updateAvailable, rollbackAvailable, updateCheckRunning, autoUpdateChecked, updateErrorShown, launchingUpdater;
     private Process activeUpdaterProc;
@@ -435,8 +435,9 @@ internal sealed class PrivateDesktopManager : Form
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(connection, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
-        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Routine — non-dangerous authorized actions", "Review — individual approvals", "Unrestricted — no approvals or restrictions"});
-        mode.SelectedIndex = 1; Field(connection, "Approval mode", mode);
+        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Review — individual approvals", "Routine — non-dangerous authorized actions", "Unrestricted — no approvals or restrictions"});
+        mode.SelectedIndex = 0; Field(connection, "Approval mode", mode);
+        mode.Margin = new Padding(0, 0, 0, 12);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
@@ -873,7 +874,7 @@ internal sealed class PrivateDesktopManager : Form
             try {
                 savedTunnel = tunnel.Text = TextValue(data,"tunnel");
                 string m = TextValue(data,"mode");
-                savedMode = lastMode = mode.SelectedIndex = m == "unrestricted" ? 2 : m == "routine" ? 0 : 1;
+                savedMode = lastMode = mode.SelectedIndex = m == "unrestricted" ? 2 : m == "routine" ? 1 : 0;
                 if (savedMode == 2) unrestrictedWarned = true;
             } finally { updating = false; }
             UpdateModeVisibility();
@@ -1186,8 +1187,8 @@ internal sealed class PrivateDesktopManager : Form
     private async Task SaveProfile(bool reconnect)
     {
         if (running && !Confirm("Disconnect the current connection, save the new profile and start it again? Active work will stop.")) return;
-        if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
-        var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 0 ? "routine" : "review"; r["reconnect"] = reconnect;
+        if (mode.SelectedIndex == 1 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
+        var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 1 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
         key.Clear(); showKey.Checked = false; UpdateTabTitles(); await Execute(r,false);
     }
