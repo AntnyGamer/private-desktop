@@ -343,8 +343,8 @@ internal sealed class PrivateDesktopManager : Form
     private static void LineBox(TextBox box)
     {
         box.BorderStyle = BorderStyle.FixedSingle; box.Font = new Font("Segoe UI", 11); box.Width = 640;
-        box.HandleCreated += delegate { SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16))); };
-        if (box.IsHandleCreated) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16)));
+        box.HandleCreated += delegate { if (!box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16))); };
+        if (box.IsHandleCreated && !box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16)));
     }
     private static void MultiBox(TextBox box)
     {
