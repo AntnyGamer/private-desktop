@@ -77,7 +77,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Label profileState = new Label();
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
-    private readonly TabControl tabs = new TabControl();
+    private readonly TabControl tabs = new BufferedTabs();
     private readonly Button connect, disconnect, refresh, startup, viewLog, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
     private readonly Label updateLabel = new Label();
     private readonly List<Button> actionButtons = new List<Button>();
@@ -257,13 +257,15 @@ internal sealed class PrivateDesktopManager : Form
             }
             e.Graphics.Clear(Parent == null ? Background : Parent.BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var box = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1f, ClientSize.Height - 1f);
+            float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
+            float inset = stroke / 2f;
+            var box = new RectangleF(inset, inset, ClientSize.Width - stroke, ClientSize.Height - stroke);
             float radius = Math.Min(6f * e.Graphics.DpiX / 96f, Math.Min(box.Width, box.Height) / 3f);
             if (radius <= 0) return;
             float d = radius * 2;
             using (var shape = new GraphicsPath())
             using (var brush = new SolidBrush(fill))
-            using (var pen = new Pen(border)) {
+            using (var pen = new Pen(border, stroke)) {
                 shape.AddArc(box.Left, box.Top, d, d, 180, 90);
                 shape.AddArc(box.Right-d, box.Top, d, d, 270, 90);
                 shape.AddArc(box.Right-d, box.Bottom-d, d, d, 0, 90);
@@ -298,6 +300,10 @@ internal sealed class PrivateDesktopManager : Form
         var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
             FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 4), Dock = DockStyle.Fill };
         row.Controls.AddRange(children); return row;
+    }
+    private sealed class BufferedTabs : TabControl
+    {
+        public BufferedTabs() { DoubleBuffered = true; }
     }
     private sealed class BufferedTabPage : TabPage
     {
