@@ -765,9 +765,9 @@ internal sealed class PrivateDesktopManager : Form
         if (page.Text != title) page.Text = title;
     }
     private string SettingsState() {
-        return Json.Serialize(new object[] { workspace.Text, drives.Text, writable.Checked, review.Checked, autoDelete.Checked, autoPreview.Checked, autoBrowser.Checked, autoGitHub.Checked, ps.Checked, cmd.Checked, ssh.Checked, minutes.Value, sessions.Value, output.Value, edit.Value, roots.Text, paths.Text, hosts.Text, blocked.Text });
+        return Json.Serialize(new object[] { workspace.Text, drives.Text, writable.Checked, review.Checked, autoDelete.Checked, autoPreview.Checked, autoBrowser.Checked, autoGitHub.Checked, ps.Checked, cmd.Checked, ssh.Checked });
     }
-    private string AdvancedState() { return workspaceCommands.Text; }
+    private string AdvancedState() { return Json.Serialize(new object[] { minutes.Value, sessions.Value, output.Value, edit.Value, roots.Text, workspaceCommands.Text, paths.Text, hosts.Text, blocked.Text }); }
     private bool SettingsEdited() { return savedSettingsState != null && SettingsState() != savedSettingsState; }
     private bool AdvancedEdited() { return savedAdvancedState != null && AdvancedState() != savedAdvancedState; }
     private bool dirty { get { return SettingsEdited() || AdvancedEdited(); } }
