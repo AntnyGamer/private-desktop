@@ -440,8 +440,7 @@ internal sealed class PrivateDesktopManager : Form
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
-        Add(connection, Row(saveReconnect, saveProfile));
-        Add(connection, Row(ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
+        Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
         Add(connection, Section("Updates"));
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
