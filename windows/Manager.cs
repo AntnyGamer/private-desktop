@@ -77,7 +77,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Label profileState = new Label();
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
-    private readonly TabControl tabs = new TabControl();
+    private readonly TabControl tabs = new BufferedTabs();
     private readonly Button connect, disconnect, refresh, startup, viewLog, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
     private readonly Label updateLabel = new Label();
     private readonly List<Button> actionButtons = new List<Button>();
@@ -257,13 +257,16 @@ internal sealed class PrivateDesktopManager : Form
             }
             e.Graphics.Clear(Parent == null ? Background : Parent.BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var box = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1f, ClientSize.Height - 1f);
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
+            float inset = stroke / 2f;
+            var box = new RectangleF(inset, inset, ClientSize.Width - stroke, ClientSize.Height - stroke);
             float radius = Math.Min(6f * e.Graphics.DpiX / 96f, Math.Min(box.Width, box.Height) / 3f);
             if (radius <= 0) return;
             float d = radius * 2;
             using (var shape = new GraphicsPath())
             using (var brush = new SolidBrush(fill))
-            using (var pen = new Pen(border)) {
+            using (var pen = new Pen(border, stroke)) {
                 shape.AddArc(box.Left, box.Top, d, d, 180, 90);
                 shape.AddArc(box.Right-d, box.Top, d, d, 270, 90);
                 shape.AddArc(box.Right-d, box.Bottom-d, d, d, 0, 90);
@@ -298,6 +301,10 @@ internal sealed class PrivateDesktopManager : Form
         var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
             FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 4), Dock = DockStyle.Fill };
         row.Controls.AddRange(children); return row;
+    }
+    private sealed class BufferedTabs : TabControl
+    {
+        public BufferedTabs() { DoubleBuffered = true; }
     }
     private sealed class BufferedTabPage : TabPage
     {
@@ -386,7 +393,7 @@ internal sealed class PrivateDesktopManager : Form
         stateRow.Controls.Add(statusDot); stateRow.Controls.Add(state);
         Add(connection, stateRow);
         detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0);
-        detail.Margin = new Padding(21, 2, 3, 12); wrappingLabels.Add(detail); Add(connection, detail);
+        detail.Margin = new Padding(21, 2, 3, 10); wrappingLabels.Add(detail); Add(connection, detail);
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -418,33 +425,32 @@ internal sealed class PrivateDesktopManager : Form
         Add(connection, Section("Connection profile"));
         profileState.AutoSize = true;
         profileState.ForeColor = Muted;
-        profileState.Margin = new Padding(0, 3, 0, 6);
+        profileState.Margin = new Padding(0, 2, 0, 6);
         wrappingLabels.Add(profileState);
         Add(connection, profileState);
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(connection, "Tunnel ID", tunnel);
         Field(connection, "New API key", key);
-        showKey.Text = "Show API key while typing"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 0, 18, 2);
+        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 4, 14, 4);
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
-        Add(connection, showKey);
-        Add(connection, LabelOf("Leave blank to keep your saved key. Windows encrypts it for your account.", false, wrappingLabels));
+        Add(connection, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
+        tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
         mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Routine — non-dangerous authorized actions", "Review — individual approvals", "Unrestricted — no approvals or restrictions"});
         mode.SelectedIndex = 1; Field(connection, "Approval mode", mode);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
-        Add(connection, Row(saveReconnect, saveProfile));
-        Add(connection, Row(ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels")), viewLog));
+        Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
         Add(connection, Section("Updates"));
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
-        updateLabel.Margin = new Padding(0, 8, 0, 4);
+        updateLabel.Margin = new Padding(0, 4, 0, 6);
         wrappingLabels.Add(updateLabel);
         Add(connection, updateLabel);
         checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
-        Add(connection, Row(checkUpdates, rollbackUpdate));
+        Add(connection, Row(checkUpdates, rollbackUpdate, viewLog));
 
         var general = Page(tabs, "Settings");
         Add(general, Section("Activity display"));
