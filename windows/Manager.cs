@@ -519,8 +519,12 @@ internal sealed class PrivateDesktopManager : Form
         pairCode.MaxLength = 1024;
         pairCode.AccessibleName = "Pairing code";
         pairBtn = ButtonOf("Pair", async () => await PairWithCode(), true);
-        pairBtn.MinimumSize = new Size(50, 29);
-        pairBtn.Padding = new Padding(6, 1, 6, 1);
+        pairBtn.AutoSize = false;
+        pairBtn.MinimumSize = Size.Empty;
+        pairBtn.Size = new Size(50, pairCode.Height);
+        pairBtn.Padding = new Padding(6, 0, 6, 0);
+        pairBtn.Anchor = AnchorStyles.None;
+        pairCode.SizeChanged += delegate { pairBtn.Height = pairCode.Height; };
         var pairTable = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 2, 0, 4) };
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
