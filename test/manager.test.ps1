@@ -1,0 +1,72 @@
+#Requires -Version 7.0
+# Exercise the WinForms app and its real embedded controller with a disposable
+# profile and local health server. Never call the machine's scheduled tasks.
+$ErrorActionPreference = 'Stop'
+$base = Split-Path $PSScriptRoot
+$dir = Join-Path $base ('.runtime\manager-test-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -Type Directory -Path "$dir\.runtime\session-test" -Force
+try {
+    foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe')) {
+        [IO.File]::WriteAllText((Join-Path $dir $name),'')
+    }
+    $null = New-Item -Type Directory -Path "$dir\Workspace" -Force
+    Copy-Item "$base\docs\examples\settings.example.json" "$dir\settings.json"
+    Copy-Item "$base\package.json" "$dir\package.json"
+    $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v26.15.1" -Force
+    Copy-Item "$base\.runtime\node-v26.15.1\node.exe" "$dir\.runtime\node-v26.15.1\node.exe"
+    $fixture = @'
+function Read-Task([string]$name) {
+    if ($root -cne $env:PRIVATE_MANAGER_FIXTURE) { throw 'Not the test installation.' }
+    if (Test-Path "$root\unavailable") { throw 'Simulated status failure.' }
+    $state = if (Test-Path "$root\started") { 'Running' } else { 'Ready' }
+    return [pscustomobject]@{
+        State=$state; Triggers=@()
+        Actions=@(@{Execute=$exe; Arguments=('-NoLogo -NoProfile -File "' + $root + '\Start-Probe.ps1" -Desktop -Unattended')})
+        Principal=[pscustomobject]@{UserId=$identity.Name;RunLevel='Limited';LogonType='Interactive'}
+    }
+}
+function Get-Process {
+    if (Test-Path "$root\started") {
+        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[DateTime]::Today.AddDays(-1)}
+    }
+}
+function Start-ScheduledTask { [IO.File]::AppendAllText("$root\started",'x') }
+function Stop-ScheduledTask {
+    if ($env:PRIVATE_MANAGER_ALLOW_STOP -ne '1') { throw 'Unexpected disconnect.' }
+    if (Test-Path "$root\started") { Remove-Item -LiteralPath "$root\started" -Force }
+}
+function Register-ScheduledTask { throw 'Unexpected registration.' }
+function Set-ScheduledTask { throw 'Unexpected registration change.' }
+function Unregister-ScheduledTask { throw 'Unexpected removal.' }
+'@
+    $controller = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
+    $controller = [regex]::Replace($controller, '(?s)function Read-Task\(\[string\]\$name\) \{.*?\r?\n\}\r?\n(?=function Get-OwnTask)', '')
+    [IO.File]::WriteAllText("$dir\Fixture.ps1",$fixture + [Environment]::NewLine + $controller)
+    # Save while a different process holds the same lifetime mutex as a live host.
+    $prior=[IO.File]::ReadAllText("$dir\settings.json")
+    $cfg=$prior | ConvertFrom-Json -AsHashtable
+    $cfg.root="Workspace"
+    $cfg.autoDeleteVerifiedFiles=$true
+    $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($dir.ToLowerInvariant())))
+    $oldFixture=$env:PRIVATE_MANAGER_FIXTURE
+    $env:PRIVATE_MANAGER_FIXTURE=$dir
+    $lease=[Threading.Mutex]::new($true,"Local\PrivatePC-$digest")
+    try {
+        $validator=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$base\src\settings-policy.ts"))
+        $request=@{action="saveSettings";root=$dir;original=$prior;settings=$cfg;validator=$validator} | ConvertTo-Json -Depth 12 -Compress
+        $saved=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
+        $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+        if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
+        Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+    } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
+    & "$dir\test.exe"
+    if ($LASTEXITCODE) { throw 'Manager tests failed.' }
+} finally {
+    if ([IO.Path]::GetDirectoryName($dir) -eq (Join-Path $base '.runtime') -and (Split-Path $dir -Leaf) -match '^manager-test-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+}

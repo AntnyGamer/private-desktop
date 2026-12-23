@@ -1,0 +1,93 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, rm, writeFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { setTimeout as pause } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { startBridge, localHeader } from "../src/bridge.ts";
+import { root } from "../src/local.ts";
+import { formatOp } from "../src/extras.ts";
+import { publicUrl } from "../src/url.ts";
+import { removeRegular } from "../src/files.ts";
+
+test("expanded desktop MCP: discovery, file operations, documents, persistent search and commands", async t=>{
+  const name="private-pc-test-"+randomUUID();
+  const dir=join(root,name);
+  await mkdir(dir);
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=(p:string)=>name+"/"+p;
+  const app=await startBridge(()=>{},"trusted");
+  const client=new Client({name:"desktop-verification",version:"1"});
+  t.after(async()=>{await client.close();await app.stop();});
+  await client.connect(new StreamableHTTPClientTransport(app.url,{requestInit:{headers:{[localHeader]:app.secret}}}));
+  async function call(n:string,args:Record<string,unknown>={}){
+    const res=await client.callTool({name:n,arguments:args});
+    const item=(res.content as {text:string}[])[0]!;
+    assert.ok(!res.isError,n+": "+item.text);
+    return JSON.parse(item.text);
+  }
+  const tools=(await client.listTools()).tools;
+  assert.ok(tools.length>=54);
+  assert.equal(new Set(tools.map(t=>t.name)).size,tools.length);
+  const created=await call("write_file",{path:path("one.txt"),mode:"create",content:"unique marker\nhello"});
+  assert.equal((await call("read_file",{path:path("one.txt")})).sha256,created.sha256);
+  assert.equal((await call("file_info",{paths:[path("one.txt")],include_sha256:true}))[0].sha256,created.sha256);
+  assert.equal((await call("copy_file",{path:path("one.txt"),destination:path("two.txt")})).sha256,created.sha256);
+  assert.equal((await call("read_files",{paths:[path("one.txt"),path("two.txt")],continue_on_error:true})).length,2);
+  assert.equal((await client.callTool({name:"read_file",arguments:{path:"../settings.json"}})).isError,true);
+  assert.equal((await client.callTool({name:"copy_file",arguments:{path:path("one.txt"),destination:path("two.txt")}})).isError,true);
+  const search=await call("start_search",{path:name,query:"unique marker",in_content:true});
+  let result:any;
+  for(let i=0;i<50;i++){
+    result=await call("get_more_search_results",{search:search.search,offset:0,limit:1});
+    if(result.done)break;
+    await pause(100);
+  }
+  assert.equal(result.done,true);
+  assert.equal(result.available,2);
+  assert.equal(result.results.length,1);
+  const second=await call("get_more_search_results",{search:search.search,offset:1,limit:1});
+  assert.notEqual(second.results[0].path,result.results[0].path);
+  await call("stop_search",{search:search.search});
+  const pdf=await call("write_pdf",{path:path("sample.pdf"),text:"# Test heading\nTest PDF body"});
+  assert.ok(pdf.bytes>100);
+  const rendered=await formatOp(path("sample.pdf"),"pdf","render",{offset:0},AbortSignal.timeout(15000));
+  assert.equal((rendered as any).metadata.page,1);
+  assert.equal((rendered as any).metadata.total,1);
+  assert.ok((rendered as any).data.length>100);
+  await assert.rejects(()=>formatOp(path("sample.pdf"),"pdf","render",{offset:5},AbortSignal.timeout(15000)));
+  assert.match((await call("read_file",{path:path("sample.pdf"),format:"pdf"})).pages[0].text,/Test PDF body/);
+  const word=await call("write_file",{path:path("sample.docx"),mode:"create",content:"# Header\nTest Word body"});
+  assert.match((await call("read_file",{path:path("sample.docx"),format:"docx"})).blocks[1].text,/Test Word body/);
+  const xml=await call("read_docx_xml",{path:path("sample.docx")});
+  assert.match(xml.text,/Test Word body/);
+  await call("edit_docx",{path:path("sample.docx"),old:"Test Word body",new:"Edited Word body",sha256:word.sha256});
+  assert.match((await call("read_file",{path:path("sample.docx"),format:"docx"})).blocks[1].text,/Edited Word body/);
+  await call("write_spreadsheet",{path:path("sample.xls"),format:"xls",sheets:{Legacy:[["A","B"],[7,8]]}});
+  assert.deepEqual((await call("read_file",{path:path("sample.xls"),format:"xls",range:"A1:B2"})).rows,[["A","B"],[7,8]]);
+  await assert.rejects(()=>publicUrl("https://127.0.0.1/",100,AbortSignal.timeout(5000)));
+  await assert.rejects(()=>publicUrl("https://[::1]/",100,AbortSignal.timeout(5000)));
+  await assert.rejects(()=>publicUrl("http://example.com/",100,AbortSignal.timeout(5000)));
+  const excel=await call("write_spreadsheet",{path:path("sample.xlsx"),sheets:{Data:[["A","B"],[2,3]]}});
+  assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A1:B2"})).rows,[["A","B"],[2,3]]);
+  await call("edit_spreadsheet",{path:path("sample.xlsx"),sheet:"Data",range:"B2:B2",rows:[[9]],sha256:excel.sha256});
+  assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A2:B2"})).rows,[[2,9]]);
+  // Image and delete require local dialogs in the live MCP path. Exercise their underlying functions without dialogs.
+  await writeFile(join(dir,"pixel.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII=","base64"));
+  const image=await formatOp(path("pixel.png"),"image","read",{},AbortSignal.timeout(10000));
+  assert.equal((image as any).metadata.width,1);
+  assert.equal((await removeRegular(path("two.txt"),created.sha256)).removed,path("two.txt"));
+  const ps=await call("start_process",{shell:"powershell",command:"Write-Output 'private-pc-test-ok'",wait_ms:2000});
+  let output=ps.output;
+  let state=ps;
+  for(let i=0;i<10&&!state.done;i++){state=await call("read_process_output",{session:ps.session,cursor:state.next,wait_ms:1000});output+=state.output;}
+  assert.match(output,/private-pc-test-ok/);
+  assert.equal(state.done,true);
+  assert.equal(state.exit,0);
+  assert.ok((await call("get_usage_stats")).counts.read_file>=4);
+  assert.equal((await call("list_devices")).devices.length,1);
+  assert.match((await call("get_local_help",{topic:"devices"})).help,/device_call/);
+  assert.equal((await readFile(join(dir,"one.txt"),"utf8")),"unique marker\nhello");
+});

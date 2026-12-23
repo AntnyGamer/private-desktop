@@ -1,0 +1,22 @@
+{
+  "root": "Workspace",
+  "writable": true,
+  "shells": [
+    "powershell",
+    "cmd",
+    "ssh"
+  ],
+  "blockedTerms": [],
+  "sshHosts": [],
+  "terminalPath": [],
+  "sessionMinutes": 240,
+  "maxSessions": 16,
+  "outputKiB": 4096,
+  "editMiB": 32,
+  "reviewOutput": true,
+  "autoDeleteVerifiedFiles": false,
+  "autoGitHubWrites": false,
+  "workspaceCommands": [],
+  "ordinaryDrives": [],
+  "additionalRoots": {}
+}

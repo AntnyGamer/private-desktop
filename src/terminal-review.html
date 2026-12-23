@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Private Desktop approval</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: var(--color-text-primary, light-dark(#0d0d0d, #ececec));
+    --muted: var(--color-text-secondary, light-dark(#676767, #a1a1aa));
+    --line: var(--color-border-primary, light-dark(#e5e5e5, #333336));
+    --surface: var(--color-background-secondary, light-dark(#f7f7f8, #242426));
+    --btn-bg: var(--color-background-inverse, light-dark(#0d0d0d, #ececec));
+    --btn-fg: var(--color-text-inverse, light-dark(#ffffff, #0d0d0d));
+    --danger: var(--color-text-danger, light-dark(#b42318, #f97066));
+    --ok: var(--color-text-success, light-dark(#067647, #47cd89));
+    --ring: var(--color-ring-primary, light-dark(#0d0d0d, #d4d4d8));
+    --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; color: var(--fg); font: 13.5px/1.4 var(--font); }
+  main { width: 100%; padding: 14px 16px; }
+  .card {
+    animation: enter 120ms ease-out;
+  }
+  .head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .title { font-size: 13.5px; font-weight: 600; margin: 0; min-width: 0; }
+  time {
+    flex: none;
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .target {
+    margin: 7px 0 0;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    font: 12px/1.45 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
+    direction: ltr;
+    max-height: 96px;
+    overflow: auto;
+  }
+  .target:empty { display: none; }
+  .note { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+  .note:empty { display: none; }
+  .note.warn { color: var(--danger); }
+  .bar {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  details { min-width: 0; flex: 1 1 120px; }
+  details[open] { flex-basis: 100%; }
+  summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    padding: 4px 0;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 140ms ease;
+    margin-right: 2px;
+  }
+  details[open] > summary::before { transform: rotate(45deg); }
+  summary:hover { color: var(--fg); }
+  pre {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font: 11.5px/1.45 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
+    direction: ltr;
+    max-height: 190px;
+    overflow: auto;
+  }
+  .actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  button {
+    font: 500 12.5px/1 var(--font);
+    padding: 7px 14px;
+    min-height: 30px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--fg);
+    cursor: pointer;
+    transition: opacity 120ms ease, background-color 120ms ease;
+    white-space: nowrap;
+  }
+  button#allow { background: var(--btn-bg); border-color: transparent; color: var(--btn-fg); }
+  button#allow[data-delete="true"] { background: light-dark(#b42318, #d92d20); color: #fff; }
+  button:enabled:hover { opacity: 0.86; }
+  button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #state {
+    margin: 0;
+    padding: 2px 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    transition: opacity 120ms ease;
+  }
+  #state:empty { display: none; }
+  #state[data-tone="ok"] { color: var(--ok); }
+  #state[data-tone="err"] { color: var(--danger); }
+  #review[hidden] { display: none; }
+  @keyframes enter { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+  @media (prefers-reduced-motion: reduce) {
+    .card, summary::before, button, #state { animation: none; transition: none; }
+  }
+  @media (max-width: 360px) {
+    main { padding: 12px; }
+    .actions { width: 100%; justify-content: flex-end; }
+    button { flex: 1 1 auto; }
+  }
+</style>
+<main id="root">
+  <section hidden id="review" class="card" aria-labelledby="title">
+    <div class="head">
+      <h1 id="title" class="title"></h1>
+      <time id="timer"></time>
+    </div>
+    <div id="target" class="target" tabindex="0"></div>
+    <p id="note" class="note"></p>
+    <div class="bar">
+      <details id="details">
+        <summary>Details</summary>
+        <pre id="exact"></pre>
+      </details>
+      <div class="actions">
+        <button type="button" id="deny">Deny</button>
+        <button type="button" id="allow">Run once</button>
+      </div>
+    </div>
+  </section>
+  <p role="status" id="state">Loading…</p>
+</main>
+<script>
+  "use strict";
+  const el=id=>document.getElementById(id);
+  const view=el("review"),state=el("state"),allow=el("allow"),deny=el("deny"),details=el("details");
+  const pending=new Map();
+  const submittedProofs=new Set();
+  const notifiedIds=new Set();
+  let sequence=0,ready=false,requestId,review,verifyingProof,pendingCandidate,busy=false,finished=false,timer,retrieved=false,resizeSent=-1;
+  const send=message=>window.parent.postMessage({jsonrpc:"2.0",...message},"*");
+  function rpc(method,params,timeout=10000){
+    return new Promise((resolve,reject)=>{
+      const id=++sequence;
+      const expiry=setTimeout(()=>{pending.delete(id);reject(new Error("Timeout"));},timeout);
+      pending.set(id,{resolve,reject,expiry});
+      send({id,method,params});
+    });
+  }
+  function storageKey(id){return "pd_rev_"+id;}
+  function readSaved(id){
+    try{const raw=sessionStorage.getItem(storageKey(id));return raw?JSON.parse(raw):null;}catch{return null;}
+  }
+  function writeSaved(id,entry){
+    try{sessionStorage.setItem(storageKey(id),JSON.stringify(entry));}catch{}
+  }
+  function applyHostContext(ctx){
+    if(!ctx||typeof ctx!=="object")return;
+    if(ctx.theme==="light"||ctx.theme==="dark")document.documentElement.dataset.theme=ctx.theme;
+    const vars=ctx.styles?.variables;
+    if(vars&&typeof vars==="object"){
+      const style=document.documentElement.style;
+      for(const [k,v] of Object.entries(vars)){
+        if(/^--[a-z0-9-]+$/i.test(k)&&typeof v==="string"&&v.length<=128)style.setProperty(k,v);
+      }
+    }
+  }
+  function notifySize(){
+    const h=Math.ceil(document.getElementById("root").getBoundingClientRect().height);
+    if(h!==resizeSent){resizeSent=h;send({method:"ui/notifications/size-changed",params:{height:h}});}
+  }
+  function pin(id){
+    if(typeof id!=="string"||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))return false;
+    if(requestId&&requestId!==id)return false;
+    requestId=id;
+    return true;
+  }
+  function setStatus(text,tone=""){
+    state.textContent=text;
+    if(tone)state.dataset.tone=tone;else delete state.dataset.tone;
+    notifySize();
+  }
+  function end(text,tone="",saveStatus="done",phase=""){
+    if(finished)return;
+    finished=true;
+    clearInterval(timer);
+    el("timer").textContent="";
+    view.hidden=true;
+    el("target").textContent="";
+    el("exact").textContent="";
+    details.open=false;
+    pendingCandidate=undefined;
+    verifyingProof=undefined;
+    review=undefined;
+    if(requestId)writeSaved(requestId,{status:saveStatus,phase,text,tone});
+    setStatus(text,tone);
+  }
+  function formatBytes(n){
+    if(typeof n!=="number"||!Number.isFinite(n))return "";
+    if(n<1024)return n+" B";
+    if(n<1048576)return (n/1024).toFixed(1).replace(/\.0$/,"")+" KB";
+    return (n/1048576).toFixed(1).replace(/\.0$/,"")+" MB";
+  }
+  function describe(item){
+    let parsed;
+    try{parsed=JSON.parse(item.exact);}catch{parsed=null;}
+    const output=item.phase==="output";
+    const deletion=!output&&item.tool==="delete_file";
+    const args=parsed?.arguments??parsed?.peerRequest?.arguments??{};
+    const device=typeof parsed?.device==="string"?parsed.device:"";
+    const prefix=device?"On "+device+": ":"";
+    let title="",target="",note="";
+    if(output){
+      const kind=typeof parsed?.type==="string"?parsed.type:"result";
+      const size=formatBytes(parsed?.encodedBytes);
+      title=prefix+"Share "+kind+" with ChatGPT?";
+      target=typeof args?.command==="string"?args.command:typeof args?.path==="string"?args.path:typeof args?.url==="string"?args.url:"";
+      note="Already ran"+(size?" · "+size:"")+" — deny to keep private.";
+    }else if(deletion){
+      const extra=Array.isArray(args?.additional)?args.additional.length:0;
+      title=prefix+(extra?"Delete "+(1+extra)+" files permanently?":"Delete file permanently?");
+      target=typeof args?.path==="string"?args.path+(extra?" (+"+extra+" more)":""):"";
+      note="Cannot be undone.";
+    }else if(item.tool==="start_process"){
+      const shell=args.shell==="cmd"?"CMD":args.shell==="ssh"?"SSH":"PowerShell";
+      title=prefix+"Run "+shell+(args.command?" command":" session");
+      target=args.command||(args.host?"ssh "+args.host:"");
+      if(args.cwd)note="In "+args.cwd;
+    }else if(item.tool==="send_input"||item.tool==="interact_with_process"){
+      title=prefix+"Send terminal input";
+      target=typeof args.text==="string"?args.text.replace(/\r?\n$/,""):"";
+    }else if(item.tool==="read_url"){
+      title=prefix+"Fetch public URL";
+      target=typeof args.url==="string"?args.url:"";
+    }else if(item.tool==="browser_open"){
+      title=prefix+(args.manual_sign_in?"Open browser for sign-in":"Open isolated browser");
+      target=typeof args.url==="string"?args.url:"";
+      if(args.share_screenshots)note="Includes screenshots.";
+    }else if(item.tool==="browser_attach"){
+      title=prefix+(args.list_tabs?"List open browser tabs":"Attach to signed-in tab");
+      target=args.list_tabs?(args.engine??"edge")+" (origins & titles only)":typeof args.url==="string"?args.url:"";
+      note=args.list_tabs?"Disconnects immediately.":args.share_screenshots?"Existing tab · includes screenshots.":"Existing tab.";
+    }else if(item.tool==="browser_resume"){
+      title=prefix+"Resume signed-in browser";
+      target=typeof args.browser==="string"?args.browser:"";
+    }else if(item.tool==="browser_click"||item.tool==="browser_fill"){
+      title=prefix+(item.tool==="browser_click"?"Click browser element":"Fill browser field");
+      target=typeof args.label==="string"?args.label+(item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:""):"";
+      note=typeof args.page_url==="string"?args.page_url:"";
+    }else if(item.tool==="browser_screenshot"){
+      title=prefix+"Share browser screenshot";
+      target=typeof args.browser==="string"?args.browser:"";
+    }else if(item.tool==="read_image"||item.tool==="render_pdf_page"){
+      title=prefix+"Share "+(item.tool==="read_image"?"image preview":"PDF page preview");
+      target=typeof args.path==="string"?args.path+(typeof args.page==="number"?" (page "+(args.page+1)+")":""):"";
+    }else if(item.tool==="read_binary"||item.tool==="write_binary"){
+      title=prefix+(item.tool==="read_binary"?"Share binary file":"Write binary file");
+      target=typeof args.path==="string"?args.path:"";
+    }else if(item.tool==="kill_process"){
+      title=prefix+"Terminate process";
+      target=(args.name?args.name+" ":"")+"(PID "+args.pid+")";
+    }else if(item.tool==="set_config_value"){
+      title=prefix+"Update local limit";
+      target=args.key+" = "+args.value;
+      note="Applies on next connection.";
+    }else if(item.tool==="device_status"){
+      title="Check peer status";
+      target=Array.isArray(args.devices)?args.devices.join(", "):typeof args.device==="string"?args.device:"";
+    }else if(item.tool==="device_call"){
+      title="Run peer action";
+      target=(args.device??"")+": "+(args.tool??"");
+    }else if(item.tool==="shutdown"){
+      title=prefix+"Disconnect Private Desktop?";
+      note="Stops active session.";
+    }else{
+      title=prefix+item.tool.replaceAll("_"," ");
+      target=typeof args.path==="string"?args.path:typeof args.command==="string"?args.command:typeof args.url==="string"?args.url:"";
+    }
+    return {title,target,note,deletion,output};
+  }
+  function tick(){
+    if(!review)return;
+    const seconds=Math.ceil((review.expiresAt-Date.now())/1000);
+    if(seconds<=0){end("Expired","","expired");return;}
+    el("timer").textContent=Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+  }
+  function reveal(item){
+    if(finished||busy||submittedProofs.has(item.proof))return;
+    const info=describe(item);
+    review=Object.freeze(item);
+    view.dataset.phase=item.phase;
+    allow.dataset.delete=String(info.deletion);
+    el("title").textContent=info.title;
+    el("target").textContent=info.target;
+    el("target").scrollTop=0;
+    const noteEl=el("note");
+    noteEl.textContent=info.note;
+    noteEl.className=info.deletion?"note warn":"note";
+    el("exact").textContent=item.exact;
+    el("exact").scrollTop=0;
+    details.open=false;
+    allow.textContent=info.output?"Share once":info.deletion?"Delete permanently":"Run once";
+    deny.disabled=allow.disabled=false;
+    setStatus("");
+    view.hidden=false;
+    clearInterval(timer);
+    timer=setInterval(tick,1000);
+    tick();
+    notifySize();
+  }
+  // Always verify via review_status BEFORE revealing controls so a remounted or
+  // cached review never flashes enabled buttons after a decision was submitted.
+  function verifyAndReveal(item){
+    if(finished||busy||submittedProofs.has(item.proof))return;
+    if(!ready){pendingCandidate=item;return;}
+    if(verifyingProof===item.proof||review?.proof===item.proof)return;
+    pendingCandidate=undefined;
+    verifyingProof=item.proof;
+    requestAnimationFrame(async()=>{
+      if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
+      if(!document.documentElement.getClientRects().length){verifyingProof=undefined;return;}
+      try{
+        const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}});
+        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
+        verifyingProof=undefined;
+        if(status?.isError){end("No longer pending","","done");return;}
+        const st=status?.structuredContent?.status;
+        if(st==="awaiting_user")reveal(item);
+        else show(status);
+      }catch{
+        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
+        verifyingProof=undefined;
+        const savedStatus=readSaved(item.id)?.status;
+        if(!savedStatus||(savedStatus==="output_pending"&&item.phase==="output"))reveal(item);
+      }
+    });
+  }
+  function terminalMessage(data){
+    const reason={approval_declined:"denied",approval_expired:"expired",approval_cancelled:"cancelled"};
+    const key=reason[data.failureCode]??data.status;
+    if(key==="completed")return ["Approved","ok","completed"];
+    if(key==="returned")return [data.resultAvailable?"Approved · result ready":"Completed","ok","returned"];
+    if(key==="denied")return [data.operationMayHaveRun?"Sharing denied · action already ran":"Denied","","denied"];
+    if(key==="cancelled")return ["Cancelled","","cancelled"];
+    if(key==="expired")return ["Expired","","expired"];
+    if(key==="running"||key==="requested")return ["In progress…","","running"];
+    if(key==="failed")return ["Failed","err","failed"];
+    return ["Unavailable","","unavailable"];
+  }
+  function show(result){
+    if(busy||finished)return;
+    if(result?.isError){end("Unavailable","err","unavailable");return;}
+    let data=result?.structuredContent;
+    if(!data&&result?.content?.[0]?.type==="text"){
+      try{data=JSON.parse(result.content[0].text);}catch{}
+    }
+    const status=data?.status;
+    const directItem=result?._meta?.review;
+    // Only fall back to host toolResponseMetadata on initial load when this
+    // message itself carries neither a status nor a review payload.
+    const meta=!directItem&&!status?window.openai?.toolResponseMetadata:undefined;
+    const item=directItem??meta?.mcp_tool_result?._meta?.review??meta?.call_tool_result?._meta?.review;
+    if(!pin(data?.callId??data?.id??item?.id??requestId))return;
+    if(status&&!["awaiting_user","review_required"].includes(status)){
+      const [text,tone,saved]=terminalMessage(data);
+      end(text,tone,saved);
+      return;
+    }
+    const saved=readSaved(requestId);
+    if(saved&&saved.status&&saved.status!=="output_pending"){
+      // Ignore stale cached mount payloads for an already-settled request.
+      if(!item||item.phase==="request"||saved.phase===item.phase){
+        end(saved.text,saved.tone||"",saved.status,saved.phase||"");
+        return;
+      }
+    }
+    if(saved?.status==="output_pending"&&item?.phase==="request")return;
+    if((review?.phase==="output"||pendingCandidate?.phase==="output")&&item?.phase==="request")return;
+    if(!item||item.id!==requestId||(data?.phase&&item.phase!==data.phase)||typeof item.exact!=="string"||!Number.isFinite(item.expiresAt)||
+       !/^[\w-]{43}$/.test(item.proof)||!["request","output"].includes(item.phase)){
+      if(ready&&!retrieved){
+        retrieved=true;
+        rpc("tools/call",{name:"review_device_call",arguments:{id:requestId}}).then(show).catch(()=>setStatus("Review unavailable.","err"));
+      }else{
+        setStatus("Review unavailable.","err");
+      }
+      return;
+    }
+    if(submittedProofs.has(item.proof))return;
+    if(Date.now()>=item.expiresAt){end("Expired","","expired");return;}
+    verifyAndReveal(item);
+  }
+  async function choose(event){
+    if(!event.isTrusted||!review||busy||finished||!ready)return;
+    if(Date.now()>=review.expiresAt){tick();return;}
+    const active=review;
+    const choice=event.currentTarget.id;
+    busy=true;
+    submittedProofs.add(active.proof);
+    clearInterval(timer);
+    el("timer").textContent="";
+    deny.disabled=allow.disabled=true;
+    view.hidden=true;
+    setStatus(choice==="deny"?"Declining…":"Working…");
+    let settledNow=false;
+    try{
+      const answer=await rpc("tools/call",{name:"terminal_review_decision",
+        arguments:{id:requestId,proof:active.proof,choice}},115000);
+      if(finished)return;
+      const sc=answer?.structuredContent;
+      if(sc?.callId!==requestId)throw new Error("Missing receipt");
+      if(answer.isError){
+        end("No longer pending","","done");
+        settledNow=true;
+      }else if(sc?.status==="awaiting_user"&&answer?._meta?.review?.phase==="output"){
+        writeSaved(requestId,{status:"output_pending",phase:"request",text:""});
+        review=undefined;
+        verifyingProof=undefined;
+        busy=false;
+        show(answer);
+        return;
+      }else{
+        const [text,tone,saved]=terminalMessage(sc);
+        end(text,tone,saved,active.phase);
+        settledNow=true;
+      }
+    }catch{
+      end("Decision unconfirmed — check original request.","err","unconfirmed");
+      settledNow=true;
+    }finally{
+      busy=false;
+    }
+    if(settledNow&&!notifiedIds.has(requestId)){
+      notifiedIds.add(requestId);
+      const text="Check Private Desktop request "+requestId+" with get_tool_result. Do not repeat the operation.";
+      try{await rpc("ui/message",{role:"user",content:[{type:"text",text}]});}catch{}
+    }
+  }
+  allow.addEventListener("click",choose);
+  deny.addEventListener("click",choose);
+  details.addEventListener("toggle",notifySize);
+  window.addEventListener("message",event=>{
+    const msg=event.data;
+    if(event.source!==window.parent||msg?.jsonrpc!=="2.0")return;
+    if(msg.method==="ui/notifications/host-context-changed")applyHostContext(msg.params);
+    if(msg.method==="ui/notifications/tool-input"&&!requestId)pin(msg.params?.arguments?.id);
+    if(msg.method==="ui/notifications/tool-result")show(msg.params);
+    if(msg.method==="ui/notifications/tool-cancelled"||msg.method==="ui/resource-teardown"){
+      end(busy?"Decision unconfirmed.":"Closed","","closed");
+      if(msg.method==="ui/resource-teardown")send({id:msg.id,result:{}});
+      return;
+    }
+    if(msg.method||!pending.has(msg.id))return;
+    const slot=pending.get(msg.id);
+    pending.delete(msg.id);
+    clearTimeout(slot.expiry);
+    if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
+  });
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.4.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+    .then(init=>{
+      ready=true;
+      applyHostContext(init?.hostContext);
+      send({method:"ui/notifications/initialized",params:{}});
+      new ResizeObserver(notifySize).observe(document.getElementById("root"));
+      notifySize();
+      if(pendingCandidate&&!finished&&!busy){verifyAndReveal(pendingCandidate);}
+      else if(!review&&!verifyingProof&&!finished){
+        setTimeout(()=>{
+          if(!review&&!verifyingProof&&!pendingCandidate&&!busy&&!finished){
+            if(requestId)show({});
+            else setStatus("No request received.","err");
+          }
+        },4000);
+      }
+    }).catch(()=>end("Could not connect to ChatGPT.","err","unavailable"));
+</script>
+</html>

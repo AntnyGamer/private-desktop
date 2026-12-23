@@ -1,0 +1,77 @@
+# Changelog
+
+## Version 1.0.0
+
+- **Devices:** Smaller Pair button and simplified SSH toggle label.
+- **Tests:** Remove redundant native regex calls and brittle timing and presentation assertions while retaining functional regression coverage.
+
+## Version 2.7.0
+
+- **Devices:** Direct pairing with single-use codes, optional SSH with automatic installation discovery, and status checks for up to 32 devices.
+- **Connection:** Keep connection actions on one row when space permits.
+- **Activity display:** Local command previews, detailed outcomes and a live compact-mode toggle. Saved logs contain metadata only.
+- **Windows manager:** Grouped settings and moved resource limits to Advanced. Access policy is unchanged.
+
+## Version 2.6.0
+
+- **Search:** Batch filename metadata checks in groups of 16, bound parallel content reads by actual file size (32 MiB per group, or a single larger file within the existing per-file limit), reuse literal regex objects across files, and retain path/identity checks, result order and cancellation.
+- **Terminal:** Default to exit for local one-shot pipe commands and prompt hints for native/SSH sessions; recognize additional shell and sensitive-input prompts. Default terminal output pages to 12,000 characters, with explicit larger pages and raw cursors retained.
+- **Devices:** Add a device from the manager, generate unique IDs for new rows with blank IDs, and validate required fields before saving. Check all registered devices in one call with `all=true`; `include_tools=false` omits tool inventories when only connectivity is needed. Existing host verification and per-device approval policies are unchanged.
+- **Setup:** Discover classic and registered Python installs outside PATH; guided CMD setup can offer missing PowerShell or Python installations through Windows Package Manager with explicit consent. Noninteractive PowerShell setup retains its existing behavior.
+
+## Version 2.5.0
+
+- **Integrated automatic updates & rollback:** Added `scripts/Update-Private-Desktop.ps1` and Manager UI update controls (background check with 6-hour cache, GitHub Release asset SHA-256 / `.sha256` verification with `main` branch fallback, safe zip-slip/symlink extraction checks, in-app staging while connected, atomic backup/swap with transient lock retry, conditional dependency/build skip, update journal for interrupted-update detection, automatic rollback on failure, manual Rollback button, and automatic reconnection). Strictly preserves `settings.json`, `peers.json`, `Workspace`, credentials, startup tasks, and active connections without manual PowerShell commands.
+- **Installation, setup & task conflict reliability:** Retained and improved `Install-Private-Desktop-Node.ps1` (plus `Install-TunnelClient.ps1` and `Install-Private-Desktop-Search.ps1`) with reparse-point checks, active-process lock detection, fast `ZipFile` extraction, timeouts, stale temp cleanup, and atomic self-recovery for incomplete/corrupt runtimes. Added duplicate-installation detection in `Setup-Private-Desktop.ps1`, peer-task conflict checks, consistent owner SID/`Execute`/`RunLevel`/`LogonType` diagnostics distinguishing live other installs from stale missing folders, hash-based build skipping in `Build-Private-PC-Helpers.ps1` and `Build-Private-Desktop-App.ps1`, Python dependency fingerprinting (`.private-desktop-reqs`), `-Repair` venv rebuild, stale-shortcut updating without hijacking live installs, and `winget` prerequisite hints.
+- **Automatic housekeeping (`src/start.ts`):** Expanded `pruneOldSessions()` (no duplication) with `realpath` containment / reparse-point guards to clean abandoned staging/temp files and dirs, leftover root `.manager-*.exe`/`.tmp` files, abandoned `update-backup` temp folders (preserving `previous`), and unused old `node-v*`/`tunnel-*`/`ripgrep-*` runtimes (only when unused by any running process). Added a 50 MiB total session-log disk cap, 8 MiB per-session log cap, and 6-hour periodic cleanup during long unattended runs.
+- **Reliability & sleep/wake resilience:** Added `persistent` unattended reconnect mode with wake-gap backoff reset and jitter in `src/supervisor.ts` (preserving deterministic `restartDelay`); handled `SIGBREAK`; cleared `Sessions` limit/prune timers and `shutdownTimer`; set `setMaxListeners(0)` on session/search emitters; added stale `peer-endpoint.dpapi` dead-port recovery in `src/peer-host.ts`; added Manager warm-controller read-action retry, `PowerModeChanged` resume refresh, and `RegisterWaitForSingleObject` single-instance wakeup (eliminating the 200 ms idle timer); added dead-socket early return and error cleanup in `src/bridge.ts`; and cleaned up `batchMover.close()`.
+- **Performance:** Cached `peers.json` by stat stamp in `src/peer.ts`; cached `settings.json` and `latestLog` in `Manager.ps1` with optional `includeSettings` skipping on passive polls and adaptive minimized polling (`30s`); reused `TextDecoder` in `src/files.ts`, skipped symlink `lstat` in `browse()`, doubled ripgrep search batches (`4 MiB` / `128` files) and directory IO queues (`32`); precomputed root arrays and doubled guard idle TTL (`120s`) in `src/local.ts`; raised registry PATH cache TTL to `60s` in `src/env.ts`; pre-filtered blocked credential inputs in `browser_snapshot` light-DOM scan; and raised bridge `keepAliveTimeout` to `15s`.
+
+## Version 2.4.0
+
+- Private checksum-verified Node.js 26 LTS runtime installed on demand.
+- Updated dependencies, reduced setup caches, and mode-specific startup warnings.
+
+## Version 2.3.0
+
+- **Routine mode relaxations:** Auto-allow non-dangerous authorized actions (`read_binary`, non-executable `write_binary` rejecting executable/script extensions and `MZ`/ELF/Mach-O/Java-class/`#!` headers, `edit_spreadsheet` for `.xls`/`.xlsm`, `read_url`, SSH `device_status`, isolated `browser_open`, and `browser_attach` with `list_tabs=true`); expanded read-only CMD/PowerShell diagnostics and Git subcommands in `terminal-review.ts`; and expanded safe dotfiles and project directories in `local.ts`. Dangerous, destructive, authenticated-session, and arbitrary shell operations remain gated.
+- **Review mode exemptions:** Exempt safe metadata and owned-session teardown tools (`system_info`, `list_local_drives`, `browser_close`, `stop_search`, `stop_process`, `resize_terminal`) from approval prompts even in Review mode.
+- **Unrestricted mode:** Added `unrestricted` mode across `local.ts` (`AsyncLocalStorage`-scoped), `files.ts`, `sessions.ts`, `extras.ts` (including accessible drive enumeration in `localDriveInfo()`), `url.ts`, `public-url.py` (HTTP/HTTPS, redirects, self-signed TLS), `browser.ts`, `bridge.ts`, `start.ts`, `peer-host.ts`, `Start-Probe.ps1`, `scripts/launchers/Start-Private-PC-Unrestricted.cmd`, `Manager.ps1`, and the Windows app **Approval mode** dropdown with a 1-time warning and hidden approval/restriction checkboxes on Settings.
+- **UI disconnect & tool descriptions:** Launched `Private Desktop.exe` detached from `PrivatePC-v2.exe`'s kill-on-job-close job object via the desktop shell (`ShellWindows` COM / `explorer.exe` fallback) in `windows/Helper.cs` so disconnecting from the UI no longer closes the window; removed stale unconditional `"Explicit ChatGPT approval"` descriptions on browser and other tools; and added `phase=output | mode=unrestricted` audit logging.
+- **Startup & search performance:** Reused a persistent warm `pwsh.exe` controller in `Manager.cs`/`Manager.ps1` with reused `Schedule.Service` COM connection, reused `HttpClient`, preloaded task forwarding, and cached profile metadata/version (dropping repeated status polls from 385–730 ms to 6–23 ms); optimized `Start-Probe.ps1`; and added zero-allocation search budgeting and direct jump paths in `files.ts` and `regex.ts`.
+
+## Version 2.2.2
+
+- **Browser & screenshot reliability:** Single-capture `quality=75` screenshot flow with direct Python downscaling (avoiding redundant lower-quality CDP captures and re-encoding artifacts) plus automatic `quality=45`/`20` CDP fallback when the Python image worker is unavailable; `animations: "disabled"` retry on capture stalls in both isolated and attached sessions; live viewport checks rejecting minimized/zero-size viewports; clearer `browser_stage=screenshot` timeout diagnostics; and PDF page rendering now respects `max_dimension` up to 2400 px.
+- **Browser lifecycle & proxy resilience:** Multi-address IPv4/IPv6 failover and accurate `502`/`504` vs `403` status codes in `scopedProxy`; `page.on("crash")` cleanup in isolated and attached sessions; automatic dismissal of blocking JS dialogs in isolated sessions (with dialog-type-only diagnostics); redacted `pageerror` capture in `include_diagnostics=true`; bounded parallel tab-title reads with fault isolation in `list_tabs`; disconnect timeout on failed `attach`; and detached-element target cleanup in `action`.
+- **Cross-cutting reliability:** Multi-address failover and trimmed `Content-Encoding` handling in `public-url.py`; `AbortSignal` forwarding into `formatOp`, `pdfSource`, `editLegacyXls`, `readBatch`, `change`, and `putBinary` file reads; early abort check before queuing writes in `modify()`; preserving completed status in `Sessions.start()` when exit races with abort; guarded pipe flush wait in `Helper.cs`; and full `tunnel.upstream_status` area matching in `Manager.ps1`.
+
+## Version 2.2.1
+
+- **Dependency refresh:** Updated MCP SDK to 1.32.3, Playwright Core to 1.66.1, TypeScript to 7.1.2 and pypdf to 7.4.2, and the isolated pip installer to 26.3.1; refreshed the compatible npm lockfile. Node 24 type definitions and pinned tunnel/ripgrep releases remain current for their supported versions.
+
+- **Repository organization:** Reduced the tracked root to 15 entries; moved administrative scripts, optional launchers, config templates, icons, Python requirements and vendored utilities into their corresponding folders. Preserved stable setup, normal launch, and scheduled-task entry points.
+
+- **Optional Routine GitHub changes:** Local, off-by-default owner setting for supported GitHub CLI write operations and explicit repository REST mutations. Includes repository and file deletion. Retains review for credential and security changes, arbitrary shell commands, local Git mutations and unrecognized operations. Routine also recognizes read-only Git grep and committed blob inspection.
+
+- **Single-border review card (`device-review-v6.html`):** Removed the duplicate inner border/radius and `max-width: 680px` cap inside ChatGPT's host frame (`prefersBorder: true`) so the approval card spans full width with balanced padding and aligned controls.
+- **Expanded safe Routine Git/PowerShell approvals:** Recognized `git log`/`rev-list` `-<N>` and `-n<N>` counts (e.g. `git status --short; git log -1 --oneline; git remote -v`), `git status -uno`/`-unormal`/`-uall`, `git log` safe flags (`--no-walk`, `--branches`, `--tags`, `--remotes`, `--follow`, `--full-history`, `--topo-order`, `--date-order`), `git stash list` (optional count/`--oneline`), summary-only `git stash show`, `git worktree list`, `git submodule status`, `git reflog`, PowerShell `Group-Object` (no scriptblocks), and PowerShell `echo` for safe text.
+- **Startup speedups:** Overlapped `desktop.ts`/`local.ts` module loading with `checkExecutable()` and credential reads, moved old session log pruning off the synchronous startup critical path using async `fs/promises`, and tightened initial readiness polling from `100 ms` to `40 ms`.
+
+## Version 2.2.0
+
+- **Tunnel diagnostics & protocol compatibility:** `server/discover` probes (including newer `MCP-Protocol-Version` headers) return a standard JSON-RPC `-32601` (HTTP 200) instead of HTTP 400 (`id: null`), preventing false upstream-tunnel warnings on fallback to `initialize`. `createTunnelLogParser` now separates `tunnel.local_bridge_status` from `tunnel.upstream_status` using only allowlisted fields (`level`, `area`, `rpc_method`, `failure_source`, `error_kind`, `error_code`) and reports automatic-recovery behavior clearly in the console without exposing credentials, headers, or payloads.
+- **Tool consolidation (66 → 62 visible tools, down from 76 in v2.0.0):** Consolidated `read_file_sections` into `read_file_lines` (`sections`), `edit_blocks` into `edit_files`, `search_files` into `start_search` (now defaulting `wait_for="page"`), `edit_legacy_spreadsheet` and `edit_macro_spreadsheet` into `edit_spreadsheet` (preserving mandatory ChatGPT review for `.xls` and `.xlsm`), and `who_am_i` into `get_config`.
+- **New capabilities:** Added `diff_files` (bounded unified diff between two files or proposed content without shell approval) and `archive_files` (safe `.zip` list/create/extract via the pooled Python worker with zip-slip/zip-bomb/no-overwrite guards). Enhanced `list_directory` (`format="tree"`, `exclude_directories`), `delete_file` (batch `additional` up to 32 hash-verified deletions), and `read_process_output` (`filter`/`invert` line filtering).
+- **Performance:** Moved `move_file` (single and batch) and `process_info` into `PrivatePC-v2.exe` (`move-stream` and `process-info`), eliminating ~320–350 ms PowerShell startup per call; eliminated double `open`/`fstat`/8 KiB reads for >64 KiB files in content search; skipped `lstat`/`realpath` on non-matching files during name-only `list_directory` queries; grouped `read_file_lines` sections under shared directory guards; extended idle Python format worker TTL to 5 minutes; and passed `AbortSignal` into `read_file` text reads and `read_binary`.
+- **Browser reliability:** Added Brave support (`brave://inspect/#remote-debugging`) to `browser_attach`, consent-gated `list_tabs=true` discovery (HTTPS origins and redacted titles only, immediate disconnect), bounded redacted console/network error capture (`include_diagnostics=true` on `browser_snapshot`), and automatic `animations: "disabled"` screenshot retry on attached-tab timeouts.
+- **Routine commands:** Added `pnpm`/`yarn`/`bun`/`uv`/`docker` version checks and `git stash list` to safe read-only Routine diagnostics.
+
+## Version 2.1.0
+
+Native ChatGPT-style approval review UI (`device-review-v5.html`) with anti-flash `review_status` gating and settled-state tracking, structural read-only `gh api` / Git / `Where-Object` Routine classification, fixed `browser_attach` 403/timeout diagnostics and abortable `connectOverCDP`, stat-cached ripgrep verification, reused MCP Zod schemas and presentation metadata across HTTP POSTs, faster light-DOM `browser_snapshot` and high-DPI `browser_screenshot` downscaling, wider NTFS batch concurrency, and consolidated tool surface (78 → 68 tools: removed redundant `get_file_info`, `hash_file`, `read_multiple_files`, `interact_with_process`, `force_terminate`, `get_recent_tool_calls`, `edit_block`, `read_document`, `read_spreadsheet`, and `write_docx`; added `data_only` to `read_file` and `recent` to `list_remote_tool_calls`).
+
+## Version 2.0.0
+
+Pooled persistent directory-guard and Python document workers, light-DOM batched `browser_snapshot` with high-DPI screenshot downscaling, parallel directory reads in content search, safe metadata-only upstream tunnel HTTP status logging (`429`/`401`/`403`/`5xx`), optional `include_sha256` on `file_info`, leaner tool schemas, and Windows manager UI polish (status indicator dot, wrapping footer notice, unsaved-tab indicators, `View log`, API key show/hide toggle, and `F5` refresh).
+

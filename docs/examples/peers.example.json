@@ -1,0 +1,13 @@
+[
+  {
+    "id": "laptop",
+    "name": "My laptop",
+    "host": "alice@192.168.1.42"
+  },
+  {
+    "id": "office-pc",
+    "name": "Office PC",
+    "host": "office-pc-ssh-alias",
+    "install": "C:/Users/your-user/PrivatePC"
+  }
+]

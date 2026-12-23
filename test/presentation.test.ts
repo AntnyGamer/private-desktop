@@ -1,0 +1,57 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {desktop} from "../src/desktop.ts";
+import {consoleMessage,serverIcon} from "../src/presentation.ts";
+import pkg from "../package.json" with { type: "json" };
+
+test("all desktop tools advertise readable titles and bounded invocation status messages",async t=>{
+  const app=desktop(()=>{},false,undefined,true);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const server=app.server(),client=new Client({name:"presentation-check",version:"1"});
+  t.after(async()=>{await client.close();await server.close();await app.close();});
+  await server.connect(b);await client.connect(a);
+  const info=client.getServerVersion();
+  assert.equal(info?.title,"Private Desktop");
+  assert.equal(info?.version,pkg.version);
+  for(const name of ["get_config","get_capabilities"]){
+    const reply=await client.callTool({name,arguments:{}});
+    assert.ok(!reply.isError);
+    assert.equal(JSON.parse((reply.content as {text:string}[])[0]!.text).version,pkg.version);
+  }
+  assert.deepEqual(info?.icons,[serverIcon]);
+  const png=Buffer.from(serverIcon.src.split(",")[1]!,"base64");
+  assert.equal(png.subarray(0,8).toString("hex"),"89504e470d0a1a0a");
+  const {tools}=await client.listTools();
+  const marked:Record<string,string>={delete_file:"⚠️",kill_process:"⚠️",browser_resume:"🔐",shutdown:"🔌"};
+  for(const tool of tools){
+    assert.ok(tool.title?.trim(),tool.name);
+    for(const key of ["openai/toolInvocation/invoking","openai/toolInvocation/invoked"]){
+      const value=tool._meta?.[key];
+      assert.equal(typeof value,"string",tool.name+" "+key);
+      const marker=key.endsWith("/invoking")?marked[tool.name]:undefined;
+      if(marker) assert.ok((value as string).startsWith(marker+" "),tool.name);
+      assert.ok((value as string).length<=64,tool.name+" "+key);
+    }
+  }
+  assert.equal(new Set(tools.map(x=>x.name)).size,tools.length);
+});
+
+test("console summarizes routine calls while preserving approvals and failure details",()=>{
+  for(const stage of ["requested","approval.not_required","approval.granted","execution.started","execution.completed"])
+    assert.equal(consoleMessage("tool.read_file."+stage+" | call=sample"),undefined);
+  assert.equal(consoleMessage("initialize"),undefined);
+  assert.equal(consoleMessage("tools/list"),undefined);
+  assert.equal(consoleMessage("tool.read_file.returned | call=sample | elapsed=28ms"),"Read file completed (28ms)");
+  assert.equal(consoleMessage("tool.read_file.returned | call=sample"),"Read file completed");
+  assert.equal(consoleMessage("tool.read_file.returned | call=sample | elapsed=28ms",undefined,true),"Read file completed (28ms).");
+  assert.match(consoleMessage("tool.browser_open.approval.waiting | phase=request")!,/approval/i);
+  assert.match(consoleMessage("tool.read_binary.approval.waiting | phase=output")!,/output/i);
+  const failed="tool.browser_open.failed | call=sample | reason=execution_timeout";
+  assert.equal(consoleMessage(failed),"⚠️ "+failed);
+  assert.equal(consoleMessage("tunnel.ready","Tunnel client reports ready."),"✅ Tunnel client reports ready.");
+  assert.equal(consoleMessage("doctor.failed | Preflight failed"),"⚠️ doctor.failed | Preflight failed");
+  assert.equal(consoleMessage("doctor.passed","Preflight passed."),"Preflight passed.");
+  assert.equal(consoleMessage("tunnel.reconnecting | delay_ms=4000"),"tunnel.reconnecting | delay_ms=4000");
+});

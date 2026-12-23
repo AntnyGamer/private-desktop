@@ -1,0 +1,23 @@
+node_modules/
+.runtime/
+*.log
+*.key
+*.local.json
+.env*
+*.dpapi
+
+peers.json
+
+# Per-machine configuration and user data
+/settings.json
+/Workspace/
+*.pem
+*.pfx
+*.p12
+*.ppk
+*.zip
+__pycache__/
+*.pyc
+
+/Private Desktop.exe
+/.manager-*.exe
