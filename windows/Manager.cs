@@ -21,6 +21,7 @@ internal sealed class PrivateDesktopManager : Form
 {
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     private void BringToForeground()
     {
         if (IsDisposed || !IsHandleCreated) return;
@@ -342,6 +343,8 @@ internal sealed class PrivateDesktopManager : Form
     private static void LineBox(TextBox box)
     {
         box.BorderStyle = BorderStyle.FixedSingle; box.Font = new Font("Segoe UI", 11); box.Width = 640;
+        box.HandleCreated += delegate { SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16))); };
+        if (box.IsHandleCreated) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16)));
     }
     private static void MultiBox(TextBox box)
     {
