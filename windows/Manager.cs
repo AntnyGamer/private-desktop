@@ -257,6 +257,7 @@ internal sealed class PrivateDesktopManager : Form
             }
             e.Graphics.Clear(Parent == null ? Background : Parent.BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
             float inset = stroke / 2f;
             var box = new RectangleF(inset, inset, ClientSize.Width - stroke, ClientSize.Height - stroke);
