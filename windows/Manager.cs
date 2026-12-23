@@ -21,6 +21,7 @@ internal sealed class PrivateDesktopManager : Form
 {
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     private void BringToForeground()
     {
         if (IsDisposed || !IsHandleCreated) return;
@@ -85,8 +86,9 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Timer timer = new Timer { Interval = NormalPoll };
     private readonly Stopwatch connecting = new Stopwatch();
     private string root, original, savedTunnel, latestVersion = "", rollbackVersion = "";
-    private int savedMode, lastMode = 1, revision;
-    private bool running, managed, autoStart, valid, busy, dirty, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
+    private int savedMode, lastMode = 0, revision;
+    private string savedSettingsState, savedAdvancedState;
+    private bool running, managed, autoStart, valid, busy, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
     private bool updateAvailable, rollbackAvailable, updateCheckRunning, autoUpdateChecked, updateErrorShown, launchingUpdater;
     private Process activeUpdaterProc;
     private Dictionary<string, object> settings;
@@ -342,6 +344,8 @@ internal sealed class PrivateDesktopManager : Form
     private static void LineBox(TextBox box)
     {
         box.BorderStyle = BorderStyle.FixedSingle; box.Font = new Font("Segoe UI", 11); box.Width = 640;
+        box.HandleCreated += delegate { if (!box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16))); };
+        if (box.IsHandleCreated && !box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16)));
     }
     private static void MultiBox(TextBox box)
     {
@@ -435,8 +439,9 @@ internal sealed class PrivateDesktopManager : Form
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(connection, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
-        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Routine — non-dangerous authorized actions", "Review — individual approvals", "Unrestricted — no approvals or restrictions"});
-        mode.SelectedIndex = 1; Field(connection, "Approval mode", mode);
+        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Review — individual approvals", "Routine — non-dangerous authorized actions", "Unrestricted — no approvals or restrictions"});
+        mode.SelectedIndex = 0; Field(connection, "Approval mode", mode);
+        mode.Margin = new Padding(0, 0, 0, 12);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
@@ -679,9 +684,9 @@ internal sealed class PrivateDesktopManager : Form
             UpdateModeVisibility();
             UpdateTabTitles();
         };
-        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
-        foreach (CheckBox b in new[]{writable, review, autoDelete, autoPreview, autoBrowser, autoGitHub, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
-        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ dirty = true; UpdateTabTitles(); } };
+        foreach (TextBox b in new[]{workspace, drives, workspaceCommands, roots, paths, hosts, blocked}) b.TextChanged += delegate { if(!updating){ UpdateTabTitles(); } };
+        foreach (CheckBox b in new[]{writable, review, autoDelete, autoPreview, autoBrowser, autoGitHub, ps, cmd, ssh}) b.CheckedChanged += delegate { if(!updating){ UpdateTabTitles(); } };
+        foreach (NumericUpDown b in new[]{minutes,sessions,output,edit}) b.ValueChanged += delegate { if(!updating){ UpdateTabTitles(); } };
         Controls.Add(tabs); Controls.Add(noticeBar); Controls.Add(header);
         KeyPreview = true;
         KeyDown += async delegate(object sender, KeyEventArgs e) {
@@ -759,11 +764,18 @@ internal sealed class PrivateDesktopManager : Form
     private static void SetTabTitle(TabPage page, string title) {
         if (page.Text != title) page.Text = title;
     }
+    private string SettingsState() {
+        return Json.Serialize(new object[] { workspace.Text, drives.Text, writable.Checked, review.Checked, autoDelete.Checked, autoPreview.Checked, autoBrowser.Checked, autoGitHub.Checked, ps.Checked, cmd.Checked, ssh.Checked });
+    }
+    private string AdvancedState() { return Json.Serialize(new object[] { minutes.Value, sessions.Value, output.Value, edit.Value, roots.Text, workspaceCommands.Text, paths.Text, hosts.Text, blocked.Text }); }
+    private bool SettingsEdited() { return savedSettingsState != null && SettingsState() != savedSettingsState; }
+    private bool AdvancedEdited() { return savedAdvancedState != null && AdvancedState() != savedAdvancedState; }
+    private bool dirty { get { return SettingsEdited() || AdvancedEdited(); } }
     private void UpdateTabTitles() {
         if (tabs.TabPages.Count < 4) return;
         SetTabTitle(tabs.TabPages[0], ProfileEdited() ? "Connection •" : "Connection");
-        SetTabTitle(tabs.TabPages[1], dirty ? "Settings •" : "Settings");
-        SetTabTitle(tabs.TabPages[2], dirty ? "Advanced •" : "Advanced");
+        SetTabTitle(tabs.TabPages[1], SettingsEdited() ? "Settings •" : "Settings");
+        SetTabTitle(tabs.TabPages[2], AdvancedEdited() ? "Advanced •" : "Advanced");
         SetTabTitle(tabs.TabPages[3], devicesEdited ? "Devices •" : "Devices");
     }
     private void OpenLatestLog() {
@@ -821,7 +833,7 @@ internal sealed class PrivateDesktopManager : Form
             roots.Lines = extra == null ? new string[0] : extra.Select(pair => pair.Key + "=" + Convert.ToString(pair.Value)).ToArray();
             workspaceCommands.Lines = Values(cfg,"workspaceCommands");
             paths.Lines = Values(cfg,"terminalPath"); hosts.Lines = Values(cfg,"sshHosts"); blocked.Lines = Values(cfg,"blockedTerms");
-            settings = cfg; original = json; dirty = false;
+            settings = cfg; original = json; savedSettingsState = SettingsState(); savedAdvancedState = AdvancedState();
         } finally { updating = false; }
     }
     private void ApplyStatus(Dictionary<string,object> data, bool reload, bool loadProfile = false)
@@ -873,7 +885,7 @@ internal sealed class PrivateDesktopManager : Form
             try {
                 savedTunnel = tunnel.Text = TextValue(data,"tunnel");
                 string m = TextValue(data,"mode");
-                savedMode = lastMode = mode.SelectedIndex = m == "unrestricted" ? 2 : m == "routine" ? 0 : 1;
+                savedMode = lastMode = mode.SelectedIndex = m == "unrestricted" ? 2 : m == "routine" ? 1 : 0;
                 if (savedMode == 2) unrestrictedWarned = true;
             } finally { updating = false; }
             UpdateModeVisibility();
@@ -1186,8 +1198,8 @@ internal sealed class PrivateDesktopManager : Form
     private async Task SaveProfile(bool reconnect)
     {
         if (running && !Confirm("Disconnect the current connection, save the new profile and start it again? Active work will stop.")) return;
-        if (mode.SelectedIndex == 0 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
-        var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 0 ? "routine" : "review"; r["reconnect"] = reconnect;
+        if (mode.SelectedIndex == 1 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
+        var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 1 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
         key.Clear(); showKey.Checked = false; UpdateTabTitles(); await Execute(r,false);
     }
