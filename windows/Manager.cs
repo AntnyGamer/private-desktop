@@ -393,7 +393,7 @@ internal sealed class PrivateDesktopManager : Form
         stateRow.Controls.Add(statusDot); stateRow.Controls.Add(state);
         Add(connection, stateRow);
         detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0);
-        detail.Margin = new Padding(21, 0, 3, 7); wrappingLabels.Add(detail); Add(connection, detail);
+        detail.Margin = new Padding(21, 2, 3, 10); wrappingLabels.Add(detail); Add(connection, detail);
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -425,13 +425,13 @@ internal sealed class PrivateDesktopManager : Form
         Add(connection, Section("Connection profile"));
         profileState.AutoSize = true;
         profileState.ForeColor = Muted;
-        profileState.Margin = new Padding(0, 0, 0, 4);
+        profileState.Margin = new Padding(0, 2, 0, 6);
         wrappingLabels.Add(profileState);
         Add(connection, profileState);
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(connection, "Tunnel ID", tunnel);
         Field(connection, "New API key", key);
-        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 0, 18, 2);
+        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 4, 14, 4);
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(connection, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
@@ -444,7 +444,7 @@ internal sealed class PrivateDesktopManager : Form
         Add(connection, Section("Updates"));
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
-        updateLabel.Margin = new Padding(0, 2, 0, 4);
+        updateLabel.Margin = new Padding(0, 4, 0, 6);
         wrappingLabels.Add(updateLabel);
         Add(connection, updateLabel);
         checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
