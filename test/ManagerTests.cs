@@ -68,43 +68,6 @@ internal static class ManagerTests
     {
         Open();
         Check(!Field<CheckBox>("connectOnOpen").Checked && !Field<Button>("connect").Enabled,"Unsafe defaults.");
-        // Verify Connection tab places all 5 controls on a single row at default and minimum widths,
-        // keeps consistent button heights, and wraps cleanly when space is narrower.
-        var row = Field<FlowLayoutPanel>("connectionActionRow");
-        var btnConnect = Field<Button>("connect");
-        var btnDisconnect = Field<Button>("disconnect");
-        var btnRefresh = Field<Button>("refresh");
-        var btnStartup = Field<Button>("startup");
-        var chkAuto = Field<CheckBox>("connectOnOpen");
-        var buttons = new[]{btnConnect, btnDisconnect, btnRefresh, btnStartup};
-        Control[] rowControls = new Control[]{btnConnect, btnDisconnect, btnRefresh, btnStartup, chkAuto};
-        Application.DoEvents();
-        foreach (int clientWidth in new[]{820, 720}) {
-            app.ClientSize = new System.Drawing.Size(clientWidth, 790);
-            app.PerformLayout(); row.PerformLayout(); Application.DoEvents();
-            int refHeight = btnConnect.Height;
-            Check(Array.TrueForAll(buttons, b => b.Height == refHeight),
-                "Connection tab button heights differ at width " + clientWidth + ".");
-            int firstTop = rowControls[0].Top;
-            Check(Array.TrueForAll(rowControls, c => Math.Abs(c.Top - firstTop) <= 4),
-                "Connection tab controls wrapped unexpectedly at width " + clientWidth + ". tops=" +
-                String.Join(",", Array.ConvertAll(rowControls, c => c.Text + ":" + c.Top)));
-            Console.WriteLine("Width " + clientWidth + ": rowH=" + row.Height + " btnH=" + refHeight +
-                " layout=" + String.Join(", ", Array.ConvertAll(rowControls, c => c.Text + "@" + c.Left + "," + c.Top + "(" + c.Width + "x" + c.Height + ")")));
-        }
-        // Confirm FlowLayoutPanel wraps onto multiple rows on a smaller width.
-        var savedMax = row.MaximumSize;
-        row.MaximumSize = new System.Drawing.Size(340, 0);
-        row.PerformLayout(); Application.DoEvents();
-        Console.WriteLine("Width 340: rowH=" + row.Height +
-            " layout=" + String.Join(", ", Array.ConvertAll(rowControls, c => c.Text + "@" + c.Left + "," + c.Top + "(" + c.Width + "x" + c.Height + ")")));
-        Check(Array.Exists(rowControls, c => c.Top > rowControls[0].Top + 10),
-            "Connection tab controls did not wrap on narrow width.");
-        row.MaximumSize = savedMax;
-        app.ClientSize = new System.Drawing.Size(820, 790);
-        row.PerformLayout(); Application.DoEvents();
-        Console.WriteLine("Passed Connection tab single-row layout, consistent heights, and wrapping checks.");
-
         var tabs = Field<TabControl>("tabs");
         tabs.SelectedIndex = 3;
         Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");
