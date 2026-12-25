@@ -1,5 +1,19 @@
 # Changelog
 
+## Version 1.2.1
+
+- **Windows app startup performance (4.4× faster warm `ctor + Show`):** Suspended layout across `CardPanel`, `BufferedTable`, `BufferedTabPage`, `header`, `noticeBar`, `tabs`, and the `Form` during construction; moved `UpdateWrapWidths()` and `UpdateModeVisibility()` ahead of layout release (eliminating a 1.23 s `MaximumSize` cascade and 221 ms visibility cascade); kept inactive tabs (`Settings`, `Advanced`, `Devices`) suspended until first visit; pre-clamped initial `ClientSize` height before `Show()`; cached GDI `Font` instances by `(family, size, style)` (removing per-paint `Font` allocation/disposal in `BufferedTabs.OnPaint`); skipped no-op updates in `PillLabel.SetStyle()` and `UpdateWrapWidths()`; and added `PrewarmController()` in `OnLoad` on visible launches to boot the embedded `pwsh.exe` controller in parallel with `Show()`. Warm constructor dropped **2,649 ms → 210 ms** (12.6× faster), `Show()` dropped **783 ms → 571 ms**, and combined `ctor + Show` dropped **3,432 ms → 781 ms**.
+- **Runtime & console/command performance:**
+  - `src/pty-worker.ts` & `src/sessions.ts`: Replaced `zod` schema imports (`62.6 ms`), `local.ts`/`env.ts` imports (`60.7 ms`), and duplicate `getTerminalEnv()` / `reg.exe query` (`66.0 ms`) with strict inline validation, resolved `bin` passed in the launch message, and inherited `process.env` — cutting native ConPTY worker cold imports **123.2 ms → 11.6 ms** (**~177 ms saved per native terminal launch**).
+  - `src/sessions.ts`: Precomputed `blockedTermsLower` and single-pass `text.toLowerCase()` in `permitted()`; replaced `this.list().filter(...)` active-session counting in `validateStart()` with a direct loop; capped `waitFor="prompt"` tail slicing to the last 2,048 chars (avoiding multi-MB slices on noisy builds); skipped `JSON.stringify(output)` when `output.length <= 15000`; hoisted `execFileAsync`.
+  - `src/extras.ts`: Hoisted `execFileAsync` to module scope for `processInfo()` and `killReviewedProcess()`.
+  - `src/desktop.ts`: Stored `bytes` once in `results` (avoiding repeated `Buffer.byteLength` scans during `pruneResults()`/`remember()`) and collapsed `get_usage_stats()` multi-pass scans and `sessions.list()` into a single loop.
+  - `src/env.ts`: Built one lowercase lookup `Map` per `getBaseSystemEnv()` call instead of scanning `Object.entries(source)` on every missing key.
+  - `src/bridge.ts`: Hoisted `knownRpcMethods` to a module-level `Set` instead of allocating an array per HTTP POST.
+  - End-to-end `node src/start.ts --local` startup dropped **584 ms → 448 ms** (23% faster).
+- **Window height fix:** Reduced default `ClientSize` to `820×680` with `ClampToScreenWorkArea()` (≤80% working-area height, ≤90% width, re-centered) so the manager fits comfortably without filling the full screen height (`836×644` / `820×605` client on `1536×816`).
+- **Tab-switch tearing fix & speed:** Added `ApplyOpaqueCardChildren()`, double-buffered `BufferedTabPage`/`BufferedTable`, `WM_SETREDRAW` + `SuspendLayoutTree`/`ResumeLayoutTree` + synchronous `RedrawWindow(..., RDW_ALLCHILDREN | RDW_UPDATENOW)` across `OnMouseDown` and `TCM_SETCURSEL` (preserving `m.Result`), and per-tab layout-width caching (`laidOutWidths[]`). Real click switches now render atomically with zero partial-render artifacts: first visit **60 ms / 100 ms / 69 ms / 30 ms**, warm **16 ms / 28 ms / 22 ms / 34 ms** (down from 905 ms to `Settings` and 397 ms to `Connection`).
+
 ## Version 1.2.0
 
 - **Tool surface (62 → 64 visible tools):** Merged `read_image` and `render_pdf_page` into `read_file` (`render_page`, `page`) and `write_spreadsheet` into `write_file`; added `diff_files`, `archive_files`, `replace_in_files` (multi-file preview + SHA-256-preflighted literal/regex replace), `remove_directory` (empty permanent/recycle or recursive Recycle Bin), `read_sqlite` (read-only stdlib SQLite with C-level authorizer and 3s deadline), and `mode="recycle"` on `delete_file`.

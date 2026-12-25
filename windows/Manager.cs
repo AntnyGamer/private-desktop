@@ -22,6 +22,60 @@ internal sealed class PrivateDesktopManager : Form
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+    private const int WM_SETREDRAW = 0x000B;
+    private const uint RDW_INVALIDATE = 0x0001;
+    private const uint RDW_ERASE = 0x0004;
+    private const uint RDW_ALLCHILDREN = 0x0080;
+    private const uint RDW_UPDATENOW = 0x0100;
+    private static void PaintControlNow(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero) RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    private static void SuspendLayoutTree(Control root)
+    {
+        root.SuspendLayout();
+        foreach (Control child in root.Controls) {
+            if (child.HasChildren) SuspendLayoutTree(child);
+        }
+    }
+    private static void ResumeLayoutTree(Control root, bool performLayout)
+    {
+        foreach (Control child in root.Controls) {
+            if (child.HasChildren) ResumeLayoutTree(child, false);
+        }
+        root.ResumeLayout(performLayout);
+    }
+    private static void ApplyOpaqueCardChildren(Control root, Color cardBack)
+    {
+        foreach (Control child in root.Controls) {
+            if (child is CardPanel || child is InputFrame || child is Button || child is TextBox ||
+                child is ComboBox || child is NumericUpDown || child is DataGridView || child is PictureBox || child is PillLabel) {
+                continue;
+            }
+            if ((child is Label || child is CheckBox || child is FlowLayoutPanel || child is TableLayoutPanel) &&
+                child.BackColor == Color.Transparent) {
+                child.BackColor = cardBack;
+            }
+            if (child.HasChildren) ApplyOpaqueCardChildren(child, cardBack);
+        }
+    }
+    private static void ReleaseBuildTree(Control root)
+    {
+        foreach (Control child in root.Controls) {
+            if (child.HasChildren) ReleaseBuildTree(child);
+            CardPanel card = child as CardPanel;
+            if (card != null) {
+                ApplyOpaqueCardChildren(card, card.BackColor);
+                card.ReleaseBuildLayout();
+                continue;
+            }
+            BufferedTable tbl = child as BufferedTable;
+            if (tbl != null) { tbl.ReleaseBuildLayout(); continue; }
+            BufferedTabPage page = child as BufferedTabPage;
+            if (page != null) page.ReleaseBuildLayout();
+        }
+    }
     private void BringToForeground()
     {
         if (IsDisposed || !IsHandleCreated) return;
@@ -72,9 +126,45 @@ internal sealed class PrivateDesktopManager : Form
         } catch {}
         return fallback;
     }
-    private static Font UiFont(float size, FontStyle style = FontStyle.Regular) { return new Font(UiFontFamily, size, style); }
-    private static Font DisplayFont(float size, FontStyle style = FontStyle.Regular) { return new Font(DisplayFontFamily, size, style); }
-    private static Font MonoFont(float size) { return new Font(MonoFontFamily, size, FontStyle.Regular); }
+    private struct FontKey : IEquatable<FontKey>
+    {
+        public readonly string Family;
+        public readonly float Size;
+        public readonly FontStyle Style;
+        public FontKey(string family, float size, FontStyle style)
+        {
+            Family = family; Size = size; Style = style;
+        }
+        public bool Equals(FontKey other)
+        {
+            return Size == other.Size && Style == other.Style && String.Equals(Family, other.Family, StringComparison.Ordinal);
+        }
+        public override bool Equals(object obj) { return obj is FontKey && Equals((FontKey)obj); }
+        public override int GetHashCode()
+        {
+            unchecked {
+                int h = Family != null ? Family.GetHashCode() : 0;
+                h = (h * 397) ^ Size.GetHashCode();
+                return (h * 397) ^ (int)Style;
+            }
+        }
+    }
+    private static readonly Dictionary<FontKey, Font> FontCache = new Dictionary<FontKey, Font>();
+    private static Font CachedFont(string family, float size, FontStyle style)
+    {
+        FontKey key = new FontKey(family, size, style);
+        Font f;
+        lock (FontCache) {
+            if (!FontCache.TryGetValue(key, out f)) {
+                f = new Font(family, size, style);
+                FontCache[key] = f;
+            }
+        }
+        return f;
+    }
+    private static Font UiFont(float size, FontStyle style = FontStyle.Regular) { return CachedFont(UiFontFamily, size, style); }
+    private static Font DisplayFont(float size, FontStyle style = FontStyle.Regular) { return CachedFont(DisplayFontFamily, size, style); }
+    private static Font MonoFont(float size) { return CachedFont(MonoFontFamily, size, FontStyle.Regular); }
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
     private static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
     private void ApplyModernChrome()
@@ -375,8 +465,14 @@ internal sealed class PrivateDesktopManager : Form
         private readonly Color fill;
         private readonly Color border;
         private readonly float radius;
+        private bool buildSuspended = true;
+        public void ReleaseBuildLayout()
+        {
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+        }
         public CardPanel(Color fillColor, Color borderColor, float cornerRadius = 10f)
         {
+            SuspendLayout();
             fill = fillColor;
             border = borderColor;
             radius = cornerRadius;
@@ -443,6 +539,48 @@ internal sealed class PrivateDesktopManager : Form
     private sealed class BufferedTabs : TabControl
     {
         private int hovered = -1;
+        private bool switching;
+        private int[] laidOutWidths = new int[0];
+        public void InvalidatePageLayout(int index)
+        {
+            if (index >= 0 && index < laidOutWidths.Length) laidOutWidths[index] = -1;
+        }
+        private void EnsureLaidOutArray()
+        {
+            if (laidOutWidths.Length != TabCount) {
+                int[] next = new int[TabCount];
+                for (int i = 0; i < next.Length; i++) next[i] = i < laidOutWidths.Length ? laidOutWidths[i] : -1;
+                laidOutWidths = next;
+            }
+        }
+        private void SwitchPageAtomic(int fromIdx, int toIdx, Action doSwitch)
+        {
+            EnsureLaidOutArray();
+            switching = true;
+            TabPage oldPage = fromIdx >= 0 && fromIdx < TabCount ? TabPages[fromIdx] : null;
+            TabPage newPage = toIdx >= 0 && toIdx < TabCount ? TabPages[toIdx] : null;
+            BufferedTabPage newBtp = newPage as BufferedTabPage;
+            if (newBtp != null) newBtp.ReleaseBuildLayout();
+            bool needsLayout = newPage != null && laidOutWidths[toIdx] != ClientSize.Width;
+            if (oldPage != null) SuspendLayoutTree(oldPage);
+            if (newPage != null) SuspendLayoutTree(newPage);
+            SendMessage(Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try {
+                doSwitch();
+            } finally {
+                if (oldPage != null) ResumeLayoutTree(oldPage, false);
+                if (newPage != null) {
+                    ResumeLayoutTree(newPage, false);
+                    if (needsLayout) {
+                        newPage.PerformLayout();
+                        laidOutWidths[toIdx] = ClientSize.Width;
+                    }
+                }
+                SendMessage(Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                PaintControlNow(Handle);
+                switching = false;
+            }
+        }
         public BufferedTabs()
         {
             DoubleBuffered = true;
@@ -460,7 +598,38 @@ internal sealed class PrivateDesktopManager : Form
                 Marshal.StructureToPtr(rc, m.LParam, true);
                 return;
             }
+            // Freeze redraw and suppress redundant TableLayoutPanel re-measure across TCM_SETCURSEL.
+            if (m.Msg == 0x130C && IsHandleCreated && !switching) {
+                int target = m.WParam.ToInt32();
+                Message copy = m;
+                SwitchPageAtomic(SelectedIndex, target, delegate { base.WndProc(ref copy); });
+                m.Result = copy.Result;
+                return;
+            }
             base.WndProc(ref m);
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && IsHandleCreated) {
+                for (int i = 0; i < TabCount; i++) {
+                    if (GetTabRect(i).Contains(e.Location)) {
+                        if (i != SelectedIndex && TabPages[i].Enabled && !switching) {
+                            int target = i;
+                            SwitchPageAtomic(SelectedIndex, target, delegate { SelectedIndex = target; });
+                        }
+                        if (!Focused) Focus();
+                        return;
+                    }
+                }
+            }
+            base.OnMouseDown(e);
+        }
+        protected override void OnSelectedIndexChanged(EventArgs e)
+        {
+            BufferedTabPage btp = SelectedTab as BufferedTabPage;
+            if (btp != null) btp.ReleaseBuildLayout();
+            base.OnSelectedIndexChanged(e);
+            if (!switching && IsHandleCreated) PaintControlNow(Handle);
         }
         [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
         protected override void OnMouseMove(MouseEventArgs e)
@@ -512,7 +681,8 @@ internal sealed class PrivateDesktopManager : Form
                 Color fg = hc
                     ? (active ? SystemColors.Highlight : !enabled ? SystemColors.GrayText : SystemColors.ControlText)
                     : (!enabled ? Color.FromArgb(148, 163, 184) : active ? Accent : Muted);
-                using (var tf = UiFont(9.5f, active ? FontStyle.Bold : FontStyle.Regular)) {
+                Font tf = UiFont(9.5f, active ? FontStyle.Bold : FontStyle.Regular);
+                {
                     Size measured = TextRenderer.MeasureText(g, text, tf);
                     int textOffset = dirtyDot ? -5 : 0;
                     Rectangle tr = new Rectangle(r.X + textOffset, r.Y, r.Width, r.Height);
@@ -535,11 +705,31 @@ internal sealed class PrivateDesktopManager : Form
     }
     private sealed class BufferedTabPage : TabPage
     {
-        public BufferedTabPage(string title) : base(title) { DoubleBuffered = true; }
+        private bool buildSuspended = true;
+        public void ReleaseBuildLayout()
+        {
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+        }
+        public BufferedTabPage(string title) : base(title)
+        {
+            SuspendLayout();
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
     }
     private sealed class BufferedTable : TableLayoutPanel
     {
-        public BufferedTable() { DoubleBuffered = true; }
+        private bool buildSuspended = true;
+        public void ReleaseBuildLayout()
+        {
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+        }
+        public BufferedTable()
+        {
+            SuspendLayout();
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
     }
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
@@ -623,7 +813,10 @@ internal sealed class PrivateDesktopManager : Form
     private static Control LimitField(string text, NumericUpDown box)
     {
         var t = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 0, BackColor = Color.Transparent, Margin = new Padding(0, 0, 12, 0) };
-        Add(t, LabelOf(text, true)); Add(t, box); return t;
+        t.SuspendLayout();
+        Add(t, LabelOf(text, true)); Add(t, box);
+        t.ResumeLayout(false);
+        return t;
     }
     private static void Check(CheckBox box, string text)
     {
@@ -649,6 +842,7 @@ internal sealed class PrivateDesktopManager : Form
         }
         public void SetStyle(string text, Color bg, Color fg, Color edge)
         {
+            if (Text == text && fill == bg && ink == fg && border == edge) return;
             Text = text;
             fill = bg; ink = fg; border = edge;
             Size measured = TextRenderer.MeasureText(text ?? "", Font);
@@ -674,14 +868,27 @@ internal sealed class PrivateDesktopManager : Form
 
     public PrivateDesktopManager()
     {
+        SuspendLayout();
+        tabs.SuspendLayout();
+        noticeBar.SuspendLayout();
         Text = "Private Desktop"; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = UiFont(9.5f); ForeColor = Ink; BackColor = Background;
-        AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(820, 790); MinimumSize = new Size(720, 560);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        int initialHeight = 680;
+        try {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            int chromeH = SystemInformation.CaptionHeight + SystemInformation.FrameBorderSize.Height * 2 + 8;
+            int maxClientH = Math.Max(480, (int)(wa.Height * 0.80) - chromeH);
+            if (initialHeight > maxClientH) initialHeight = maxClientH;
+        } catch {}
+        ClientSize = new Size(820, initialHeight); MinimumSize = new Size(720, 520);
+        DoubleBuffered = true;
         StartPosition = FormStartPosition.CenterScreen;
         HandleCreated += delegate { ApplyModernChrome(); };
         if (IsHandleCreated) ApplyModernChrome();
 
         var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 78, ColumnCount = 3, RowCount = 2, Padding = new Padding(22, 14, 22, 8), BackColor = Background };
+        header.SuspendLayout();
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1122,6 +1329,19 @@ internal sealed class PrivateDesktopManager : Form
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
         UpdateWrapWidths();
         UpdateModeVisibility();
+        foreach (TabPage p in tabs.TabPages) ReleaseBuildTree(p);
+        BufferedTabPage firstPage = tabs.TabPages.Count > 0 ? tabs.TabPages[0] as BufferedTabPage : null;
+        if (firstPage != null) firstPage.ReleaseBuildLayout();
+        header.ResumeLayout(false);
+        noticeBar.ResumeLayout(false);
+        tabs.ResumeLayout(false);
+        ResumeLayout(true);
+        Load += delegate {
+            ClampToScreenWorkArea();
+            if (ShowInTaskbar && Opacity > 0 && !controllerDisposed) {
+                Task.Run(delegate { PrewarmController(); });
+            }
+        };
         timer.Tick += async delegate { if (!busy && !confirming && !IsDisposed) await RefreshStatus(false); };
         Shown += async delegate {
             if (ShowInTaskbar && Opacity > 0) BringToForeground();
@@ -1162,18 +1382,72 @@ internal sealed class PrivateDesktopManager : Form
         }
         base.Dispose(disposing);
     }
+    private void ClampToScreenWorkArea() {
+        if (StartPosition != FormStartPosition.CenterScreen) return;
+        Rectangle wa = Screen.FromControl(this).WorkingArea;
+        int maxH = Math.Max(MinimumSize.Height, (int)(wa.Height * 0.80));
+        int maxW = Math.Max(MinimumSize.Width, (int)(wa.Width * 0.90));
+        bool changed = false;
+        if (Height > maxH) { Height = maxH; changed = true; }
+        if (Width > maxW) { Width = maxW; changed = true; }
+        if (changed) CenterToScreen();
+    }
+    private int lastWrapWidth = -1;
     private void UpdateWrapWidths() {
+        int noticeMax = Math.Max(380, ClientSize.Width - 52);
+        Size noticeSize = new Size(noticeMax, 0);
+        if (notice.MaximumSize != noticeSize) notice.MaximumSize = noticeSize;
         int max = Math.Max(380, ClientSize.Width - 116);
-        notice.MaximumSize = new Size(Math.Max(380, ClientSize.Width - 52), 0);
-        foreach (var label in wrappingLabels) label.MaximumSize = new Size(max, 0);
+        if (max == lastWrapWidth) return;
+        lastWrapWidth = max;
+        Size labelSize = new Size(max, 0);
+        if (!IsHandleCreated) {
+            foreach (var label in wrappingLabels) {
+                if (label.MaximumSize != labelSize) label.MaximumSize = labelSize;
+            }
+            return;
+        }
+        BufferedTabs bt = tabs as BufferedTabs;
+        for (int i = 0; i < tabs.TabPages.Count; i++) {
+            if (i != tabs.SelectedIndex) {
+                SuspendLayoutTree(tabs.TabPages[i]);
+                if (bt != null) bt.InvalidatePageLayout(i);
+            }
+        }
+        try {
+            foreach (var label in wrappingLabels) {
+                if (label.MaximumSize != labelSize) label.MaximumSize = labelSize;
+            }
+        } finally {
+            for (int i = 0; i < tabs.TabPages.Count; i++) {
+                if (i != tabs.SelectedIndex) ResumeLayoutTree(tabs.TabPages[i], false);
+            }
+        }
+    }
+    private void PrewarmController()
+    {
+        if (controllerDisposed) return;
+        try {
+            if (!controllerLock.Wait(0)) return;
+            try {
+                if (!controllerDisposed) EnsureController();
+            } finally {
+                try { controllerLock.Release(); } catch (ObjectDisposedException) {}
+            }
+            if (controllerDisposed) StopController();
+        } catch {}
     }
     private void UpdateModeVisibility() {
         bool isUnrestricted = mode.SelectedIndex == 2;
         foreach (var control in restrictionControls) control.Visible = !isUnrestricted;
         unrestrictedSettingsNote.Visible = isUnrestricted;
         if (unrestrictedSettingsNote.Parent != null) unrestrictedSettingsNote.Parent.Visible = isUnrestricted;
-        if (restrictionControls.Count > 0 && restrictionControls[0].Parent != null) restrictionControls[0].Parent.PerformLayout();
-        if (tabs.TabPages.Count > 1) tabs.TabPages[1].PerformLayout();
+        if (tabs.SelectedIndex == 1 && restrictionControls.Count > 0 && restrictionControls[0].Parent != null) restrictionControls[0].Parent.PerformLayout();
+        if (tabs.TabPages.Count > 1) {
+            BufferedTabs bt = tabs as BufferedTabs;
+            if (bt != null) bt.InvalidatePageLayout(1);
+            if (tabs.SelectedIndex == 1) tabs.TabPages[1].PerformLayout();
+        }
     }
     private static void SetTabTitle(TabPage page, string title) {
         if (page.Text != title) {

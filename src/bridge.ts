@@ -6,6 +6,7 @@ import { createProbe, type Audit } from "./probe.ts";
 
 export const localHeader = "X-Private-PC";
 const probeMaxBody = 64 * 1024;
+const knownRpcMethods = new Set(["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"]);
 
 function deny(res: ServerResponse, status: number) {
   if (res.headersSent) return res.destroy();
@@ -76,7 +77,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
       return deny(res, 400);
     }
     const method = typeof body.method === "string"
-      ? (["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"].includes(body.method) ? body.method : "other")
+      ? (knownRpcMethods.has(body.method) ? body.method : "other")
       : "none";
     // Modern MCP clients (2026+) probe server/discover with newer MCP-Protocol-Version headers.
     // Responding with a standard JSON-RPC -32601 (HTTP 200) instead of letting the 2025-era SDK

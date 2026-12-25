@@ -46,14 +46,20 @@ function normalizedDriveRoot(systemRoot: string, source: NodeJS.ProcessEnv): str
   return "C:";
 }
 
-function readEnvCI(source: NodeJS.ProcessEnv, key: string): string | undefined {
+function readEnvCI(source: NodeJS.ProcessEnv, key: string, lowerCache?: Map<string, string | undefined>): string | undefined {
   const direct = source[key];
   if (direct !== undefined) return direct;
+  if (lowerCache) return lowerCache.get(key.toLowerCase());
   const lower = key.toLowerCase();
   for (const [k, v] of Object.entries(source)) {
     if (k.toLowerCase() === lower) return v;
   }
   return undefined;
+}
+function buildEnvLookup(source: NodeJS.ProcessEnv): Map<string, string | undefined> {
+  const map = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(source)) map.set(k.toLowerCase(), v);
+  return map;
 }
 
 export type BaseSystemEnv = Record<string, string | undefined> & {
@@ -69,27 +75,28 @@ export type BaseSystemEnv = Record<string, string | undefined> & {
 };
 
 export function getBaseSystemEnv(source: NodeJS.ProcessEnv = process.env): BaseSystemEnv {
-  const systemRoot = readEnvCI(source, "SystemRoot") || readEnvCI(source, "WINDIR") || "C:\\Windows";
+  const lookup = buildEnvLookup(source);
+  const systemRoot = readEnvCI(source, "SystemRoot", lookup) || readEnvCI(source, "WINDIR", lookup) || "C:\\Windows";
   const systemDrive = normalizedDriveRoot(systemRoot, source);
-  const userProfile = readEnvCI(source, "USERPROFILE");
-  const localAppData = readEnvCI(source, "LOCALAPPDATA") || (userProfile ? join(userProfile, "AppData", "Local") : undefined);
-  const appData = readEnvCI(source, "APPDATA") || (userProfile ? join(userProfile, "AppData", "Roaming") : undefined);
-  const programFiles = readEnvCI(source, "ProgramFiles") || readEnvCI(source, "ProgramW6432") || join(systemDrive + "\\", "Program Files");
-  const programFilesX86 = readEnvCI(source, "ProgramFiles(x86)") || join(systemDrive + "\\", "Program Files (x86)");
-  const programW6432 = readEnvCI(source, "ProgramW6432") || programFiles;
-  const programData = readEnvCI(source, "ProgramData") || join(systemDrive + "\\", "ProgramData");
+  const userProfile = readEnvCI(source, "USERPROFILE", lookup);
+  const localAppData = readEnvCI(source, "LOCALAPPDATA", lookup) || (userProfile ? join(userProfile, "AppData", "Local") : undefined);
+  const appData = readEnvCI(source, "APPDATA", lookup) || (userProfile ? join(userProfile, "AppData", "Roaming") : undefined);
+  const programFiles = readEnvCI(source, "ProgramFiles", lookup) || readEnvCI(source, "ProgramW6432", lookup) || join(systemDrive + "\\", "Program Files");
+  const programFilesX86 = readEnvCI(source, "ProgramFiles(x86)", lookup) || join(systemDrive + "\\", "Program Files (x86)");
+  const programW6432 = readEnvCI(source, "ProgramW6432", lookup) || programFiles;
+  const programData = readEnvCI(source, "ProgramData", lookup) || join(systemDrive + "\\", "ProgramData");
   const defaultHomeDrive = userProfile && /^[A-Za-z]:/.test(userProfile) ? userProfile.slice(0, 2) : systemDrive;
   const defaultHomePath = userProfile && /^[A-Za-z]:[\\/]/.test(userProfile) ? userProfile.slice(2) : undefined;
-  const temp = readEnvCI(source, "TEMP") || (localAppData ? join(localAppData, "Temp") : undefined);
-  const tmp = readEnvCI(source, "TMP") || temp;
+  const temp = readEnvCI(source, "TEMP", lookup) || (localAppData ? join(localAppData, "Temp") : undefined);
+  const tmp = readEnvCI(source, "TMP", lookup) || temp;
 
   const out: Record<string, string | undefined> = {};
   for (const key of BASE_ENV_KEYS) {
-    const val = readEnvCI(source, key);
+    const val = readEnvCI(source, key, lookup);
     if (val) out[key] = val;
   }
   out.SystemRoot = systemRoot;
-  out.WINDIR = readEnvCI(source, "WINDIR") || systemRoot;
+  out.WINDIR = readEnvCI(source, "WINDIR", lookup) || systemRoot;
   out.SystemDrive = systemDrive;
   out.ProgramFiles = programFiles;
   out["ProgramFiles(x86)"] = programFilesX86;
@@ -103,7 +110,7 @@ export function getBaseSystemEnv(source: NodeJS.ProcessEnv = process.env): BaseS
   if (temp) out.TEMP = temp;
   if (tmp) out.TMP = tmp;
   out.ComSpec = resolveCmd(out);
-  out.PATHEXT = repairPathExt(readEnvCI(source, "PATHEXT"));
+  out.PATHEXT = repairPathExt(readEnvCI(source, "PATHEXT", lookup));
   return out as BaseSystemEnv;
 }
 
