@@ -18,7 +18,7 @@ test("isolated Edge browser operates on a disposable fixture without accessing a
   assert.equal(manager.list().length,1);
   const id=opened.browser;
   const snapshot=await manager.snapshot(id,0,8000,0,30,signal);
-  assert.match(snapshot.text,/Fixture page/);
+  assert.match(snapshot.text??"",/Fixture page/);
   assert.doesNotMatch(JSON.stringify(snapshot),/placeholder/);
   const elements=snapshot.elements as {ref:string;label:string;editable:boolean}[];
   assert.ok(!elements.some(e=>e.label==="Password"));
@@ -32,7 +32,7 @@ test("isolated Edge browser operates on a disposable fixture without accessing a
   assert.ok(button);
   await manager.action(id,second.snapshot,button.ref,second.url,button.label,"click",undefined,signal);
   const third=await manager.snapshot(id,0,8000,0,30,signal);
-  assert.match(third.text,/ordinary sample/);
+  assert.match(third.text??"",/ordinary sample/);
   const scroll=await manager.scroll(id,600,signal);
   assert.ok(scroll.y>0);
   const shot=await manager.screenshot(id,signal);
@@ -97,9 +97,12 @@ test("browser action rejects changed destination, external links, and credential
   const signal=AbortSignal.timeout(30000);
   const opened=await manager.open(origin+"/",[],true,signal);
   const snap=await manager.snapshot(opened.browser,0,8000,0,30,signal);
-  const elements=snap.elements as {ref:string;label:string}[];
+  const elements=snap.elements as {ref:string;label:string;value?:string;hasValue?:boolean}[];
   assert.ok(!elements.some(e=>e.label==="API key"));
-  assert.doesNotMatch(JSON.stringify(elements),/initial textarea content|fingerprint|destination/);
+  assert.doesNotMatch(JSON.stringify(elements),/fingerprint|destination/);
+  const note=elements.find(e=>e.label==="Note");
+  assert.equal(note?.value,"initial textarea content");
+  assert.equal(note?.hasValue,true);
   const same=elements.find(e=>e.label==="Same label")!;
   const external=elements.find(e=>e.label==="External link")!;
   await new Promise(resolve=>setTimeout(resolve,1800));
@@ -123,7 +126,7 @@ test("isolated browser dismisses blocking dialogs, captures redacted pageerrors,
   const dlg=elements.find(e=>e.label==="Trigger alert")!;
   await manager.action(opened.browser,snap.snapshot,dlg.ref,snap.url,dlg.label,"click",undefined,signal);
   const after=await manager.snapshot(opened.browser,0,8000,0,30,signal,true);
-  assert.match(after.text,/Recovered/);
+  assert.match(after.text??"",/Recovered/);
   const consoleDiag=(after.diagnostics?.console??[]) as {level:string;text:string}[];
   assert.ok(consoleDiag.some(x=>x.level==="warning"&&/dismissed.*alert dialog/i.test(x.text)));
   assert.ok(!JSON.stringify(consoleDiag).includes("dialog-secret-123"));

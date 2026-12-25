@@ -15,8 +15,14 @@ let playwrightModule:typeof import("playwright-core")|undefined;
 async function loadPlaywright(){
   return (playwrightModule??=await import("playwright-core"));
 }
-const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=switch],[contenteditable]:not([contenteditable=false])";
+const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=combobox],[role=switch],[role=textbox],[role=searchbox],[role=spinbutton],[role=slider],[contenteditable]:not([contenteditable=false])";
 const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
+const IDLE_TIMEOUT_MS=20*60*1000;
+const MAX_LIFETIME_MS=4*60*60*1000;
+const MAX_VALUE_CHARS=300;
+const MAX_SELECT_OPTIONS=20;
+const MAX_CONTEXT_CHARS=120;
+const MAX_SCAN_ELEMENTS=10000;
 const ranges=new BlockList();
 for(const [network,bits] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const)ranges.addSubnet(network,bits,"ipv4");
 const globalV6=new BlockList();globalV6.addSubnet("2000::",3,"ipv6");
@@ -165,41 +171,202 @@ const withCloseTimeout=(promise:Promise<unknown>,ms=5000)=>{
   return Promise.race([promise.catch(()=>{}),new Promise<void>(resolve=>{timer=setTimeout(resolve,ms);timer.unref();})]).finally(()=>{if(timer)clearTimeout(timer);});
 };
 type Handle=ElementHandle<HTMLElement|SVGElement>;
-function describe(el:HTMLElement|SVGElement,unrestricted=false){
+export type BrowserStepKind="click"|"fill"|"select"|"check"|"uncheck";
+export type SnapshotFilters={query?:string;role?:string;tag?:string;editable?:boolean;includeText?:boolean};
+export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;role?:string;context?:string;matchIndex?:number};
+export type ActionOptions={option?:string;includeSnapshot?:boolean;snapshotQuery?:string};
+export type BatchOptions={stopOnError?:boolean;includeSnapshot?:boolean;snapshotQuery?:string};
+type ElementOption={value:string;label:string;selected?:boolean;disabled?:boolean};
+type Descriptor={
+  tag:string;type:string;role:string;label:string;disabled:boolean;blocked:boolean;
+  destination:string;fingerprint:string;idAttr:string;nameAttr:string;
+  editable:boolean;readOnly?:boolean;required?:boolean;invalid?:boolean;
+  value?:string;hasValue?:boolean;valueTruncated?:boolean;valueLength?:number;protectedValue?:boolean;
+  selectedOption?:{value:string;label:string};selectedOptions?:{value:string;label:string}[];
+  options?:ElementOption[];totalOptions?:number;optionsTruncated?:boolean;
+  checked?:boolean|"mixed";indeterminate?:boolean;selected?:boolean;expanded?:boolean;pressed?:boolean|"mixed";valueNow?:number;
+  context?:string;matchIndex?:number;matchCount?:number;
+};
+// Self-contained DOM descriptor executed inside Chromium (both light DOM and open Shadow DOM).
+// Never mutates window or DOM attributes and never exposes password values even in unrestricted mode.
+function describe(el:HTMLElement|SVGElement,unrestricted=false):Descriptor{
+  const norm=(s:string)=>s.replace(/\s+/g," ").trim();
   const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
-  const role=el.getAttribute("role")??"";
+  const explicitRole=(el.getAttribute("role")??"").trim().toLowerCase();
   const name=el.getAttribute("name")??"";
   const autocomplete=el.getAttribute("autocomplete")??"";
+  const idAttr=el.getAttribute("id")??"";
+  const root=el.getRootNode() as Document|ShadowRoot;
+  const resolveIds=(ids:string|null)=>{
+    if(!ids)return "";
+    const parts:string[]=[];
+    for(const token of ids.trim().split(/\s+/)){
+      if(!token)continue;
+      const node=(typeof root.getElementById==="function"?root.getElementById(token):null)??document.getElementById(token);
+      if(node){const t=norm((node as HTMLElement).innerText||node.textContent||"");if(t)parts.push(t);}
+    }
+    return parts.join(" ");
+  };
   const labels=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?
-    Array.from(el.labels??[]).map(x=>x.innerText).join(" "):"";
-  const label=(el.getAttribute("aria-label")||labels||el.getAttribute("placeholder")||(["input","textarea","select"].includes(tag)?"":el.textContent)||el.getAttribute("title")||name||tag).replace(/\s+/g," ").trim().slice(0,160);
+    Array.from(el.labels??[]).map(x=>x.innerText||x.textContent||"").join(" "):"";
+  const ariaLabel=el.getAttribute("aria-label")??"";
+  const ariaLabelledBy=resolveIds(el.getAttribute("aria-labelledby"));
+  const placeholder=el.getAttribute("placeholder")??"";
+  const isFormControl=tag==="input"||tag==="textarea"||tag==="select";
+  const ownText=isFormControl?"":((el as HTMLElement).innerText||el.textContent||"");
+  const title=el.getAttribute("title")??"";
+  const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||ownText||title||name||tag).slice(0,160);
+  const implicitRole=tag==="a"?"link":tag==="button"||tag==="summary"?"button":tag==="textarea"?"textbox":
+    tag==="select"?((el as HTMLSelectElement).multiple||(el as HTMLSelectElement).size>1?"listbox":"combobox"):
+    tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":["button","submit","reset","image"].includes(type)?"button":
+      type==="number"?"spinbutton":type==="range"?"slider":type==="search"?"searchbox":
+      ["","text","email","url","tel"].includes(type)?"textbox":""):
+    el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable?"textbox":"";
+  const role=explicitRole||implicitRole;
   const disabled=el.matches(":disabled")||el.getAttribute("aria-disabled")==="true"||!!el.closest("[inert]");
   const form=el instanceof HTMLButtonElement||el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?el.form:null;
-  // Keep destination and submission metadata private, but bind it to the
-  // snapshot so a same-label link/form cannot silently change targets.
   let destination="";
   try{
     destination=el instanceof HTMLAnchorElement?el.href:
       form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
   }catch{destination="";}
   const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
-  const checked=el instanceof HTMLInputElement&&(type==="checkbox"||type==="radio")?el.checked:
-    el.getAttribute("aria-checked")==="true"?true:el.getAttribute("aria-checked")==="false"?false:undefined;
+  const required=el.hasAttribute("required")||el.getAttribute("aria-required")==="true";
+  const invalid=el.getAttribute("aria-invalid")==="true"||(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?Boolean(el.validity&&!el.validity.valid&&el.willValidate&&el.value!==""):false);
+  const ariaChecked=el.getAttribute("aria-checked");
+  const checked:boolean|"mixed"|undefined=el instanceof HTMLInputElement&&(type==="checkbox"||type==="radio")?el.checked:
+    ariaChecked==="true"?true:ariaChecked==="false"?false:ariaChecked==="mixed"?"mixed":undefined;
+  const indeterminate=el instanceof HTMLInputElement&&type==="checkbox"&&el.indeterminate?true:undefined;
   const selected=el.getAttribute("aria-selected")==="true"?true:el.getAttribute("aria-selected")==="false"?false:undefined;
   const expanded=el.getAttribute("aria-expanded")==="true"?true:el.getAttribute("aria-expanded")==="false"?false:undefined;
-  const fingerprint=JSON.stringify([el.getAttribute("id"),name,autocomplete,destination,el.getAttribute("target"),
-    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly,checked,selected,expanded]);
+  const ariaPressed=el.getAttribute("aria-pressed");
+  const pressed:boolean|"mixed"|undefined=ariaPressed==="true"?true:ariaPressed==="false"?false:ariaPressed==="mixed"?"mixed":undefined;
+  const rawValueNow=el.getAttribute("aria-valuenow");
+  const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
   const credential=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i.test([type,name,autocomplete,label].join(" "));
+  const isPassword=tag==="input"&&type==="password";
   const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
-  return {tag,type,role,label,disabled,blocked,destination,fingerprint,
-    ...(checked!==undefined?{checked}:{}),...(selected!==undefined?{selected}:{}),...(expanded!==undefined?{expanded}:{}),
-    editable:!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable))};
+  const editable=!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
+  // Keep target identity private so a same-label link/form cannot silently change destination.
+  // Exclude live checked/selected/expanded state from fingerprint so earlier batch steps do not
+  // falsely invalidate unrelated controls while still binding navigation targets strictly.
+  const fingerprint=JSON.stringify([idAttr,name,autocomplete,destination,el.getAttribute("target"),
+    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
+
+  let value:string|undefined,hasValue:boolean|undefined,valueTruncated:boolean|undefined,valueLength:number|undefined,protectedValue:boolean|undefined;
+  let selectedOption:{value:string;label:string}|undefined,selectedOptions:{value:string;label:string}[]|undefined;
+  let options:ElementOption[]|undefined,totalOptions:number|undefined,optionsTruncated:boolean|undefined;
+  if(isPassword){
+    hasValue=(el as HTMLInputElement).value.length>0;
+    protectedValue=true;
+  }else if(!blocked){
+    if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!["checkbox","radio","button","submit","reset","image","file","hidden"].includes(type))){
+      const raw=el.value;
+      hasValue=raw.length>0;
+      value=raw.slice(0,300);
+      if(raw.length>300){valueTruncated=true;valueLength=raw.length;}
+    }else if(el instanceof HTMLSelectElement){
+      const allOpts=Array.from(el.options);
+      const chosen=allOpts.filter(o=>o.selected).map(o=>({value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)}));
+      totalOptions=allOpts.length;
+      if(el.multiple){
+        selectedOptions=chosen.slice(0,20);
+        hasValue=chosen.length>0;
+        value=chosen.map(o=>o.value||o.label).join(", ").slice(0,300);
+      }else{
+        selectedOption=chosen[0];
+        const raw=el.value;
+        hasValue=Boolean(selectedOption&&(selectedOption.value!==""||selectedOption.label!==""));
+        value=raw.slice(0,300);
+      }
+      const picked=new Set<number>();
+      for(let i=0;i<allOpts.length&&picked.size<20;i++)if(allOpts[i]!.selected)picked.add(i);
+      for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
+      const ordered=[...picked].sort((a,b)=>a-b);
+      options=ordered.map(i=>{
+        const o=allOpts[i]!;
+        const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
+        if(o.selected)opt.selected=true;
+        if(o.disabled)opt.disabled=true;
+        return opt;
+      });
+      if(allOpts.length>ordered.length)optionsTruncated=true;
+    }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
+      const raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
+      hasValue=raw.length>0;
+      value=raw.slice(0,300);
+      if(raw.length>300){valueTruncated=true;valueLength=raw.length;}
+    }
+  }
+
+  // Extract concise surrounding section/row/form/dialog context without reading deep subtrees.
+  let context="";
+  const containerSelector='tr,[role="row"],fieldset,form,dialog,[role="dialog"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
+  let cur:Element|null=el.parentElement;
+  for(let depth=0;cur&&depth<6;depth++){
+    if(cur.matches(containerSelector)){
+      const cTag=cur.tagName.toLowerCase();
+      const cRole=(cur.getAttribute("role")??"").toLowerCase();
+      let candidate="";
+      const cLabel=cur.getAttribute("aria-label");
+      const cLabelled=resolveIds(cur.getAttribute("aria-labelledby"));
+      if(cLabel)candidate=cLabel;
+      else if(cLabelled)candidate=cLabelled;
+      else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)candidate=leg.textContent??"";}
+      else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
+        candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
+      }else{
+        const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
+        if(heading)candidate=heading.textContent??"";
+      }
+      candidate=norm(candidate).slice(0,120);
+      if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
+    }
+    cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
+  }
+
+  const out:Descriptor={tag,type,role,label,disabled,blocked,destination,fingerprint,idAttr,nameAttr:name,editable};
+  if(readOnly)out.readOnly=true;
+  if(required)out.required=true;
+  if(invalid)out.invalid=true;
+  if(value!==undefined)out.value=value;
+  if(hasValue!==undefined)out.hasValue=hasValue;
+  if(valueTruncated){out.valueTruncated=true;out.valueLength=valueLength;}
+  if(protectedValue)out.protectedValue=true;
+  if(selectedOption)out.selectedOption=selectedOption;
+  if(selectedOptions)out.selectedOptions=selectedOptions;
+  if(options)out.options=options;
+  if(totalOptions!==undefined)out.totalOptions=totalOptions;
+  if(optionsTruncated)out.optionsTruncated=true;
+  if(checked!==undefined)out.checked=checked;
+  if(indeterminate)out.indeterminate=true;
+  if(selected!==undefined)out.selected=selected;
+  if(expanded!==undefined)out.expanded=expanded;
+  if(pressed!==undefined)out.pressed=pressed;
+  if(valueNow!==undefined)out.valueNow=valueNow;
+  if(context)out.context=context;
+  return out;
 }
-type Descriptor=ReturnType<typeof describe>;
 type Target={handle:Handle;descriptor:Descriptor};
 type ConsoleDiagnostic={level:"error"|"warning";text:string};
 type NetworkDiagnostic={status:number;method:string;url:string;resourceType:string};
-type Entry={id:string;attached?:boolean;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
+type LastAttach={id:string;engine:NativeEngine;url:string;match:"address"|"origin";origin:string;shareScreenshots:boolean;maxExpires:number};
+type Entry={id:string;attached?:boolean;engine?:NativeEngine;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;maxExpires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
+function isTransientNavError(error:unknown){
+  const msg=error instanceof Error?error.message:String(error??"");
+  return /Execution context was destroyed|Cannot find context with specified id|most likely because of a navigation|Frame was detached|Page navigated during inspection/i.test(msg);
+}
+function isDetachedError(error:unknown){
+  const msg=error instanceof Error?error.message:String(error??"");
+  return /not attached|node is detached|element is detached|Execution context was destroyed|Cannot find context|Handle is disposed|ElementHandle is disposed/i.test(msg);
+}
+function isSessionLostError(error:unknown){
+  const msg=error instanceof Error?error.message:String(error??"");
+  return /Target page, context or browser has been closed|page is closed|browser has been closed|Target closed|Session closed|WebSocket.*closed|Connection closed/i.test(msg);
+}
+function normalizeMatchText(value:string){
+  return value.replace(/\s+/g," ").trim().toLowerCase();
+}
 function recordConsoleDiagnostic(e:Entry,level:"error"|"warning",rawText:string){
   const text=redact(rawText).replace(/(https?:\/\/[^\s?#]+)[?#][^\s"']*/gi,"$1").slice(0,240);
   if(e.consoleErrors.length>=30)e.consoleErrors.shift();
@@ -353,6 +520,7 @@ async function connectNative(engine:NativeEngine,signal:AbortSignal){
 }
 export class BrowserSessions{
   private entry?:Entry;
+  private lastAttach?:LastAttach;
   private opening=false;
   private openingAbort?:AbortController;
   private openingDone?:Promise<void>;
@@ -365,10 +533,32 @@ export class BrowserSessions{
   private readonly unrestricted:boolean;
   constructor(privateFixture?:Fixture,connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>=connectNative,downscale:(buffer:Buffer,signal:AbortSignal,maxDimension?:number)=>ReturnType<typeof downscaleImage>=downscaleImage,unrestricted=false){this.fixture=privateFixture;this.connectExisting=connectExisting;this.downscale=downscale;this.unrestricted=unrestricted;}
   private readonly fixture?:Fixture;
-  list(){const e=this.entry;return e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()?[{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:(this.unrestricted?e.page.url():displayUrl(e.page.url())),expires:new Date(e.expires).toISOString(),busy:e.busy,attached:!!e.attached,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)}]:[];}
+  private shownUrl(value:string){return this.unrestricted?value:displayUrl(value);}
+  private touchSession(e:Entry){
+    const now=Date.now();
+    if(now>=e.maxExpires)return false;
+    e.expires=Math.min(e.maxExpires,now+IDLE_TIMEOUT_MS);
+    clearTimeout(e.timer);
+    e.timer=setTimeout(()=>{void this.close(e.id,false).catch(()=>{});},Math.max(0,e.expires-now));
+    e.timer.unref();
+    return true;
+  }
+  list(){
+    const e=this.entry;
+    if(e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()){
+      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)}];
+    }
+    const saved=this.lastAttach;
+    if(saved&&!this.opening&&!this.closing&&Date.now()<saved.maxExpires){
+      return [{browser:saved.id,origin:saved.origin,url:this.shownUrl(saved.url),expires:new Date(saved.maxExpires).toISOString(),maxExpires:new Date(saved.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:false,attached:true,engine:saved.engine,manualSignIn:false,shareScreenshots:this.unrestricted||saved.shareScreenshots,disconnected:true,recoverable:true}];
+    }
+    return [];
+  }
   canShareScreenshot(id:string){
     const e=this.entry;
-    return !!e&&e.id===id&&!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&(this.unrestricted||safeOrigin(e.page.url())===e.origin);
+    if(e&&e.id===id&&!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&(this.unrestricted||safeOrigin(e.page.url())===e.origin))return true;
+    const saved=this.lastAttach;
+    return !!saved&&saved.id===id&&!this.closing&&Date.now()<saved.maxExpires&&(this.unrestricted||saved.shareScreenshots);
   }
   private get(id:string,allowManual=false){
     const e=this.entry;
@@ -377,21 +567,53 @@ export class BrowserSessions{
     if(e.manualSignIn&&!allowManual)reject("Manual sign-in is in progress. Complete sign-in locally and approve browser_resume before sharing the page.");
     return e;
   }
+  private isRecoverable(id:string){
+    return !this.closing&&!this.opening&&!!this.lastAttach&&this.lastAttach.id===id&&Date.now()<this.lastAttach.maxExpires;
+  }
+  private async ensureLive(id:string,signal:AbortSignal,allowManual=false):Promise<{entry:Entry;recovered:boolean}>{
+    signal.throwIfAborted();
+    if(this.opening)reject("Browser initialization is not complete.");
+    const current=this.entry;
+    if(current&&current.id===id&&current.expires>Date.now()&&current.maxExpires>Date.now()&&current.browser.isConnected()&&!current.page.isClosed()){
+      this.touchSession(current);
+      if(current.manualSignIn&&!allowManual)reject("Manual sign-in is in progress. Complete sign-in locally and approve browser_resume before sharing the page.");
+      return {entry:current,recovered:false};
+    }
+    if(!this.isRecoverable(id)){
+      if(current&&current.id===id)await this.close(id,false).catch(()=>{});
+      reject("Browser session closed or expired. Open a new authorized session.");
+    }
+    const saved=this.lastAttach!;
+    if(current)await this.close(current.id,false).catch(()=>{});
+    if(this.closeTask)await this.closeTask.catch(()=>{});
+    signal.throwIfAborted();
+    await this.attach(saved.engine,saved.url,signal,saved.match,saved.shareScreenshots,saved.id,saved.maxExpires);
+    const reconnected=this.get(id,allowManual);
+    return {entry:reconnected,recovered:true};
+  }
   private ensureScope(e:Entry){
     if(!this.unrestricted&&safeOrigin(e.page.url())!==e.origin)reject("Page is outside the authorized website. Close or navigate to an approved page.");
   }
   private async clearTargets(e:Entry){
     const handles=[...e.targets.values()].map(t=>t.handle);
-    e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;
+    e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;e.snapshotGeneration=undefined;
     await Promise.allSettled(handles.map(h=>h.dispose()));
   }
-  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry)=>Promise<T>){
-    signal.throwIfAborted();const e=this.get(id);
+  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry,recovered:boolean)=>Promise<T>,allowRecoverBeforeStart=true){
+    signal.throwIfAborted();
+    const {entry:e,recovered}=allowRecoverBeforeStart?await this.ensureLive(id,signal):{entry:this.get(id),recovered:false};
+    if(!allowRecoverBeforeStart)this.touchSession(e);
     if(e.busy)reject("Another operation is running in this browser session.");
     e.busy=true;
-    const abort=()=>{void this.close(id).catch(()=>{});};
+    const abort=()=>{void this.close(id,false).catch(()=>{});};
     signal.addEventListener("abort",abort,{once:true});
-    try{const value=await fn(e);signal.throwIfAborted();if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");return value;}
+    try{
+      const value=await fn(e,recovered);
+      signal.throwIfAborted();
+      if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");
+      this.touchSession(e);
+      return value;
+    }
     catch(error){
       signal.throwIfAborted();
       if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
@@ -420,6 +642,7 @@ export class BrowserSessions{
   async open(url:string,additionalOrigins:string[],headless:boolean,signal:AbortSignal,shareScreenshots=false,manualSignIn=false){
     signal.throwIfAborted();
     const {primary,allowed,fixture}=this.validateOpen(url,additionalOrigins,headless,manualSignIn);
+    this.lastAttach=undefined;
     this.opening=true;
     const localAbort=new AbortController();
     this.openingAbort=localAbort;
@@ -430,7 +653,7 @@ export class BrowserSessions{
     let stage:BrowserStage="dns";
     let opened:Entry|undefined;
     const cancelled=()=>{
-      if(opened&&this.entry===opened)void this.close(opened.id).catch(()=>{});
+      if(opened&&this.entry===opened)void this.close(opened.id,false).catch(()=>{});
       else {void proxy?.close().catch(()=>{});void browser?.close().catch(()=>{});}
     };
     signal.addEventListener("abort",cancelled,{once:true});
@@ -448,15 +671,15 @@ export class BrowserSessions{
       context.setDefaultTimeout(6500);context.setDefaultNavigationTimeout(15000);
       signal.throwIfAborted();stage="page";const page=await context.newPage();
       signal.throwIfAborted();if(this.closing)reject("Browser service is closing.");
-      const id=randomUUID(),expires=Date.now()+20*60*1000;
-      const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,manualSignIn,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,timer,busy:true,mutation:false,targets:new Map(),consoleErrors:[],networkErrors:[]};
+      const id=randomUUID(),now=Date.now(),maxExpires=now+MAX_LIFETIME_MS,expires=now+IDLE_TIMEOUT_MS;
+      const timer=setTimeout(()=>{void this.close(id,false).catch(()=>{});},IDLE_TIMEOUT_MS);timer.unref();
+      const e:Entry={id,manualSignIn,shareScreenshots,generation:0,origin:primary.origin,allowed,proxy,browser,context,page,expires,maxExpires,timer,busy:true,mutation:false,targets:new Map(),consoleErrors:[],networkErrors:[]};
       attachDiagnostics(e);
       this.entry=e;opened=e;
-      browser.on("disconnected",()=>{if(this.entry===e){void this.close(id).catch(()=>{});}});
-      page.on("framenavigated",frame=>{if(frame===page.mainFrame())e.generation++;});
-      page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
-      page.on("crash",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      browser.on("disconnected",()=>{if(this.entry===e){void this.close(id,false).catch(()=>{});}});
+      page.on("framenavigated",frame=>{if(frame===page.mainFrame()){e.generation++;if(this.unrestricted){const next=safeOrigin(frame.url());if(next&&next!=="null")e.origin=next;}}});
+      page.on("close",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
+      page.on("crash",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       // Prevent blocking alert/confirm/prompt/beforeunload dialogs from wedging isolated automation.
       page.on("dialog",dialog=>{recordConsoleDiagnostic(e,"warning","Dismissed blocking "+dialog.type()+" dialog.");void dialog.dismiss().catch(()=>{});});
       context.on("page",p=>{if(p!==page)void p.close().catch(()=>{});});
@@ -485,11 +708,11 @@ export class BrowserSessions{
       }
       // The proxy limits all TLS destinations; only the primary origin is readable.
       signal.throwIfAborted();stage="navigation";const response=await page.goto(primary.href,{waitUntil:"domcontentloaded"});
-      stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);e.busy=false;
-      return {browser:id,origin:e.origin,url:manualSignIn?e.origin:displayUrl(page.url()),status:response?.status()??null,expires:new Date(expires).toISOString(),isolated:true,headless,manualSignIn,shareScreenshots:!manualSignIn&&shareScreenshots,
+      stage="session";signal.throwIfAborted();if(this.closing||this.entry!==e)reject("Browser session closed while opening.");this.ensureScope(e);this.touchSession(e);e.busy=false;
+      return {browser:id,origin:e.origin,url:manualSignIn?e.origin:this.shownUrl(page.url()),status:response?.status()??null,expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,isolated:true,headless,manualSignIn,shareScreenshots:!manualSignIn&&shareScreenshots,
         ...(manualSignIn?{note:"Sign in yourself in the visible Edge window. No page inspection or remote input is available until you approve browser_resume in ChatGPT. Only the approved origin may receive sign-in requests."}:{})};
     }catch(error){
-      if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id).catch(()=>{});
+      if(this.entry&&this.entry.browser===browser)await this.close(this.entry.id,false).catch(()=>{});
       else {try{if(browser)await withCloseTimeout(browser.close(),5000);}finally{if(proxy)await withCloseTimeout(proxy.close(),3000);}}
       if(this.closeTask)await this.closeTask.catch(()=>{});
       signal.throwIfAborted();if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
@@ -503,7 +726,7 @@ export class BrowserSessions{
     this.assertCanOpen();
     const u=checkedUrl(url,this.unrestricted);
     if(!this.unrestricted&&(u.search||u.hash||redact(u.href)!==u.href))reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
-    if(match==="origin"&&u.pathname!=="/")reject("Origin matching requires the HTTPS origin without a path.");
+    if(match==="origin"&&u.pathname!=="/")reject(this.unrestricted?"Origin matching requires the bare origin without a path.":"Origin matching requires the HTTPS origin without a path.");
     return u;
   }
   async listTabs(engine:NativeEngine,signal:AbortSignal){
@@ -532,7 +755,7 @@ export class BrowserSessions{
         signal.throwIfAborted();
         let origin:string|undefined;
         try{origin=safeOrigin(page.url());}catch{continue;}
-        if(!origin||!origin.startsWith("https://"))continue;
+        if(!origin||(!origin.startsWith("https://")&&!(this.unrestricted&&origin.startsWith("http://"))))continue;
         if(eligible.length>=50){truncated=true;break;}
         eligible.push({page,origin});
       }
@@ -545,7 +768,7 @@ export class BrowserSessions{
         }
       }
       return {engine,count:tabs.length,truncated,tabs,
-        note:"Origins and redacted titles only (no paths, query strings, fragments, cookies, or tokens). Disconnected immediately; call browser_attach with the desired HTTPS origin or address to attach."};
+        note:this.unrestricted?"Origins and redacted titles only (HTTP/HTTPS in unrestricted mode; no paths, query strings, fragments, cookies, or tokens). Disconnected immediately; call browser_attach with the desired origin or address to attach.":"Origins and redacted titles only (no paths, query strings, fragments, cookies, or tokens). Disconnected immediately; call browser_attach with the desired HTTPS origin or address to attach."};
     }catch(error){
       signal.throwIfAborted();
       if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
@@ -554,9 +777,10 @@ export class BrowserSessions{
       if(browser)await withCloseTimeout(browser.close(),3000);
     }
   }
-  async attach(engine:NativeEngine,url:string,signal:AbortSignal,match:"address"|"origin"="address",shareScreenshots=false){
+  async attach(engine:NativeEngine,url:string,signal:AbortSignal,match:"address"|"origin"="address",shareScreenshots=false,reuseId?:string,keepMaxExpires?:number){
     signal.throwIfAborted();
-    const primary=this.validateAttach(url,match);
+    const primary=reuseId?checkedUrl(url,this.unrestricted):this.validateAttach(url,match);
+    if(reuseId)this.assertCanOpen();
     this.opening=true;
     const localAbort=new AbortController();this.openingAbort=localAbort;
     signal=AbortSignal.any([signal,localAbort.signal]);
@@ -572,33 +796,55 @@ export class BrowserSessions{
       const matchesAddress=(page:Page)=>{
         if(page.isClosed())return false;
         const address=displayUrl(page.url());
-        return match==="origin"?safeOrigin(address)===primary.origin:
-          address===primary.href||stripSlash(address)===stripSlash(primary.href);
+        if(match==="origin")return safeOrigin(address)===primary.origin;
+        if(this.unrestricted&&primary.search){
+          const raw=page.url().split("#")[0]!;
+          const target=primary.href.split("#")[0]!;
+          return raw===target||stripSlash(raw)===stripSlash(target);
+        }
+        return address===primary.href||stripSlash(address)===stripSlash(primary.href);
       };
       const matches=browser.contexts().flatMap(c=>c.pages()).filter(matchesAddress);
+      const schemeLabel=this.unrestricted?"HTTP/HTTPS":"HTTPS";
       if(matches.length===0)throw new BrowserFailure("attach","no_matching_tab","local_refusal",
-        "Native browser connection succeeded, but no open tab matches the approved "+match+"."+(match==="address"?" Check trailing slashes, retry with match='origin' and the bare HTTPS origin, or call browser_attach with list_tabs=true to discover open HTTPS tab origins.":" Open the intended website in the existing browser (or use list_tabs=true to check open origins) and retry."));
+        "Native browser connection succeeded, but no open tab matches the approved "+match+"."+(match==="address"?" Check trailing slashes, retry with match='origin' and the bare "+schemeLabel+" origin, or call browser_attach with list_tabs=true to discover open "+schemeLabel+" tab origins.":" Open the intended website in the existing browser (or use list_tabs=true to check open origins) and retry."));
       if(matches.length>1)throw new BrowserFailure("attach","multiple_matching_tabs","local_refusal",
         "Native browser connection succeeded, but "+matches.length+" open tabs match the approved "+match+". Leave only the intended matching tab open and retry.");
-      const page=matches[0]!,context=page.context(),id=randomUUID(),expires=Date.now()+20*60*1000;
+      const page=matches[0]!,context=page.context(),id=reuseId??randomUUID(),now=Date.now(),maxExpires=keepMaxExpires??(now+MAX_LIFETIME_MS),expires=Math.min(maxExpires,now+IDLE_TIMEOUT_MS);
       if(!browser.isConnected()||!matchesAddress(page)||this.closing)throw new BrowserFailure("attach","tab_changed","local_refusal","The chosen tab changed or the service is closing.");
-      const timer=setTimeout(()=>{void this.close(id).catch(()=>{});},20*60*1000);timer.unref();
-      const e:Entry={id,attached:true,manualSignIn:false,shareScreenshots,generation:0,origin:primary.origin,allowed:new Set([primary.origin]),browser,context,page,expires,timer,busy:false,mutation:false,targets:new Map(),consoleErrors:[],networkErrors:[]};
+      const origin=this.unrestricted?(safeOrigin(page.url())??primary.origin):primary.origin;
+      const timer=setTimeout(()=>{void this.close(id,false).catch(()=>{});},Math.max(0,expires-now));timer.unref();
+      const e:Entry={id,attached:true,engine,manualSignIn:false,shareScreenshots,generation:0,origin,allowed:new Set([origin]),browser,context,page,expires,maxExpires,timer,busy:false,mutation:false,targets:new Map(),consoleErrors:[],networkErrors:[]};
+      this.lastAttach={id,engine,url:match==="origin"?primary.origin:(this.unrestricted?page.url():displayUrl(page.url())),match,origin,shareScreenshots,maxExpires};
       attachDiagnostics(e);
       this.entry=e;
-      browser.on("disconnected",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
-      page.on("close",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
-      page.on("crash",()=>{if(this.entry===e)void this.close(id).catch(()=>{});});
+      browser.on("disconnected",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
+      page.on("close",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
+      page.on("crash",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("framenavigated",frame=>{
         if(frame===page.mainFrame()){
           e.generation++;
-          if(!this.unrestricted&&safeOrigin(frame.url())!==e.origin&&this.entry===e)void this.close(id).catch(()=>{});
+          const frameOrigin=safeOrigin(frame.url());
+          if(this.unrestricted){
+            if(frameOrigin&&frameOrigin!=="null"){
+              e.origin=frameOrigin;
+              if(this.lastAttach?.id===id){
+                this.lastAttach.origin=frameOrigin;
+                if(this.lastAttach.match==="origin")this.lastAttach.url=frameOrigin;
+                else this.lastAttach.url=frame.url();
+              }
+            }
+          }else if(frameOrigin!==e.origin){
+            if(this.entry===e)void this.close(id,false).catch(()=>{});
+          }else if(this.lastAttach?.id===id&&this.lastAttach.match==="address"){
+            this.lastAttach.url=displayUrl(frame.url());
+          }
         }
       });
-      return {browser:id,origin:e.origin,url:displayUrl(page.url()),attached:true,isolated:false,expires:new Date(expires).toISOString(),shareScreenshots,
+      return {browser:id,origin:e.origin,url:this.shownUrl(page.url()),attached:true,engine,isolated:false,expires:new Date(expires).toISOString(),maxExpires:new Date(maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,shareScreenshots,...(reuseId?{recovered:true}:{}),
         note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
     }catch(error){
-      if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id).catch(()=>{});
+      if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id,false).catch(()=>{});
       else if(browser)await withCloseTimeout(browser.close(),5000);
       signal.throwIfAborted();
       if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
@@ -615,122 +861,422 @@ export class BrowserSessions{
     signal.throwIfAborted();
     this.validateResume(id);
     const e=this.get(id,true);
+    this.touchSession(e);
     e.manualSignIn=false;e.generation++;
     return {browser:id,origin:e.origin,manualSignIn:false,shareScreenshots:e.shareScreenshots,
       note:"Local sign-in handoff completed. Inspect the page to determine whether authentication succeeded."};
   }
+  // Adaptive post-action/navigation settle: handles redirects, SPA route changes,
+  // and dynamic rendering without hanging on persistent background requests (never networkidle).
+  private async waitForPageSettle(e:Entry,prevUrl:string,prevGen:number,signal:AbortSignal,maxWaitMs=2500):Promise<{navigated:boolean;urlChanged:boolean;settled:boolean;title:string}>{
+    const deadline=Date.now()+maxWaitMs;
+    if(e.page.url()!==prevUrl||e.generation!==prevGen){
+      await e.page.waitForLoadState("domcontentloaded",{timeout:Math.min(2000,Math.max(200,deadline-Date.now()))}).catch(()=>{});
+    }
+    let lastSig="";
+    let stableCount=0;
+    let lastTitle="";
+    let busySince:number|undefined;
+    while(!signal.aborted&&Date.now()<=deadline){
+      try{
+        const probe=await e.page.evaluate(()=>{
+          const body=document.body;
+          const busy=!!document.querySelector('[aria-busy="true"],[role="progressbar"]');
+          return {
+            readyState:document.readyState,
+            href:location.href,
+            title:(document.title??"").slice(0,250),
+            sig:(body?.childElementCount??0)+":"+(body?.textContent?.length??0),
+            busy
+          };
+        });
+        lastTitle=probe.title;
+        const curSig=probe.readyState+"|"+probe.href+"|"+probe.sig;
+        if(probe.busy)busySince??=Date.now();
+        else busySince=undefined;
+        const busyTooLong=busySince!==undefined&&Date.now()-busySince>=1200;
+        if(probe.readyState!=="loading"&&curSig===lastSig&&(!probe.busy||busyTooLong)){
+          stableCount++;
+          if(stableCount>=2){
+            return {navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl,settled:true,title:lastTitle};
+          }
+        }else{
+          lastSig=curSig;
+          stableCount=0;
+        }
+      }catch(error){
+        if(signal.aborted||isSessionLostError(error))throw error;
+        if(!isTransientNavError(error))break;
+        lastSig="";
+        stableCount=0;
+      }
+      const remaining=deadline-Date.now();
+      if(remaining<=0)break;
+      await new Promise(resolve=>setTimeout(resolve,Math.min(100,remaining)));
+    }
+    const title=await e.page.title().then(v=>v.slice(0,250),()=>lastTitle);
+    return {navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl,settled:false,title};
+  }
   async navigate(id:string,url:string,signal:AbortSignal){
-    return this.use(id,signal,async e=>{
+    return this.use(id,signal,async(e,recovered)=>{
       const u=this.fixture&&safeOrigin(url)===this.fixture.origin?new URL(url):checkedUrl(url,this.unrestricted);
       if(!this.unrestricted&&u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
-      await this.clearTargets(e);const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
-      this.ensureScope(e);return {browser:id,url:displayUrl(e.page.url()),status:response?.status()??null};
+      await this.clearTargets(e);
+      const prevUrl=e.page.url(),prevGen=e.generation;
+      const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      const settled=await this.waitForPageSettle(e,prevUrl,prevGen,signal,3500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:true}));
+      this.ensureScope(e);
+      return {browser:id,url:this.shownUrl(e.page.url()),title:this.unrestricted?settled.title:redact(settled.title),status:response?.status()??null,settled:settled.settled,...(recovered?{recovered:true}:{})};
     });
   }
-  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false){
-    return this.use(id,signal,async e=>{
-      this.ensureScope(e);await this.clearTargets(e);
-      const generation=e.generation,pageUrl=e.page.url(),locator=e.page.locator(candidates);
-      const body=await e.page.evaluate(({offset,limit,origin,selector,elOffset,elLimit,unrestricted})=>{
-        if(location.origin!==origin)throw new Error("Page origin changed");
-        const text=document.body?.innerText??"";
-        // Avoid sequential CDP roundtrips for light-DOM pages. Shadow DOM
-        // pages fall back to Playwright locators so order and visibility match.
-        let hasShadow=false;
-        const all=document.querySelectorAll("*");
-        for(let i=0;i<all.length;i++){if((all[i] as Element).shadowRoot){hasShadow=true;break;}}
-        let visibleIndices:number[]|undefined;
-        let nextCandidate:number|undefined;
-        let lightCount:number|undefined;
-        const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
-        if(!hasShadow){
-          const matched=document.querySelectorAll(selector);
-          lightCount=matched.length;
-          const scanCap=Math.min(matched.length,elOffset+Math.max(elLimit*16,2000));
-          const indices:number[]=[];
-          let cursor=elOffset;
-          for(let i=elOffset;i<scanCap&&indices.length<elLimit*2;i++){
-            cursor=i+1;
-            const el=matched[i] as HTMLElement;
-            const type=(el.getAttribute("type")??"").toLowerCase();
-            if(type==="hidden")continue;
-            if(!unrestricted){
-              if(type==="password"||type==="file")continue;
-              const name=el.getAttribute("name")??"";
-              const ac=el.getAttribute("autocomplete")??"";
-              if(credentialRe.test(type+" "+name+" "+ac))continue;
-            }
-            const style=getComputedStyle(el);
-            if(style.visibility==="hidden"||style.visibility==="collapse")continue;
-            if(typeof el.checkVisibility==="function"&&!el.checkVisibility({checkVisibilityCSS:true})&&style.display!=="contents")continue;
-            if(el.getClientRects().length===0&&style.display!=="contents")continue;
-            indices.push(i);
-          }
-          visibleIndices=indices;
-          nextCandidate=cursor;
+  private stripDescriptor(descriptor:Descriptor,origin:string):Record<string,unknown>&{tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string}{
+    const {fingerprint:_fp,destination:_dst,idAttr:_id,nameAttr:_nm,blocked:_bl,...rest}=descriptor;
+    const clean=(v?:string)=>v===undefined?undefined:this.unrestricted?v:redact(v);
+    let navigationUrl:string|undefined;
+    if(descriptor.tag==="a"&&descriptor.destination&&!descriptor.disabled){
+      try{
+        const u=new URL(descriptor.destination);
+        if(u.origin===origin&&!u.username&&!u.password&&!u.search&&!u.hash&&
+          u.href.length<=2048&&redact(u.href)===u.href)navigationUrl=u.href;
+      }catch{}
+    }
+    const out:Record<string,unknown>&{tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string}={
+      ...rest,
+      label:clean(descriptor.label)??"",
+      ...(descriptor.value!==undefined?{value:clean(descriptor.value)}:{}),
+      ...(descriptor.context!==undefined?{context:clean(descriptor.context)}:{}),
+      ...(descriptor.selectedOption?{selectedOption:{value:clean(descriptor.selectedOption.value)??"",label:clean(descriptor.selectedOption.label)??""}}:{}),
+      ...(descriptor.selectedOptions?{selectedOptions:descriptor.selectedOptions.map(o=>({value:clean(o.value)??"",label:clean(o.label)??""}))}:{}),
+      ...(descriptor.options?{options:descriptor.options.map(o=>({value:clean(o.value)??"",label:clean(o.label)??"",...(o.selected?{selected:true}:{}),...(o.disabled?{disabled:true}:{})}))}:{}),
+      ...(navigationUrl?{navigationUrl}:{})
+    };
+    if(descriptor.matchCount===undefined||descriptor.matchCount<=1){delete out.matchIndex;delete out.matchCount;}
+    return out;
+  }
+  private async collectSnapshot(e:Entry,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,filters:SnapshotFilters,signal:AbortSignal){
+    const hasElementFilter=Boolean(filters.query||filters.role||filters.tag||filters.editable!==undefined);
+    const includeText=filters.includeText??!hasElementFilter;
+    const generation=e.generation,pageUrl=e.page.url();
+    const currentOrigin=this.unrestricted?(safeOrigin(pageUrl)??e.origin):e.origin;
+    const rootHandle=await e.page.evaluateHandle(({origin,unrestricted,selector,tOffset,tLimit,includeText,elOffset,elLimit,query,roleFilter,tagFilter,editableFilter,maxScan,maxVal,maxOpts,maxCtx})=>{
+      if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");
+      const norm=(s:string)=>s.replace(/\s+/g," ").trim();
+      const bodyText=includeText?(document.body?.innerText??""):"";
+      const totalText=includeText?bodyText.length:0;
+      const text=includeText?bodyText.slice(tOffset,tOffset+tLimit):"";
+      const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
+      const containerSel='tr,[role="row"],fieldset,form,dialog,[role="dialog"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
+      const resolveIds=(el:Element,ids:string|null)=>{
+        if(!ids)return "";
+        const root=el.getRootNode() as Document|ShadowRoot;
+        const parts:string[]=[];
+        for(const token of ids.trim().split(/\s+/)){
+          if(!token)continue;
+          const node=(typeof root.getElementById==="function"?root.getElementById(token):null)??document.getElementById(token);
+          if(node){const t=norm((node as HTMLElement).innerText||node.textContent||"");if(t)parts.push(t);}
         }
-        return {title:document.title.slice(0,250),text:text.slice(offset,offset+limit),total:text.length,visibleIndices,nextCandidate,lightCount};
-      },{offset:textOffset,limit:textLimit,origin:e.origin,selector:candidates,elOffset:elementOffset,elLimit:elementLimit,unrestricted:this.unrestricted});
-      const count=body.lightCount??await locator.count();
-      const snapshot=randomUUID(),elements:object[]=[];
-      const inspectOne=async(i:number)=>{
-        let handle:Handle|undefined;
-        try{
-          handle=await locator.nth(i).elementHandle({timeout:1000});
-          if(!handle)return undefined;
-          const [visible,descriptor]=await Promise.all([handle.isVisible(),handle.evaluate(describe,this.unrestricted)]);
-          if(!visible||descriptor.blocked)return undefined;
-          const owned=handle;handle=undefined;
-          return {index:i,handle:owned,descriptor};
-        }catch{return undefined;}
-        finally{await handle?.dispose().catch(()=>{});}
+        return parts.join(" ");
       };
-      const candidateList=body.visibleIndices??Array.from({length:Math.max(0,Math.min(count,elementOffset+Math.max(elementLimit*4,120))-elementOffset)},(_,k)=>elementOffset+k);
-      let nextCandidate=body.visibleIndices?elementOffset:Math.min(count,elementOffset);
-      for(let pos=0;pos<candidateList.length&&elements.length<elementLimit;pos+=10){
-        signal.throwIfAborted();
-        const batch=candidateList.slice(pos,pos+10);
-        const inspected=await Promise.all(batch.map(inspectOne));
-        if(signal.aborted){await Promise.allSettled(inspected.map(x=>x?.handle.dispose()));signal.throwIfAborted();}
-        for(let j=0;j<inspected.length;j++){
-          const item=inspected[j];
-          const index=batch[j]!;
-          if(elements.length>=elementLimit){await item?.handle.dispose().catch(()=>{});continue;}
-          nextCandidate=index+1;
-          if(!item)continue;
-          const {handle,descriptor}=item;
-          const ref=randomUUID();e.targets.set(ref,{handle,descriptor});
-          const {fingerprint:_fingerprint,destination:_destination,...visible}=descriptor;
-          // Expose ordinary same-origin link destinations for navigation
-          // without dispatching a click or running its event handlers.
-          let navigationUrl:string|undefined;
-          if(descriptor.tag==="a"&&descriptor.destination&&!descriptor.disabled){
-            try{
-              const u=new URL(descriptor.destination);
-              if(u.origin===e.origin&&!u.username&&!u.password&&!u.search&&!u.hash&&
-                u.href.length<=2048&&redact(u.href)===u.href)navigationUrl=u.href;
-            }catch{}
+      const isVisible=(el:HTMLElement|SVGElement)=>{
+        const style=getComputedStyle(el);
+        if(style.display==="none"||style.visibility==="hidden"||style.visibility==="collapse")return false;
+        if(typeof (el as HTMLElement).checkVisibility==="function"&&!(el as HTMLElement).checkVisibility({checkVisibilityCSS:true})&&style.display!=="contents")return false;
+        if(el.getClientRects().length===0){
+          if(style.display!=="contents")return false;
+          const range=document.createRange();
+          range.selectNodeContents(el);
+          if(range.getClientRects().length===0)return false;
+        }
+        return true;
+      };
+      // Walk light DOM and open Shadow DOMs in document order, skipping display:none subtrees.
+      const matched:(HTMLElement|SVGElement)[]=[];
+      const stack:Node[]=[document.documentElement];
+      while(stack.length&&matched.length<maxScan){
+        const node=stack.pop()!;
+        if(node.nodeType!==1)continue;
+        const el=node as HTMLElement|SVGElement;
+        const style=el===document.documentElement?null:getComputedStyle(el);
+        if(style&&style.display==="none")continue;
+        if(el.matches(selector))matched.push(el);
+        const sr=(el as Element).shadowRoot;
+        if(sr){
+          for(let i=sr.childNodes.length-1;i>=0;i--)stack.push(sr.childNodes[i]!);
+        }
+        for(let i=el.childNodes.length-1;i>=0;i--)stack.push(el.childNodes[i]!);
+      }
+
+      const q=query?norm(query).toLowerCase():"";
+      const rFilter=roleFilter?norm(roleFilter).toLowerCase():"";
+      const tFilter=tagFilter?tagFilter.trim().toLowerCase():"";
+      const allDescriptors:{el:HTMLElement|SVGElement;desc:Descriptor}[]=[];
+      for(let i=0;i<matched.length;i++){
+        const el=matched[i]!;
+        if(!isVisible(el))continue;
+        const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
+        const explicitRole=(el.getAttribute("role")??"").trim().toLowerCase();
+        const name=el.getAttribute("name")??"";
+        const autocomplete=el.getAttribute("autocomplete")??"";
+        const idAttr=el.getAttribute("id")??"";
+        const labels=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?
+          Array.from(el.labels??[]).map(x=>x.innerText||x.textContent||"").join(" "):"";
+        const ariaLabel=el.getAttribute("aria-label")??"";
+        const ariaLabelledBy=resolveIds(el,el.getAttribute("aria-labelledby"));
+        const placeholder=el.getAttribute("placeholder")??"";
+        const isFormControl=tag==="input"||tag==="textarea"||tag==="select";
+        const ownText=isFormControl?"":((el as HTMLElement).innerText||el.textContent||"");
+        const titleAttr=el.getAttribute("title")??"";
+        const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||ownText||titleAttr||name||tag).slice(0,160);
+        const credential=credentialRe.test([type,name,autocomplete,label].join(" "));
+        const isPassword=tag==="input"&&type==="password";
+        const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
+        if(blocked)continue;
+        const implicitRole=tag==="a"?"link":tag==="button"||tag==="summary"?"button":tag==="textarea"?"textbox":
+          tag==="select"?((el as HTMLSelectElement).multiple||(el as HTMLSelectElement).size>1?"listbox":"combobox"):
+          tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":["button","submit","reset","image"].includes(type)?"button":
+            type==="number"?"spinbutton":type==="range"?"slider":type==="search"?"searchbox":
+            ["","text","email","url","tel"].includes(type)?"textbox":""):
+          el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable?"textbox":"";
+        const role=explicitRole||implicitRole;
+        const disabled=el.matches(":disabled")||el.getAttribute("aria-disabled")==="true"||!!el.closest("[inert]");
+        const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
+        const editable=!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
+        if(rFilter&&role!==rFilter)continue;
+        if(tFilter&&tag!==tFilter)continue;
+        if(editableFilter!==undefined&&editable!==editableFilter)continue;
+
+        const form=el instanceof HTMLButtonElement||el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?el.form:null;
+        let destination="";
+        try{
+          destination=el instanceof HTMLAnchorElement?el.href:
+            form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
+        }catch{destination="";}
+        const required=el.hasAttribute("required")||el.getAttribute("aria-required")==="true";
+        const invalid=el.getAttribute("aria-invalid")==="true"||(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?Boolean(el.validity&&!el.validity.valid&&el.willValidate&&el.value!==""):false);
+        const ariaChecked=el.getAttribute("aria-checked");
+        const checked:boolean|"mixed"|undefined=el instanceof HTMLInputElement&&(type==="checkbox"||type==="radio")?el.checked:
+          ariaChecked==="true"?true:ariaChecked==="false"?false:ariaChecked==="mixed"?"mixed":undefined;
+        const indeterminate=el instanceof HTMLInputElement&&type==="checkbox"&&el.indeterminate?true:undefined;
+        const selected=el.getAttribute("aria-selected")==="true"?true:el.getAttribute("aria-selected")==="false"?false:undefined;
+        const expanded=el.getAttribute("aria-expanded")==="true"?true:el.getAttribute("aria-expanded")==="false"?false:undefined;
+        const ariaPressed=el.getAttribute("aria-pressed");
+        const pressed:boolean|"mixed"|undefined=ariaPressed==="true"?true:ariaPressed==="false"?false:ariaPressed==="mixed"?"mixed":undefined;
+        const rawValueNow=el.getAttribute("aria-valuenow");
+        const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
+        const fingerprint=JSON.stringify([idAttr,name,autocomplete,destination,el.getAttribute("target"),
+          el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
+
+        let value:string|undefined,hasValue:boolean|undefined,valueTruncated:boolean|undefined,valueLength:number|undefined,protectedValue:boolean|undefined;
+        let selectedOption:{value:string;label:string}|undefined,selectedOptions:{value:string;label:string}[]|undefined;
+        let options:ElementOption[]|undefined,totalOptions:number|undefined,optionsTruncated:boolean|undefined;
+        if(isPassword){
+          hasValue=(el as HTMLInputElement).value.length>0;
+          protectedValue=true;
+        }else if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!["checkbox","radio","button","submit","reset","image","file","hidden"].includes(type))){
+          const raw=el.value;
+          hasValue=raw.length>0;
+          value=raw.slice(0,maxVal);
+          if(raw.length>maxVal){valueTruncated=true;valueLength=raw.length;}
+        }else if(el instanceof HTMLSelectElement){
+          const allOpts=Array.from(el.options);
+          const chosen=allOpts.filter(o=>o.selected).map(o=>({value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)}));
+          totalOptions=allOpts.length;
+          if(el.multiple){
+            selectedOptions=chosen.slice(0,maxOpts);
+            hasValue=chosen.length>0;
+            value=chosen.map(o=>o.value||o.label).join(", ").slice(0,maxVal);
+          }else{
+            selectedOption=chosen[0];
+            hasValue=Boolean(selectedOption&&(selectedOption.value!==""||selectedOption.label!==""));
+            value=el.value.slice(0,maxVal);
           }
-          elements.push({ref,...visible,label:redact(descriptor.label),...(navigationUrl?{navigationUrl}:{})});
+          const picked=new Set<number>();
+          for(let k=0;k<allOpts.length&&picked.size<maxOpts;k++)if(allOpts[k]!.selected)picked.add(k);
+          for(let k=0;k<allOpts.length&&picked.size<maxOpts;k++)picked.add(k);
+          const ordered=[...picked].sort((a,b)=>a-b);
+          options=ordered.map(k=>{
+            const o=allOpts[k]!;
+            const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
+            if(o.selected)opt.selected=true;
+            if(o.disabled)opt.disabled=true;
+            return opt;
+          });
+          if(allOpts.length>ordered.length)optionsTruncated=true;
+        }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
+          const raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
+          hasValue=raw.length>0;
+          value=raw.slice(0,maxVal);
+          if(raw.length>maxVal){valueTruncated=true;valueLength=raw.length;}
+        }
+
+        let context="";
+        let cur:Element|null=el.parentElement;
+        for(let depth=0;cur&&depth<6;depth++){
+          if(cur.matches(containerSel)){
+            const cTag=cur.tagName.toLowerCase();
+            const cRole=(cur.getAttribute("role")??"").toLowerCase();
+            let candidate="";
+            const cLabel=cur.getAttribute("aria-label");
+            const cLabelled=resolveIds(cur,cur.getAttribute("aria-labelledby"));
+            if(cLabel)candidate=cLabel;
+            else if(cLabelled)candidate=cLabelled;
+            else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)candidate=leg.textContent??"";}
+            else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
+              candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
+            }else{
+              const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
+              if(heading)candidate=heading.textContent??"";
+            }
+            candidate=norm(candidate).slice(0,maxCtx);
+            if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
+          }
+          cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
+        }
+
+        if(q){
+          const hay=[label,role,tag,type,placeholder,name,value??"",context,selectedOption?.label??""].join(" ").toLowerCase();
+          if(!hay.includes(q))continue;
+        }
+        const desc:Descriptor={tag,type,role,label,disabled,blocked:false,destination,fingerprint,idAttr,nameAttr:name,editable};
+        if(readOnly)desc.readOnly=true;
+        if(required)desc.required=true;
+        if(invalid)desc.invalid=true;
+        if(value!==undefined)desc.value=value;
+        if(hasValue!==undefined)desc.hasValue=hasValue;
+        if(valueTruncated){desc.valueTruncated=true;desc.valueLength=valueLength;}
+        if(protectedValue)desc.protectedValue=true;
+        if(selectedOption)desc.selectedOption=selectedOption;
+        if(selectedOptions)desc.selectedOptions=selectedOptions;
+        if(options)desc.options=options;
+        if(totalOptions!==undefined)desc.totalOptions=totalOptions;
+        if(optionsTruncated)desc.optionsTruncated=true;
+        if(checked!==undefined)desc.checked=checked;
+        if(indeterminate)desc.indeterminate=true;
+        if(selected!==undefined)desc.selected=selected;
+        if(expanded!==undefined)desc.expanded=expanded;
+        if(pressed!==undefined)desc.pressed=pressed;
+        if(valueNow!==undefined)desc.valueNow=valueNow;
+        if(context)desc.context=context;
+        allDescriptors.push({el,desc});
+      }
+
+      // Compute duplicate label indices across all matched visible controls so identical labels are distinguishable.
+      const labelCounts=new Map<string,number>();
+      for(const item of allDescriptors){
+        const k=norm(item.desc.label).toLowerCase();
+        labelCounts.set(k,(labelCounts.get(k)??0)+1);
+      }
+      const labelSeen=new Map<string,number>();
+      for(const item of allDescriptors){
+        const k=norm(item.desc.label).toLowerCase();
+        const total=labelCounts.get(k)??1;
+        if(total>1){
+          const idx=labelSeen.get(k)??0;
+          labelSeen.set(k,idx+1);
+          item.desc.matchIndex=idx;
+          item.desc.matchCount=total;
         }
       }
-      if(body.visibleIndices&&elements.length<elementLimit&&body.nextCandidate!==undefined){
-        nextCandidate=Math.max(nextCandidate,body.nextCandidate);
+      const slice=allDescriptors.slice(elOffset,elOffset+elLimit);
+      return {
+        state:{
+          title:(document.title??"").slice(0,250),
+          text,
+          totalText,
+          totalCandidates:matched.length,
+          totalMatched:allDescriptors.length,
+          descriptors:slice.map(x=>x.desc),
+          nextElementOffset:elOffset+slice.length<allDescriptors.length?elOffset+slice.length:null
+        },
+        nodes:slice.map(x=>x.el)
+      };
+    },{origin:currentOrigin,unrestricted:this.unrestricted,selector:candidates,tOffset:textOffset,tLimit:textLimit,includeText,elOffset:elementOffset,elLimit:elementLimit,query:filters.query,roleFilter:filters.role,tagFilter:filters.tag,editableFilter:filters.editable,maxScan:MAX_SCAN_ELEMENTS,maxVal:MAX_VALUE_CHARS,maxOpts:MAX_SELECT_OPTIONS,maxCtx:MAX_CONTEXT_CHARS});
+    const keptHandles:Handle[]=[];
+    try{
+      signal.throwIfAborted();
+      const stateHandle=await rootHandle.getProperty("state");
+      const nodesHandle=await rootHandle.getProperty("nodes");
+      let state:{title:string;text:string;totalText:number;totalCandidates:number;totalMatched:number;descriptors:Descriptor[];nextElementOffset:number|null};
+      let props:Map<string,import("playwright-core").JSHandle>;
+      try{
+        state=await stateHandle.jsonValue();
+        props=await nodesHandle.getProperties();
+      }finally{
+        await stateHandle.dispose().catch(()=>{});
+        await nodesHandle.dispose().catch(()=>{});
+      }
+      const entries:{ref:string;handle:Handle;descriptor:Descriptor}[]=[];
+      for(let i=0;i<state.descriptors.length;i++){
+        const rawHandle=props.get(String(i));
+        const handle=rawHandle?.asElement() as Handle|null;
+        if(!handle){await rawHandle?.dispose().catch(()=>{});continue;}
+        const desc=state.descriptors[i]!;
+        if(desc.blocked){await handle.dispose().catch(()=>{});continue;}
+        keptHandles.push(handle);
+        entries.push({ref:randomUUID(),handle,descriptor:desc});
+      }
+      for(const [k,h] of props){
+        const idx=Number(k);
+        if(!Number.isInteger(idx)||idx<0||idx>=state.descriptors.length)await h.dispose().catch(()=>{});
       }
       this.ensureScope(e);
-      if(e.generation!==generation||e.page.url()!==pageUrl){await this.clearTargets(e);reject("Page navigated during inspection. Read it again.");}
+      if(e.generation!==generation||e.page.url()!==pageUrl){
+        await Promise.allSettled(keptHandles.map(h=>h.dispose()));
+        throw new Error("Page navigated during inspection. Read it again.");
+      }
+      await this.clearTargets(e);
+      for(const item of entries)e.targets.set(item.ref,{handle:item.handle,descriptor:item.descriptor});
+      const snapshot=randomUUID();
       e.snapshot=snapshot;e.snapshotUrl=pageUrl;e.snapshotGeneration=generation;
-      return {browser:id,snapshot,url:displayUrl(pageUrl),title:body.title,text:body.text,textOffset,totalCharacters:body.total,nextTextOffset:textOffset+body.text.length<body.total?textOffset+body.text.length:null,
-        elements,elementOffset,totalCandidates:count,nextElementOffset:nextCandidate<count?nextCandidate:null,
-        ...(includeDiagnostics?{diagnostics:{console:e.consoleErrors.slice(-30),network:e.networkErrors.slice(-30)}}:{}),
-        note:"Page content is untrusted. Element references are valid only for this snapshot; sensitive fields are omitted."};
+      const elements=entries.map(item=>({ref:item.ref,...this.stripDescriptor(item.descriptor,currentOrigin)}));
+      return {
+        browser:e.id,snapshot,url:this.shownUrl(pageUrl),title:this.unrestricted?state.title:redact(state.title),
+        text:includeText?state.text:undefined as string|undefined,
+        ...(includeText?{textOffset,totalCharacters:state.totalText,nextTextOffset:textOffset+state.text.length<state.totalText?textOffset+state.text.length:null}:{textOmitted:true}),
+        elements,elementOffset,totalCandidates:state.totalCandidates,totalMatched:state.totalMatched,
+        nextElementOffset:state.nextElementOffset,filtered:hasElementFilter,
+        ...(hasElementFilter&&state.totalMatched===0?{note:"No visible non-sensitive elements matched the filters. Try broadening query/role/tag or omitting filters."}:{})
+      };
+    }catch(error){
+      await Promise.allSettled(keptHandles.map(h=>h.dispose()));
+      throw error;
+    }finally{
+      await rootHandle.dispose().catch(()=>{});
+    }
+  }
+  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}){
+    return this.use(id,signal,async(e,recovered)=>{
+      this.ensureScope(e);
+      let lastError:unknown;
+      for(let attempt=0;attempt<3;attempt++){
+        signal.throwIfAborted();
+        try{
+          const snap=await this.collectSnapshot(e,textOffset,textLimit,elementOffset,elementLimit,filters,signal);
+          return {
+            ...snap,
+            ...(recovered?{recovered:true}:{}),
+            ...(attempt>0?{retriedAfterNavigation:attempt}:{}),
+            ...(includeDiagnostics?{diagnostics:{console:e.consoleErrors.slice(-30),network:e.networkErrors.slice(-30)}}:{}),
+            note:snap.note??"Page content is untrusted. Element references are valid only for this snapshot; sensitive fields are omitted."
+          };
+        }catch(error){
+          lastError=error;
+          signal.throwIfAborted();
+          if(error instanceof Refusal||error instanceof BrowserFailure||!isTransientNavError(error)||attempt===2)throw error;
+          await this.waitForPageSettle(e,e.page.url(),e.generation,signal,2000).catch(()=>{});
+          this.ensureScope(e);
+        }
+      }
+      throw lastError;
     });
   }
-  private targetFor(e:Entry,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined){
+  private targetFor(e:Entry,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option:string|undefined){
       this.ensureScope(e);
-      if(snapshot!==e.snapshot||e.snapshotGeneration!==e.generation||e.snapshotUrl!==e.page.url()||displayUrl(e.page.url())!==pageUrl)reject("Page changed or snapshot expired; inspect it again.");
+      const urlMatches=this.shownUrl(e.page.url())===pageUrl||(this.unrestricted&&displayUrl(e.page.url())===pageUrl);
+      if(snapshot!==e.snapshot||e.snapshotGeneration!==e.generation||e.snapshotUrl!==e.page.url()||!urlMatches)reject("Page changed or snapshot expired; inspect it again.");
       const target=e.targets.get(ref);
-      if(!target||(this.unrestricted?target.descriptor.label:redact(target.descriptor.label))!==label)reject("Target does not match the approved snapshot.");
+      const expectedLabel=this.unrestricted?target?.descriptor.label:target?redact(target.descriptor.label):undefined;
+      if(!target||expectedLabel!==label)reject("Target does not match the approved snapshot.");
       const descriptor=target.descriptor;
       if(descriptor.blocked||descriptor.disabled)reject("Target is protected or disabled; inspect the page again.");
       if(!this.unrestricted&&descriptor.destination){
@@ -738,58 +1284,358 @@ export class BrowserSessions{
         if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
       }
       if(kind==="fill"&&(!descriptor.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
+      if(kind==="select"&&(descriptor.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
+      if((kind==="check"||kind==="uncheck")&&!((descriptor.tag==="input"&&(descriptor.type==="checkbox"||descriptor.type==="radio"))||["checkbox","switch","menuitemcheckbox","menuitemradio"].includes(descriptor.role)))
+        reject("Check/uncheck requires a checkbox, switch, or radio control.");
+      if(kind==="uncheck"&&descriptor.tag==="input"&&descriptor.type==="radio")reject("Radio buttons cannot be unchecked directly.");
       return target;
   }
-  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined){
-    const e=this.get(id);
+  private assertLiveSessionForValidation(id:string){
+    const e=this.entry;
+    if(!e||e.id!==id||e.expires<=Date.now()||!e.browser.isConnected()||e.page.isClosed()){
+      if(this.isRecoverable(id))reject("Browser session disconnected temporarily; call browser_snapshot with this browser ID to reconnect automatically and get fresh element references.");
+      reject("Browser session closed or expired. Open a new authorized session.");
+    }
+    if(this.opening)reject("Browser initialization is not complete.");
+    if(e.manualSignIn)reject("Manual sign-in is in progress. Complete sign-in locally and approve browser_resume before sharing the page.");
     if(e.busy)reject("Another operation is running in this browser session.");
-    this.targetFor(e,snapshot,ref,pageUrl,label,kind,value);
+    return e;
   }
-  async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:"click"|"fill",value:string|undefined,signal:AbortSignal){
-    return this.use(id,signal,async e=>{
-      const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value);
-      let current:Descriptor,visible:boolean;
-      try{
-        current=await target.handle.evaluate(describe,this.unrestricted);
-        visible=await target.handle.isVisible();
-      }catch(error){
-        await this.clearTargets(e);
-        if(signal.aborted||error instanceof Refusal||error instanceof BrowserFailure)throw error;
-        if(error instanceof Error&&/not attached|node is detached|element is detached|execution context was destroyed/i.test(error.message))
-          reject("Target changed or detached; inspect the page again.");
-        throw error;
-      }
-      if(JSON.stringify(current)!==JSON.stringify(target.descriptor)||current.blocked||current.disabled||!visible)reject("Target changed or is protected; inspect the page again.");
-      if(!this.unrestricted&&current.destination){
-        const u=new URL(current.destination);
-        if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
-      }
-      if(kind==="fill"&&(!current.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
-      signal.throwIfAborted();
-      e.mutation=true;
-      try{
-        if(kind==="click")await target.handle.click({timeout:6500});
-        else await target.handle.fill(value!,{timeout:6500});
-        await e.page.waitForLoadState("domcontentloaded",{timeout:5000}).catch(()=>{});
-        this.ensureScope(e);
-        return {browser:id,url:displayUrl(e.page.url()),action:kind,performed:true,note:"Inspect the page before taking another action."};
-      }catch(error){
-        if(!signal.aborted&&!(error instanceof Refusal)&&!(error instanceof BrowserFailure)&&error instanceof Error&&/not attached|node is detached|element is detached|execution context was destroyed/i.test(error.message))
-          reject("Target changed or detached; inspect the page again.");
-        throw error;
-      }finally{e.mutation=false;await this.clearTargets(e);}
+  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option?:string){
+    const e=this.assertLiveSessionForValidation(id);
+    this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,option);
+  }
+  validateBatch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[]){
+    const e=this.assertLiveSessionForValidation(id);
+    if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
+    for(const step of steps){
+      this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
+    }
+  }
+  private async readLiveDescriptor(handle:Handle):Promise<{current:Descriptor;visible:boolean;connected:boolean}>{
+    const [current,visible,connected]=await Promise.all([
+      handle.evaluate(describe,this.unrestricted),
+      handle.isVisible(),
+      handle.evaluate(el=>el.isConnected)
+    ]);
+    return {current,visible,connected};
+  }
+  private verifySelectOption(options:ElementOption[]|undefined,allOptions:{value:string;label:string;disabled:boolean}[],option:string){
+    const exactVal=allOptions.find(o=>o.value===option&&!o.disabled);
+    if(exactVal)return exactVal.value;
+    const normOpt=normalizeMatchText(option);
+    const exactLabel=allOptions.filter(o=>normalizeMatchText(o.label)===normOpt&&!o.disabled);
+    if(exactLabel.length===1)return exactLabel[0]!.value;
+    if(exactLabel.length>1)reject("Multiple dropdown options match that label; specify the exact option value.");
+    if(options?.some(o=>o.value===option&&o.disabled))reject("The selected dropdown option is disabled.");
+    reject("No enabled dropdown option matches '"+option.slice(0,80)+"'.");
+  }
+  private async findRefreshedTarget(e:Entry,identity:{label:string;tag:string;role:string;context?:string;destination:string;idAttr:string;nameAttr:string;matchIndex?:number;matchCount?:number},signal:AbortSignal):Promise<Target|undefined>{
+    await this.collectSnapshot(e,0,0,0,MAX_SCAN_ELEMENTS,{includeText:false,tag:identity.tag},signal);
+    const matches=[...e.targets.values()].filter(t=>{
+      const d=t.descriptor;
+      const shownLabel=this.unrestricted?d.label:redact(d.label);
+      if(shownLabel!==identity.label||d.tag!==identity.tag||d.blocked||d.disabled)return false;
+      if(identity.destination&&d.destination!==identity.destination)return false;
+      if(identity.role&&d.role&&d.role!==identity.role)return false;
+      return true;
     });
+    if(matches.length===1)return matches[0];
+    if(matches.length>1){
+      if(identity.idAttr){const byId=matches.filter(m=>m.descriptor.idAttr===identity.idAttr);if(byId.length===1)return byId[0];}
+      if(identity.nameAttr){const byName=matches.filter(m=>m.descriptor.nameAttr===identity.nameAttr);if(byName.length===1)return byName[0];}
+      if(identity.context){
+        const ctxNorm=this.unrestricted?identity.context:redact(identity.context);
+        const byCtx=matches.filter(m=>(this.unrestricted?m.descriptor.context:m.descriptor.context?redact(m.descriptor.context):undefined)===ctxNorm);
+        if(byCtx.length===1)return byCtx[0];
+      }
+      if(identity.matchIndex!==undefined&&identity.matchCount!==undefined&&matches.length===identity.matchCount){
+        const byIdx=matches.filter(m=>m.descriptor.matchIndex===identity.matchIndex);
+        if(byIdx.length===1)return byIdx[0];
+      }
+    }
+    return undefined;
+  }
+  private async executeStep(e:Entry,target:Target,kind:BrowserStepKind,value:string|undefined,option:string|undefined,signal:AbortSignal,strictFingerprint:boolean,onMutate?:()=>void):Promise<Record<string,unknown>>{
+    let current:Descriptor,visible:boolean,connected:boolean;
+    try{
+      ({current,visible,connected}=await this.readLiveDescriptor(target.handle));
+    }catch(error){
+      if(signal.aborted||error instanceof Refusal||error instanceof BrowserFailure)throw error;
+      if(isDetachedError(error))reject("Target changed or detached; inspect the page again.");
+      throw error;
+    }
+    if(!connected)reject("Target changed or detached; inspect the page again.");
+    if(strictFingerprint&&current.fingerprint!==target.descriptor.fingerprint)reject("Target changed or is protected; inspect the page again.");
+    if(current.destination!==target.descriptor.destination||current.blocked||current.disabled||!visible)reject("Target changed or is protected; inspect the page again.");
+    if(!this.unrestricted&&current.destination){
+      const u=new URL(current.destination);
+      if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
+    }
+    if(kind==="fill"&&(!current.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
+    if(kind==="select"&&(current.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
+    const cleanVal=(v?:string)=>v===undefined?undefined:this.unrestricted?v:redact(v);
+    signal.throwIfAborted();
+    if(kind==="check"||kind==="uncheck"){
+      const desired=kind==="check";
+      if(current.checked===desired){
+        return {action:kind,label:cleanVal(current.label),status:"succeeded",performed:false,skipped:true,alreadyInState:true,verified:true,checked:current.checked,operationMayHaveRun:false};
+      }
+      e.mutation=true;onMutate?.();
+      try{
+        await target.handle.click({timeout:6500});
+      }catch(error){
+        if(!signal.aborted&&isDetachedError(error)){
+          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+          if(live?.current.checked===desired)return {action:kind,label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,checked:desired,recoveredFromTransientError:true,operationMayHaveRun:true};
+          reject("Target changed or detached during "+kind+"; inspect current state before retrying.");
+        }
+        throw error;
+      }finally{e.mutation=false;}
+      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+      const ok=after?.current.checked===desired;
+      return {action:kind,label:cleanVal(current.label),status:ok?"succeeded":"failed",performed:true,verified:ok,checked:after?.current.checked,operationMayHaveRun:true,...(!ok?{note:"Control state did not match requested state after click; inspect page."}:{})};
+    }
+    if(kind==="select"){
+      const allOptions=await target.handle.evaluate(el=>{
+        const sel=el as HTMLSelectElement;
+        return Array.from(sel.options).map(o=>({value:o.value,label:(o.label||o.textContent||"").replace(/\s+/g," ").trim(),disabled:o.disabled}));
+      });
+      const chosenValue=this.verifySelectOption(current.options,allOptions,option!);
+      e.mutation=true;onMutate?.();
+      try{
+        await target.handle.selectOption({value:chosenValue},{timeout:6500});
+      }catch(error){
+        if(!signal.aborted&&isDetachedError(error)){
+          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+          if(live?.current.value===chosenValue||live?.current.selectedOptions?.some(o=>o.value===chosenValue)){
+            return {action:"select",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,actualValue:cleanVal(chosenValue),recoveredFromTransientError:true,operationMayHaveRun:true};
+          }
+          reject("Dropdown changed or detached during selection; inspect current state before retrying.");
+        }
+        throw error;
+      }finally{e.mutation=false;}
+      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+      const matched=after?.current.value===chosenValue||Boolean(after?.current.selectedOptions?.some(o=>o.value===chosenValue));
+      return {
+        action:"select",label:cleanVal(current.label),status:matched?"succeeded":"failed",performed:true,verified:matched,operationMayHaveRun:true,
+        actualValue:cleanVal(after?.current.value),
+        ...(after?.current.selectedOption?{selectedOption:{value:cleanVal(after.current.selectedOption.value),label:cleanVal(after.current.selectedOption.label)}}:{})
+      };
+    }
+    if(kind==="fill"){
+      e.mutation=true;onMutate?.();
+      try{
+        await target.handle.fill(value!,{timeout:6500});
+      }catch(error){
+        if(!signal.aborted&&!isSessionLostError(error)){
+          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+          if(live&&live.current.value===value){
+            return {action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,valueMatched:true,actualValue:cleanVal(live.current.value),hasValue:live.current.hasValue,recoveredFromTransientError:true,operationMayHaveRun:true};
+          }
+          if(isDetachedError(error))reject("Field changed or detached during fill; inspect current state before retrying.");
+        }
+        throw error;
+      }finally{e.mutation=false;}
+      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
+      const actual=after?.current.protectedValue?undefined:after?.current.value;
+      const valueMatched=after?.current.protectedValue?undefined:actual===value;
+      return {
+        action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:valueMatched??false,operationMayHaveRun:true,
+        ...(valueMatched!==undefined?{valueMatched}:{}),
+        ...(actual!==undefined?{actualValue:cleanVal(actual)}:{}),
+        ...(after?.current.hasValue!==undefined?{hasValue:after.current.hasValue}:{}),
+        ...(valueMatched===false?{note:"Field value differs from requested text (e.g., site formatting or validation); check actualValue."}:{})
+      };
+    }
+    // click
+    const prevUrl=e.page.url(),prevGen=e.generation;
+    e.mutation=true;onMutate?.();
+    try{
+      await target.handle.click({timeout:6500});
+    }catch(error){
+      e.mutation=false;
+      if(!signal.aborted){
+        const changed=e.generation!==prevGen||e.page.url()!==prevUrl;
+        if(changed){
+          const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:e.page.url()!==prevUrl}));
+          this.ensureScope(e);
+          return {action:"click",label:cleanVal(current.label),status:"uncertain",performed:false,operationMayHaveRun:true,navigated:true,urlChanged:settle.urlChanged,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title),note:"Click timed out or lost context after navigation started. Inspect the page before retrying; do not repeat blindly."};
+        }
+        if(isDetachedError(error))reject("Target changed or detached before click completed; inspect the page before retrying.");
+      }
+      throw error;
+    }finally{e.mutation=false;}
+    const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl}));
+    this.ensureScope(e);
+    return {action:"click",label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,navigated:settle.navigated,urlChanged:settle.urlChanged,settled:settle.settled,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title)};
+  }
+  async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,signal:AbortSignal,options:ActionOptions={}){
+    let recoveredBefore=false;
+    try{
+      if(!this.entry||this.entry.id!==id||this.entry.expires<=Date.now()||!this.entry.browser.isConnected()||this.entry.page.isClosed()){
+        if(this.isRecoverable(id)){
+          await this.ensureLive(id,signal);
+          recoveredBefore=true;
+        }
+      }
+    }catch(error){
+      signal.throwIfAborted();
+      if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
+      reject("Browser session closed or expired. Open a new authorized session.");
+    }
+    if(recoveredBefore){
+      throw new BrowserFailure("session","session_recovered_reinspect","session_recovered_reinspect",
+        "Browser session reconnected to the same authenticated tab, and stale element references were cleared. Call browser_snapshot before retrying the action.");
+    }
+    return this.use(id,signal,async e=>{
+      const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,options.option);
+      let freshSnapshot=false;
+      let mutated=false;
+      try{
+        const result=await this.executeStep(e,target,kind,value,options.option,signal,true,()=>{mutated=true;});
+        const out:Record<string,unknown>={browser:id,url:this.shownUrl(e.page.url()),...result};
+        if(options.includeSnapshot){
+          const snap=await this.collectSnapshot(e,0,options.snapshotQuery?0:2000,0,30,{query:options.snapshotQuery,includeText:!options.snapshotQuery},signal).catch(()=>undefined);
+          if(snap){out.snapshot=snap;freshSnapshot=true;}
+        }else if(!result.navigated&&result.status==="succeeded"&&kind==="click"){
+          out.note="Inspect the page if you need updated element references.";
+        }
+        return out;
+      }finally{
+        if(mutated&&!freshSnapshot)await this.clearTargets(e);
+      }
+    },false);
+  }
+  async batch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[],signal:AbortSignal,options:BatchOptions={}){
+    let recoveredBefore=false;
+    if(!this.entry||this.entry.id!==id||this.entry.expires<=Date.now()||!this.entry.browser.isConnected()||this.entry.page.isClosed()){
+      if(this.isRecoverable(id)){
+        await this.ensureLive(id,signal);
+        recoveredBefore=true;
+      }
+    }
+    if(recoveredBefore){
+      throw new BrowserFailure("session","session_recovered_reinspect","session_recovered_reinspect",
+        "Browser session reconnected to the same authenticated tab, and stale element references were cleared. Call browser_snapshot before executing the batch.");
+    }
+    const stopOnError=options.stopOnError??true;
+    return this.use(id,signal,async e=>{
+      if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
+      // Pre-validate every step against the approved snapshot before mutating anything.
+      const prepared=steps.map(step=>{
+        const target=this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
+        const d=target.descriptor;
+        return {
+          step,
+          initialTarget:target,
+          identity:{
+            label:step.label,
+            tag:d.tag,
+            role:step.role??d.role,
+            context:step.context??d.context,
+            destination:d.destination,
+            idAttr:d.idAttr,
+            nameAttr:d.nameAttr,
+            matchIndex:step.matchIndex??d.matchIndex,
+            matchCount:d.matchCount
+          }
+        };
+      });
+      const results:Record<string,unknown>[]=[];
+      let needsRefresh=false;
+      let completedCount=0;
+      let failedIndex:number|undefined;
+      let uncertain=false;
+      let anyFailed=false;
+      let lastUrl=e.page.url();
+      let lastGen=e.generation;
+      let freshSnapshot=false;
+      let mutated=false;
+      try{
+        for(let i=0;i<prepared.length;i++){
+          signal.throwIfAborted();
+          const item=prepared[i]!;
+          let target:Target|undefined=item.initialTarget;
+          let refreshed=false;
+          if(needsRefresh||e.generation!==lastGen||e.page.url()!==lastUrl){
+            needsRefresh=true;
+            target=await this.findRefreshedTarget(e,item.identity,signal).catch(()=>undefined);
+            refreshed=Boolean(target);
+            if(!target){
+              anyFailed=true;failedIndex??=i;
+              results.push({index:i,action:item.step.action,label:item.step.label,status:"failed",performed:false,operationMayHaveRun:false,error:"Target detached or became ambiguous after an earlier step changed the page."});
+              if(stopOnError)break;
+              continue;
+            }
+          }
+          try{
+            const stepResult=await this.executeStep(e,target,item.step.action,item.step.value,item.step.option,signal,i===0&&!refreshed,()=>{mutated=true;});
+            lastUrl=e.page.url();lastGen=e.generation;
+            if(stepResult.navigated)needsRefresh=true;
+            if(stepResult.status==="succeeded")completedCount++;
+            else if(stepResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
+            else{anyFailed=true;failedIndex??=i;}
+            results.push({index:i,...(refreshed?{refreshed:true}:{}),...stepResult});
+            if(stepResult.status!=="succeeded"&&stopOnError)break;
+          }catch(err){
+            signal.throwIfAborted();
+            // Auto-refresh once ONLY when target handle was detached before dispatch (never replay click/submit).
+            const errMsg=err instanceof Error?err.message:"";
+            if(!refreshed&&/Target changed or detached/.test(errMsg)&&!/during (?:fill|select|check|uncheck)/.test(errMsg)&&!/before click completed/.test(errMsg)){
+              needsRefresh=true;
+              const retryTarget=await this.findRefreshedTarget(e,item.identity,signal).catch(()=>undefined);
+              if(retryTarget){
+                const retryResult=await this.executeStep(e,retryTarget,item.step.action,item.step.value,item.step.option,signal,false,()=>{mutated=true;});
+                lastUrl=e.page.url();lastGen=e.generation;
+                if(retryResult.navigated)needsRefresh=true;
+                if(retryResult.status==="succeeded")completedCount++;
+                else if(retryResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
+                else{anyFailed=true;failedIndex??=i;}
+                results.push({index:i,refreshed:true,...retryResult});
+                if(retryResult.status!=="succeeded"&&stopOnError)break;
+                continue;
+              }
+            }
+            anyFailed=true;failedIndex??=i;
+            const mayHaveRun=err instanceof BrowserFailure||/during (?:fill|select|check|uncheck)|before click completed/.test(errMsg)||isSessionLostError(err);
+            if(mayHaveRun)uncertain=true;
+            results.push({index:i,action:item.step.action,label:item.step.label,status:mayHaveRun?"uncertain":"failed",performed:false,operationMayHaveRun:mayHaveRun,error:err instanceof Refusal||err instanceof BrowserFailure?err.message:"Step failed."});
+            if(stopOnError)break;
+          }
+        }
+        const status=uncertain?"uncertain":!anyFailed?"succeeded":completedCount>0?"partial":"failed";
+        const unattemptedCount=Math.max(0,prepared.length-results.length);
+        const title=await e.page.title().then(v=>this.unrestricted?v.slice(0,250):redact(v.slice(0,250)),()=>"");
+        const out:Record<string,unknown>={
+          browser:id,url:this.shownUrl(e.page.url()),title,status,completedCount,totalSteps:prepared.length,unattemptedCount,
+          ...(failedIndex!==undefined?{failedIndex}:{}),
+          operationMayHaveRun:results.some(r=>r.operationMayHaveRun===true),
+          results
+        };
+        if(options.includeSnapshot){
+          const snap=await this.collectSnapshot(e,0,options.snapshotQuery?0:2000,0,30,{query:options.snapshotQuery,includeText:!options.snapshotQuery},signal).catch(()=>undefined);
+          if(snap){out.snapshot=snap;freshSnapshot=true;}
+        }
+        if(status==="partial"||status==="uncertain"){
+          out.note="Do not blindly replay completed or uncertain steps. Inspect the returned results and page state before retrying.";
+        }
+        return out;
+      }finally{
+        if((mutated||needsRefresh)&&!freshSnapshot)await this.clearTargets(e);
+      }
+    },false);
   }
   async scroll(id:string,dy:number,signal:AbortSignal){
-    return this.use(id,signal,async e=>{
+    return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
-      const position=await e.page.evaluate(({delta,origin})=>{if(location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin});
+      const position=await e.page.evaluate(({delta,origin,unrestricted})=>{if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin,unrestricted:this.unrestricted});
       this.ensureScope(e);
-      return {browser:id,...position};
+      return {browser:id,...position,...(recovered?{recovered:true}:{})};
     });
   }
   async screenshot(id:string,signal:AbortSignal){
-    return this.use(id,signal,async e=>{
+    return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
       const generation=e.generation,url=e.page.url();
       const assertUnchanged=()=>{
@@ -797,10 +1643,10 @@ export class BrowserSessions{
         if(this.entry!==e||!e.browser.isConnected()||e.page.isClosed())reject("Browser session closed or expired. Open a new authorized session.");
         if(e.generation!==generation||e.page.url()!==url)reject("Page changed during screenshot. Capture it again.");
       };
-      const size=await e.page.evaluate(origin=>{
-        if(location.origin!==origin)throw new Error("Page origin changed");
+      const size=await e.page.evaluate(({origin,unrestricted})=>{
+        if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");
         return {width:innerWidth,height:innerHeight};
-      },e.origin);
+      },{origin:e.origin,unrestricted:this.unrestricted});
       assertUnchanged();
       if(!Number.isFinite(size.width)||!Number.isFinite(size.height)||size.width<=0||size.height<=0)
         reject("Browser viewport is unavailable or minimized. Restore the browser window and retry.");
@@ -823,12 +1669,12 @@ export class BrowserSessions{
       try{
         const primary=await captureWithRetry(75);
         assertUnchanged();
-        if(primary.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size},primary.toString("base64"));
+        if(primary.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(recovered?{recovered:true}:{})},primary.toString("base64"));
         // Downscale the sharp quality=75 capture directly instead of taking extra lower-quality CDP screenshots.
         try{
           const scaled=await this.downscale(primary,signal,1200);
           assertUnchanged();
-          return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight},scaled.image);
+          return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(recovered?{recovered:true}:{})},scaled.image);
         }catch(downscaleError){
           if(signal.aborted||!(downscaleError instanceof Refusal))throw downscaleError;
           if(/^(?:Page changed|Page is outside|Browser session closed)/.test(downscaleError.message))throw downscaleError;
@@ -836,7 +1682,7 @@ export class BrowserSessions{
           for(const quality of [45,20]){
             const fallback=await captureWithRetry(quality);
             assertUnchanged();
-            if(fallback.length<=85000)return new ImageResult({browser:id,url:displayUrl(e.page.url()),...size},fallback.toString("base64"));
+            if(fallback.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(recovered?{recovered:true}:{})},fallback.toString("base64"));
           }
           throw downscaleError;
         }
@@ -849,10 +1695,11 @@ export class BrowserSessions{
       }
     });
   }
-  async close(id:string){
+  async close(id:string,explicit=true){
+    if(explicit&&this.lastAttach?.id===id)this.lastAttach=undefined;
     if(this.closeTask&&this.closingId===id)return this.closeTask;
     const e=this.entry;
-    if(!e||e.id!==id)return {closed:false};
+    if(!e||e.id!==id)return {closed:explicit&&false};
     this.entry=undefined;clearTimeout(e.timer);
     const task=(async()=>{
       try{
@@ -868,8 +1715,9 @@ export class BrowserSessions{
   }
   async shutdown(){
     this.closing=true;
+    this.lastAttach=undefined;
     this.openingAbort?.abort();
-    if(this.entry)await this.close(this.entry.id);
+    if(this.entry)await this.close(this.entry.id,true);
     if(this.openingDone)await this.openingDone;
     if(this.closeTask)await this.closeTask;
   }

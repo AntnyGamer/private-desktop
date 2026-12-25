@@ -1,5 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
+import {once} from "node:events";
 import {setTimeout as pause} from "node:timers/promises";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
@@ -215,4 +216,48 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   assert.ok(duplicate.isError);
   assert.equal(reviews.length,2);
   assert.equal(body(await call("browser_close",{browser})).closed,true);
+});
+
+test("unrestricted browser supports cross-origin navigation, HTTP tab listing, and query-string attach",async t=>{
+  const {createServer}=await import("node:http");
+  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {chromium}=await import("playwright-core");
+  const {installedEdgeExecutable}=await import("../src/browser.ts");
+
+  const serverA=createServer((_req,res)=>{res.writeHead(200,{"content-type":"text/html"});res.end("<title>Site A</title><h1>Origin A</h1>");});
+  const serverB=createServer((_req,res)=>{res.writeHead(200,{"content-type":"text/html"});res.end("<title>Site B</title><h1>Origin B</h1><div style='height:2000px'>Tall</div>");});
+  serverA.listen(0,"127.0.0.1");serverB.listen(0,"127.0.0.1");
+  await Promise.all([once(serverA,"listening"),once(serverB,"listening")]);
+  const urlA="http://127.0.0.1:"+(serverA.address() as {port:number}).port+"/start?tab=one";
+  const urlB="http://127.0.0.1:"+(serverB.address() as {port:number}).port+"/second";
+  t.after(()=>{serverA.close();serverB.close();});
+
+  const signal=AbortSignal.timeout(30000);
+  const isolated=new BrowserSessions(undefined,undefined,undefined,true);
+  t.after(()=>isolated.shutdown());
+  const opened=await isolated.open(urlA,[],true,signal);
+  await isolated.navigate(opened.browser,urlB,signal);
+  const snap=await isolated.snapshot(opened.browser,0,4000,0,20,signal);
+  assert.match(snap.text??"",/Origin B/);
+  const scrolled=await isolated.scroll(opened.browser,300,signal);
+  assert.ok(scrolled.height>=2000);
+  const shot=await isolated.screenshot(opened.browser,signal);
+  assert.ok(shot.data.length>0);
+  await isolated.close(opened.browser);
+
+  const dir=await mkdtemp(join(tmpdir(),"pd-unrestricted-attach-"));
+  const context=await chromium.launchPersistentContext(dir,{executablePath:await installedEdgeExecutable(),headless:true,chromiumSandbox:true,args:["--remote-debugging-port=0"]});
+  t.after(async()=>{await context.close();await rm(dir,{recursive:true,force:true});});
+  await context.pages()[0]!.goto(urlA);
+  const [port,wsPath]=(await readFile(join(dir,"DevToolsActivePort"),"utf8")).trim().split(/\r?\n/);
+  const attachMgr=new BrowserSessions(undefined,()=>chromium.connectOverCDP("ws://127.0.0.1:"+port+wsPath,{noDefaults:true,timeout:10000}),undefined,true);
+  t.after(()=>attachMgr.shutdown());
+  const listed=await attachMgr.listTabs("edge",signal);
+  assert.ok(listed.tabs.some(tab=>tab.origin===new URL(urlA).origin&&tab.title==="Site A"));
+  const attached=await attachMgr.attach("edge",urlA,signal,"address");
+  assert.equal(attached.attached,true);
+  assert.match((await attachMgr.snapshot(attached.browser,0,4000,0,20,signal)).text??"",/Origin A/);
+  await attachMgr.close(attached.browser);
 });
