@@ -456,6 +456,7 @@ function Invoke-ConditionalBuildAndDeps {
                 if ($LASTEXITCODE -ne 0) { throw 'Python pip upgrade failed.' }
                 & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
                 if ($LASTEXITCODE -ne 0) { throw 'Python dependency update failed.' }
+                Optimize-FormatsVenv $installRoot
                 [IO.File]::WriteAllText($reqsMarker, $reqsFingerprint)
             } else { Write-Host 'Python dependencies unchanged; skipping reinstall.' }
         }

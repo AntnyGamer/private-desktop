@@ -1136,7 +1136,8 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
     const dirs=targets.map(t=>dirname(t.p));
     return guard(dirs,async()=>{
       const staged:{path:string;p:string;stamp:string;encoding:TextEncoding;data:Buffer;replacements:number}[]=[];
-      let totalReplacements=0;
+      let totalReplacements=0,stagedBytes=0;
+      const maxStagedBytes=32*1024*1024;
       for(const t of targets){
         signal.throwIfAborted();
         const {b,stamp}=await bytes(t.p,0,maxFileBytes,true,undefined,signal);
@@ -1147,6 +1148,8 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
         if(count===0)continue;
         const data=encodeText(next,encoding);
         if(data.length>maxEdit)reject("Replaced file exceeds editing limit: "+t.path+". No files were modified.");
+        stagedBytes+=data.length;
+        if(stagedBytes>maxStagedBytes)reject("Combined replacement size exceeds 32 MiB. Split into smaller batches; no files were modified.");
         staged.push({path:t.path,p:t.p,stamp,encoding,data,replacements:count});
         totalReplacements+=count;
       }

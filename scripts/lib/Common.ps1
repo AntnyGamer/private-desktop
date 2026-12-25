@@ -83,3 +83,11 @@ function Optimize-NodePtyPrebuilds([string]$installRoot) {
         } | Remove-Item -Force -ErrorAction SilentlyContinue
     }
 }
+function Optimize-FormatsVenv([string]$installRoot) {
+    $pipDir = Join-Path $installRoot '.runtime\formats-env\Lib\site-packages\pip'
+    if (-not (Test-Path -LiteralPath $pipDir -PathType Container)) { return }
+    # pip is rarely invoked after setup; prune its bytecode cache (~6 MB) while keeping runtime packages compiled.
+    Get-ChildItem -LiteralPath $pipDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Where-Object {
+        -not (Test-ReparsePath $_.FullName)
+    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}

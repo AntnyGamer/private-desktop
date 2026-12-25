@@ -318,6 +318,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Python installer upgrade failed.' }
         & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
         if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
+        Optimize-FormatsVenv $installRoot
         [IO.File]::WriteAllText($reqsMarker,$reqsFingerprint)
     } else { Write-Host 'Reusing installed Python dependencies for this requirements file.' }
 
