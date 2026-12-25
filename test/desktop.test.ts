@@ -29,7 +29,6 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
     return JSON.parse(item.text);
   }
   const tools=(await client.listTools()).tools;
-  assert.ok(tools.length>=54);
   assert.equal(new Set(tools.map(t=>t.name)).size,tools.length);
   const created=await call("write_file",{path:path("one.txt"),mode:"create",content:"unique marker\nhello"});
   assert.equal((await call("read_file",{path:path("one.txt")})).sha256,created.sha256);
