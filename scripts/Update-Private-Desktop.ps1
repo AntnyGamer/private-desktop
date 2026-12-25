@@ -29,7 +29,7 @@ $backupRoot = Join-Path $runtime 'update-backup'
 $backupDir = Join-Path $backupRoot 'previous'
 $backupMetaPath = Join-Path $backupDir 'backup-meta.json'
 $lastErrorPath = Join-Path $runtime 'update-last-error.txt'
-$managedDirs = @('src','scripts','windows','docs')
+$managedDirs = @('src','scripts','windows','docs','test')
 $managedFiles = @(
     'package.json','package-lock.json','tsconfig.json',
     'Start-Probe.ps1','Start-Private-PC-Peer.ps1','Start-Private-PC.cmd',
