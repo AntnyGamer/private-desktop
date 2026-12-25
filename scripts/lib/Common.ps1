@@ -69,25 +69,52 @@ function Test-OwnTaskStrict($task, [string]$installRoot, [Security.Principal.Win
     }
     return [pscustomobject]@{ Status='invalid'; OtherDir='' }
 }
-function Optimize-NodePtyPrebuilds([string]$installRoot) {
-    $prebuilds = Join-Path $installRoot 'node_modules\node-pty\prebuilds'
-    if (-not (Test-Path -LiteralPath $prebuilds -PathType Container)) { return }
-    # Private Desktop targets win32-x64 only; prune unused architectures and PDB symbols (~55 MB).
-    Get-ChildItem -LiteralPath $prebuilds -Directory -ErrorAction SilentlyContinue | Where-Object {
-        $_.Name -ine 'win32-x64' -and -not (Test-ReparsePath $_.FullName)
-    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    $x64 = Join-Path $prebuilds 'win32-x64'
-    if (Test-Path -LiteralPath $x64 -PathType Container) {
-        Get-ChildItem -LiteralPath $x64 -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue | Where-Object {
-            -not (Test-ReparsePath $_.FullName)
-        } | Remove-Item -Force -ErrorAction SilentlyContinue
+function Optimize-NodeModules([string]$installRoot) {
+    $nodeModules = Join-Path $installRoot 'node_modules'
+    if (-not (Test-Path -LiteralPath $nodeModules -PathType Container)) { return }
+    # Private Desktop targets win32-x64 only; prune unused prebuilds, PDBs, build-time C++ sources,
+    # unused Playwright UI bundles (trace viewer/HTML report/recorder), and JS/CSS source maps (~66 MB).
+    $ptyDir = Join-Path $nodeModules 'node-pty'
+    $prebuilds = Join-Path $ptyDir 'prebuilds'
+    if (Test-Path -LiteralPath $prebuilds -PathType Container) {
+        Get-ChildItem -LiteralPath $prebuilds -Directory -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -ine 'win32-x64' -and -not (Test-ReparsePath $_.FullName)
+        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $x64 = Join-Path $prebuilds 'win32-x64'
+        if (Test-Path -LiteralPath $x64 -PathType Container) {
+            Get-ChildItem -LiteralPath $x64 -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue | Where-Object {
+                -not (Test-ReparsePath $_.FullName)
+            } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
     }
+    foreach ($unused in @(
+        (Join-Path $ptyDir 'third_party'),
+        (Join-Path $ptyDir 'deps'),
+        (Join-Path $nodeModules 'playwright-core\lib\vite')
+    )) {
+        if ((Test-Path -LiteralPath $unused -PathType Container) -and -not (Test-ReparsePath $unused)) {
+            Remove-Item -LiteralPath $unused -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Get-ChildItem -LiteralPath $nodeModules -Recurse -File -Filter '*.map' -ErrorAction SilentlyContinue | Where-Object {
+        -not (Test-ReparsePath $_.FullName)
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 function Optimize-FormatsVenv([string]$installRoot) {
-    $pipDir = Join-Path $installRoot '.runtime\formats-env\Lib\site-packages\pip'
-    if (-not (Test-Path -LiteralPath $pipDir -PathType Container)) { return }
-    # pip is rarely invoked after setup; prune its bytecode cache (~6 MB) while keeping runtime packages compiled.
-    Get-ChildItem -LiteralPath $pipDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Where-Object {
-        -not (Test-ReparsePath $_.FullName)
-    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $sitePackages = Join-Path $installRoot '.runtime\formats-env\Lib\site-packages'
+    if (-not (Test-Path -LiteralPath $sitePackages -PathType Container)) { return }
+    # Prune pip bytecode (~6.1 MB) and build-time C/Cython headers (~1.5 MB) while keeping runtime packages compiled.
+    $pipDir = Join-Path $sitePackages 'pip'
+    if (Test-Path -LiteralPath $pipDir -PathType Container) {
+        Get-ChildItem -LiteralPath $pipDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Where-Object {
+            -not (Test-ReparsePath $_.FullName)
+        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $lxmlIncludes = Join-Path $sitePackages 'lxml\includes'
+    if ((Test-Path -LiteralPath $lxmlIncludes -PathType Container) -and -not (Test-ReparsePath $lxmlIncludes)) {
+        Remove-Item -LiteralPath $lxmlIncludes -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Get-ChildItem -LiteralPath $sitePackages -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in @('.h', '.pxi', '.pyx') -and -not (Test-ReparsePath $_.FullName)
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
 }

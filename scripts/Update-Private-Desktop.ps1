@@ -427,10 +427,10 @@ function Invoke-ConditionalBuildAndDeps {
             Write-Host 'Updating Node dependencies (package-lock.json changed)...'
             & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
             if ($LASTEXITCODE -ne 0) { throw 'Node dependency update failed.' }
-            Optimize-NodePtyPrebuilds $installRoot
+            Optimize-NodeModules $installRoot
             [IO.File]::WriteAllText($marker, $lockHash)
         } else {
-            Optimize-NodePtyPrebuilds $installRoot
+            Optimize-NodeModules $installRoot
             Write-Host 'Node dependencies unchanged; skipping reinstall.'
         }
 

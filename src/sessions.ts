@@ -18,6 +18,7 @@ const capacity=policy.outputKiB*1024;
 const trimSlack=Math.min(1024*1024,Math.max(32768,Math.floor(capacity/4)));
 const completedRetentionMs=30*60000;
 const completedRetentionCount=Math.max(50,policy.maxSessions);
+const completedRetentionBytes=Math.min(32*1024*1024,Math.max(capacity*4,8*1024*1024));
 type WaitFor="output"|"exit"|"prompt"|"idle";
 export type OutputOptions={plain?:boolean;idleMs?:number;maxChars?:number;filter?:string;invert?:boolean;clean?:boolean};
 const OSC_RE=/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -230,8 +231,10 @@ export class Sessions {
       record.pruneTimer=setTimeout(()=>{record.pruneTimer=undefined;this.entries.delete(record.id);},completedRetentionMs);
       record.pruneTimer.unref();
       const finished=Array.from(this.entries.values()).filter(x=>x.done).sort((a,b)=>(a.finished??0)-(b.finished??0));
-      while(finished.length>completedRetentionCount){
+      let finishedBytes=finished.reduce((sum,x)=>sum+x.text.length,0);
+      while(finished.length>completedRetentionCount || (finished.length>1 && finishedBytes>completedRetentionBytes)){
         const oldest=finished.shift()!;
+        finishedBytes-=oldest.text.length;
         if(oldest.pruneTimer){clearTimeout(oldest.pruneTimer);oldest.pruneTimer=undefined;}
         this.entries.delete(oldest.id);
       }

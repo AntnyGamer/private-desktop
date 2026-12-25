@@ -5,10 +5,9 @@ import { readFile, writeFile, rename, unlink, lstat, statfs, readdir } from "nod
 import { randomUUID } from "node:crypto";
 import { join, extname, dirname, relative, isAbsolute } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, Refusal, isUnrestricted } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
-import { guard } from "./local.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
 
 const cap=policy.editMiB*1024*1024;
@@ -278,6 +277,14 @@ export class Searches {
           const t=setTimeout(()=>{if(this.entries.get(s.id)===s)this.entries.delete(s.id);},600000);
           t.unref();
           s.pruneTimer=t;
+        }
+        const finished=Array.from(this.entries.values()).filter(x=>x.done).sort((a,b)=>(a.finished??0)-(b.finished??0));
+        let cachedBytes=finished.reduce((sum,x)=>sum+x.size,0);
+        while(finished.length>1 && cachedBytes>24*1024*1024){
+          const oldest=finished.shift()!;
+          cachedBytes-=oldest.size;
+          this.clearTimers(oldest);
+          this.entries.delete(oldest.id);
         }
       }
     })();

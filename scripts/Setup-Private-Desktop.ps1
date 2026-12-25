@@ -288,10 +288,10 @@ try {
     if (-not $reuse) {
         & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Check network access and close running tools, then rerun setup.' }
-        Optimize-NodePtyPrebuilds $installRoot
+        Optimize-NodeModules $installRoot
         [IO.File]::WriteAllText($marker,$fingerprint)
     } else {
-        Optimize-NodePtyPrebuilds $installRoot
+        Optimize-NodeModules $installRoot
         Write-Host 'Reusing installed Node dependencies for this lockfile.'
     }
 

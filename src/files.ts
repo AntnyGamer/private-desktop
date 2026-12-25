@@ -1,4 +1,4 @@
-import { lstat, stat, open, opendir, realpath, mkdir, rename, unlink, link, rmdir, rm, readdir, type FileHandle } from "node:fs/promises";
+import { lstat, stat, open, opendir, realpath, mkdir, unlink, link, rmdir, rm, readdir, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "./vendor/desktop-commander/replace.ts";
