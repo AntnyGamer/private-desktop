@@ -288,8 +288,12 @@ try {
     if (-not $reuse) {
         & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Check network access and close running tools, then rerun setup.' }
+        Optimize-NodePtyPrebuilds $installRoot
         [IO.File]::WriteAllText($marker,$fingerprint)
-    } else { Write-Host 'Reusing installed Node dependencies for this lockfile.' }
+    } else {
+        Optimize-NodePtyPrebuilds $installRoot
+        Write-Host 'Reusing installed Node dependencies for this lockfile.'
+    }
 
     & (Join-Path $installRoot 'scripts/Install-TunnelClient.ps1') -Repair:$Repair
     & (Join-Path $installRoot 'scripts/Install-Private-Desktop-Search.ps1') -Repair:$Repair

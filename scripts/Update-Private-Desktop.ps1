@@ -427,8 +427,12 @@ function Invoke-ConditionalBuildAndDeps {
             Write-Host 'Updating Node dependencies (package-lock.json changed)...'
             & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
             if ($LASTEXITCODE -ne 0) { throw 'Node dependency update failed.' }
+            Optimize-NodePtyPrebuilds $installRoot
             [IO.File]::WriteAllText($marker, $lockHash)
-        } else { Write-Host 'Node dependencies unchanged; skipping reinstall.' }
+        } else {
+            Optimize-NodePtyPrebuilds $installRoot
+            Write-Host 'Node dependencies unchanged; skipping reinstall.'
+        }
 
         & (Join-Path $installRoot 'scripts\Install-TunnelClient.ps1')
         & (Join-Path $installRoot 'scripts\Install-Private-Desktop-Search.ps1')

@@ -8,9 +8,12 @@ const presentation:Record<string,[string,string]>={
   list_directory:["List directory","Listing directory"],
   write_file:["Write file","Writing file"],
   edit_files:["Edit files","Processing file edits"],
+  replace_in_files:["Replace in files","Processing batch replacements"],
   diff_files:["Diff files","Comparing files"],
   archive_files:["Archive files","Processing archive"],
+  read_sqlite:["Read SQLite","Inspecting SQLite database"],
   create_directory:["Create directory","Creating directory"],
+  remove_directory:["Remove directory","Removing directory"],
   move_file:["Move file","Moving file"],
   start_process:["Start process","Starting process"],
   read_process_output:["Read terminal output","Reading terminal output"],
@@ -127,6 +130,9 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
     case "read_file":return "read file"+fileKinds([a.path]);
     case "read_file_lines":return quantity(Array.isArray(a.sections)?a.sections.length:1,"line range")+fileKinds(Array.isArray(a.sections)?a.sections.map(v=>v?.path):[a.path]);
     case "edit_files":return (a.apply===true?"apply edits to ":"preview edits for ")+quantity(countOf(a.files),"file")+fileKinds(Array.isArray(a.files)?a.files.map(v=>v?.path):[])+"; "+quantity(Array.isArray(a.files)?a.files.reduce((n,v)=>n+countOf(v?.edits),0):0,"replacement");
+    case "replace_in_files":return (a.apply===true?"apply batch replace to ":"preview batch replace in ")+quantity(Array.isArray(a.expected_files)?a.expected_files.length:1,"path")+(a.regex===true?"; regex":"; literal");
+    case "read_sqlite":return "SQLite "+(a.action==="query"?"query":a.action==="schema"?"schema":"tables")+fileKinds([a.path]);
+    case "remove_directory":return (a.recursive===true?"recursive ":"empty ")+"directory ("+(a.mode==="permanent"?"permanent":"recycle")+")";
     case "write_file":return (a.mode==="append"?"append to file":a.mode==="replace"?"replace file":"create file")+fileKinds([a.path]);
     case "list_directory":return (a.format==="tree"?"directory tree":"directory listing")+(a.recursive===true?"; recursive":"");
     case "diff_files":return "compare file"+fileKinds([a.path,a.other_path]);
@@ -146,7 +152,7 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
 export function activityResult(name:string,text:string):string {
   // Parse only already-returnable JSON. Pick fixed labels and numeric counts,
   // never an arbitrary message or string from a result.
-  if(!["start_process","send_input","read_process_output","start_search","get_more_search_results","edit_files","read_files","read_file_lines","file_info","list_directory","copy_file","move_file","delete_file","device_status"].includes(name))return "";
+  if(!["start_process","send_input","read_process_output","start_search","get_more_search_results","edit_files","replace_in_files","read_files","read_file_lines","file_info","list_directory","copy_file","move_file","delete_file","read_sqlite","device_status"].includes(name))return "";
   try{
     const d=JSON.parse(text);
     if(!d||typeof d!=="object")return "";
@@ -162,6 +168,16 @@ export function activityResult(name:string,text:string):string {
     if(name==="edit_files"){
       if(Array.isArray(d.committed))return quantity(d.committed.length,"file")+" saved"+(d.status==="partial_or_failed"?"; incomplete batch":"");
       return "edit preview returned";
+    }
+    if(name==="replace_in_files"){
+      if(d.status==="preview")return quantity(amount(d.totalFiles)??0,"file")+"; "+quantity(amount(d.totalReplacements)??0,"replacement")+" previewed";
+      if(Array.isArray(d.committed))return quantity(d.committed.length,"file")+" updated"+(d.status==="partial_or_failed"?"; incomplete batch":"");
+      return "batch replace completed";
+    }
+    if(name==="read_sqlite"){
+      if(d.action==="tables")return quantity(amount(d.count)??0,"table");
+      if(d.action==="query")return quantity(amount(d.rowCount)??0,"row")+(d.truncated===true?"; truncated":"");
+      return "schema returned";
     }
     if(name==="read_file_lines"){
       const rows=Array.isArray(d)?d:[d];

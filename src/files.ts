@@ -1,8 +1,9 @@
-import { lstat, stat, open, opendir, realpath, mkdir, rename, unlink, link, type FileHandle } from "node:fs/promises";
+import { lstat, stat, open, opendir, realpath, mkdir, rename, unlink, link, rmdir, rm, readdir, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "./vendor/desktop-commander/replace.ts";
-import { file, guard, helper, root, policy, reject, Refusal, workspacePath, ordinaryDotFile, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable, isUnrestricted, renameWithRetry } from "./local.ts";
+import { env, file, guard, helper, root, policy, reject, Refusal, workspacePath, ordinaryDotFile, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable, isUnrestricted, renameWithRetry } from "./local.ts";
+import { resolvePowerShell } from "./env.ts";
 import {setImmediate as yieldIO} from "node:timers/promises";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
@@ -906,7 +907,7 @@ async function hashRegular(p:string,path:string,prior?:Awaited<ReturnType<typeof
     signal?.throwIfAborted();
     const end=await h.stat({bigint:true});
     if(end.size!==now.size || end.mtimeNs!==now.mtimeNs || end.ctimeNs!==now.ctimeNs || (!isUnrestricted() && end.nlink!==1n)) reject("File changed during hashing.");
-    return {path,bytes:Number(now.size),sha256:hash.digest("hex")};
+    return {path,bytes:Number(now.size),sha256:hash.digest("hex"),stamp:stampOf(end)};
   } finally {await h.close();}
 }
 export async function digest(path:string,signal?:AbortSignal) {
@@ -921,9 +922,9 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
     signal?.throwIfAborted();
     let originalStamp:string|undefined;
     if(expected) {
-      const {b,stamp}=await bytes(p,0,maxBytes,true,undefined,signal);
-      if(sha(b)!==expected) reject("File changed. Read it again.");
-      originalStamp=stamp;
+      const current=await hashRegular(p,path,undefined,signal);
+      if(current.sha256!==expected) reject("File changed. Read it again.");
+      originalStamp=current.stamp;
     } else if(!(await missing(p))) reject("Destination exists. Supply current SHA-256 to replace.");
     const temp=join(dirname(p),".private-pc-"+randomUUID());
     const h=await open(temp,"wx");
@@ -979,18 +980,42 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
     }
   },signal);
 }
-export async function removeRegular(path:string,expected:string,signal?:AbortSignal) {
+async function sendToRecycleBin(absPaths:string[],isDirectory:boolean,signal?:AbortSignal){
+  const script='$ErrorActionPreference="Stop"; Add-Type -AssemblyName Microsoft.VisualBasic; $data=[Console]::In.ReadToEnd()|ConvertFrom-Json; foreach($p in @($data.paths)){ if($data.dir){ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } }; "ok"';
+  await new Promise<void>((resolve,fail)=>{
+    const child=spawn(resolvePowerShell(env),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],{
+      env,windowsHide:true,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(20000)]):AbortSignal.timeout(20000)
+    });
+    let out="";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data",(s:string)=>{out+=s;if(out.length>4000){child.kill();fail(new Refusal("Recycle Bin helper returned unexpected output."));}});
+    child.stderr.resume();
+    child.stdin.on("error",()=>{});
+    child.on("error",fail);
+    child.on("close",code=>{if(code===0&&out.trim()==="ok")resolve();else fail(new Refusal("Could not move item to the Windows Recycle Bin."));});
+    child.stdin.end(JSON.stringify({paths:absPaths,dir:isDirectory}));
+  }).catch(e=>{
+    signal?.throwIfAborted();
+    if(e instanceof Refusal)throw e;
+    reject("Could not move item to the Windows Recycle Bin.");
+  });
+}
+export async function removeRegular(path:string,expected:string,signal?:AbortSignal,mode:"permanent"|"recycle"="permanent") {
   const p=file(path);
   return guard([dirname(p)],async()=>{
-    const {b,stamp}=await bytes(p,0,maxEdit,true,undefined,signal);
-    if(sha(b)!==expected) reject("File changed.");
-    if(stampOf(await checked(p))!==stamp)reject("File changed before deletion.");
+    const current=await hashRegular(p,path,undefined,signal);
+    if(current.sha256!==expected) reject("File changed.");
+    if(stampOf(await checked(p))!==current.stamp)reject("File changed before deletion.");
     signal?.throwIfAborted();
+    if(mode==="recycle"){
+      await sendToRecycleBin([p],false,signal);
+      return {removed:path,mode:"recycle"};
+    }
     await unlink(p);
     return {removed:path};
   },signal);
 }
-export async function removeBatch(items:{path:string;sha256:string}[],signal:AbortSignal){
+export async function removeBatch(items:{path:string;sha256:string}[],signal:AbortSignal,mode:"permanent"|"recycle"="permanent"){
   const seen=new Set<string>();
   for(const item of items){
     const key=file(item.path).toLowerCase();
@@ -1001,14 +1026,191 @@ export async function removeBatch(items:{path:string;sha256:string}[],signal:Abo
   for(const [index,item] of items.entries()){
     signal.throwIfAborted();
     try{
-      completed.push({index,...await removeRegular(item.path,item.sha256,signal)});
+      completed.push({index,...await removeRegular(item.path,item.sha256,signal,mode)});
     }catch(e){
       signal.throwIfAborted();
       return {status:"partial_or_failed",completed,failedIndex:index,failedPath:item.path,error:fileError(e),unattempted:items.length-index-1,
-        note:"Earlier deletions are permanent. Verify the failed file's hash before retrying."};
+        note:mode==="recycle"?"Earlier items were moved to the Recycle Bin. Verify the failed file's hash before retrying.":"Earlier deletions are permanent. Verify the failed file's hash before retrying."};
     }
   }
   return {status:"completed",completed};
+}
+export async function removeDirectory(path:string,recursive:boolean,mode:"recycle"|"permanent",signal:AbortSignal){
+  const trimmed=path.replace(/[\\/]+$/,"");
+  if(!trimmed||trimmed==="."||/^[A-Za-z]:$/.test(trimmed))reject("Cannot remove workspace or drive roots.");
+  const p=file(trimmed,true);
+  if(p.toLowerCase()===root.toLowerCase()||dirname(p).toLowerCase()===p.toLowerCase())reject("Cannot remove workspace or drive roots.");
+  if(!isUnrestricted()){
+    const parent=file(trimmed,false);
+    if(parent.toLowerCase()!==p.toLowerCase())reject("Cannot remove protected root folder.");
+  }
+  if(recursive&&mode==="permanent"&&!isUnrestricted())reject("Recursive directory removal must use mode=recycle outside Unrestricted mode.");
+  return guard([dirname(p)],async()=>{
+    const st=await checked(p);
+    if(!st.isDirectory())reject("Expected a directory.");
+    const entries=await readdir(p);
+    if(!recursive){
+      if(entries.length>0)reject("Directory is not empty. Set recursive=true with mode=recycle to move it to the Recycle Bin.");
+      signal.throwIfAborted();
+      if(mode==="recycle"){
+        await sendToRecycleBin([p],true,signal);
+        return {removed:path,recursive:false,mode:"recycle"};
+      }
+      await rmdir(p);
+      return {removed:path,recursive:false,mode:"permanent"};
+    }
+    let inspected=0;
+    const queue=[p];
+    while(queue.length){
+      signal.throwIfAborted();
+      const dir=queue.pop()!;
+      const children=await readdir(dir,{withFileTypes:true});
+      for(const child of children){
+        if(++inspected>1000)reject("Directory contains more than 1000 entries. Remove subdirectories first.");
+        const full=join(dir,child.name);
+        if(child.isSymbolicLink())reject("Directory contains a symbolic link or junction; refused for safety.");
+        if(!isUnrestricted()){
+          file(workspacePath(full),child.isDirectory());
+        }
+        if(child.isDirectory())queue.push(full);
+      }
+    }
+    signal.throwIfAborted();
+    if(mode==="recycle"){
+      await sendToRecycleBin([p],true,signal);
+      return {removed:path,recursive:true,entries:inspected,mode:"recycle"};
+    }
+    await rm(p,{recursive:true});
+    return {removed:path,recursive:true,entries:inspected,mode:"permanent"};
+  },signal);
+}
+export type ReplaceInFilesOptions={
+  path:string;query:string;replacement:string;regex?:boolean;case_sensitive?:boolean;
+  extensions?:string[];globs?:string[];exclude_globs?:string[];exclude_directories?:string[];
+  include_hidden?:boolean;max_file_mib?:number;max_files?:number;apply?:boolean;
+  expected_files?:{path:string;sha256:string}[];
+};
+function applyTextReplacement(text:string,query:string,replacement:string,useRegex:boolean,caseSensitive:boolean){
+  let count=0;
+  if(!useRegex){
+    if(caseSensitive){
+      const parts=text.split(query);
+      count=parts.length-1;
+      return {count,next:count?parts.join(replacement):text};
+    }
+    const escaped=query.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+    const rx=new RegExp(escaped,"gi");
+    const next=text.replace(rx,()=>{count++;return replacement;});
+    return {count,next};
+  }
+  const countRx=new RegExp(query,caseSensitive?"g":"gi");
+  let m:RegExpExecArray|null;
+  while((m=countRx.exec(text))!==null){
+    if(m[0].length===0)reject("Zero-length regex matches are refused for replacement.");
+    count++;
+  }
+  if(count===0)return {count:0,next:text};
+  return {count,next:text.replace(new RegExp(query,caseSensitive?"g":"gi"),replacement)};
+}
+export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSignal){
+  const maxFileBytes=Math.min(maxEdit,(opts.max_file_mib??2)*1024*1024);
+  const maxFiles=Math.min(50,Math.max(1,opts.max_files??25));
+  const useRegex=opts.regex===true;
+  const caseSensitive=opts.case_sensitive===true;
+  if(useRegex){
+    try{new RegExp(opts.query,caseSensitive?"g":"gi");}
+    catch{reject("Invalid regular expression.");}
+  }
+  const apply=opts.apply===true;
+  if(apply){
+    if(!opts.expected_files?.length)reject("apply=true requires expected_files from a preview.");
+    if(opts.expected_files.length>maxFiles)reject("expected_files exceeds max_files limit.");
+    const seen=new Set<string>();
+    const targets=opts.expected_files.map(item=>{
+      const p=file(item.path);
+      const key=p.toLowerCase();
+      if(seen.has(key))reject("Duplicate file in expected_files.");
+      seen.add(key);
+      return {...item,p};
+    });
+    const dirs=targets.map(t=>dirname(t.p));
+    return guard(dirs,async()=>{
+      const staged:{path:string;p:string;stamp:string;encoding:TextEncoding;data:Buffer;replacements:number}[]=[];
+      let totalReplacements=0;
+      for(const t of targets){
+        signal.throwIfAborted();
+        const {b,stamp}=await bytes(t.p,0,maxFileBytes,true,undefined,signal);
+        if(sha(b)!==t.sha256)reject("File changed since preview: "+t.path+". No files were modified.");
+        const encoding=detectBomEncoding(b);
+        const text=decode(b,encoding);
+        const {count,next}=applyTextReplacement(text,opts.query,opts.replacement,useRegex,caseSensitive);
+        if(count===0)continue;
+        const data=encodeText(next,encoding);
+        if(data.length>maxEdit)reject("Replaced file exceeds editing limit: "+t.path+". No files were modified.");
+        staged.push({path:t.path,p:t.p,stamp,encoding,data,replacements:count});
+        totalReplacements+=count;
+      }
+      const committed:object[]=[];
+      for(const [index,item] of staged.entries()){
+        signal.throwIfAborted();
+        const temp=join(dirname(item.p),".private-pc-"+randomUUID());
+        try{
+          const h=await open(temp,"wx");
+          try{await h.writeFile(item.data);await h.sync();}finally{await h.close();}
+          if(stampOf(await checked(item.p))!==item.stamp)reject("File changed during write.");
+          await renameWithRetry(temp,item.p);
+          committed.push({path:item.path,sha256:sha(item.data),replacements:item.replacements,...(item.encoding!=="utf-8"?{encoding:item.encoding}:{})});
+        }catch(e){
+          await unlink(temp).catch(()=>{});
+          return {status:"partial_or_failed",committed,failedPath:item.path,remaining:staged.slice(index+1).map(x=>x.path),
+            error:fileError(e),note:"Earlier commits are preserved. Inspect the failed file before retrying."};
+        }
+      }
+      return {status:"completed",totalFiles:committed.length,totalReplacements,committed};
+    },signal);
+  }
+  const stats:ScanStats={scanned:0,skipped:0,oversize:0};
+  const jsOnlyRegex=useRegex&&/\(\?<[=!]|\\[1-9]|\(\?[=!]/.test(opts.query);
+  const candidatePaths:string[]=[];
+  const seenCandidates=new Set<string>();
+  const scanCap=jsOnlyRegex?Math.min(500,maxFiles*10):maxFiles;
+  const complete=await scanMatches(opts.path,jsOnlyRegex?".":opts.query,!jsOnlyRegex,signal,stats,{
+    extensions:opts.extensions,globs:opts.globs,excludeGlobs:opts.exclude_globs,excludeDirectories:opts.exclude_directories,
+    caseSensitive,regex:useRegex,includeHidden:opts.include_hidden,maxFileMiB:opts.max_file_mib??2,resultLimit:3000
+  },row=>{
+    const hitPath=(row as {path?:string}).path;
+    if(typeof hitPath!=="string")return true;
+    const key=hitPath.toLowerCase();
+    if(seenCandidates.has(key))return true;
+    seenCandidates.add(key);
+    candidatePaths.push(hitPath);
+    return candidatePaths.length<scanCap;
+  });
+  const previews:object[]=[];
+  const expected_files:{path:string;sha256:string}[]=[];
+  let totalReplacements=0,diffBudget=70000,truncated=!complete;
+  for(const relPath of candidatePaths){
+    if(previews.length>=maxFiles){truncated=true;break;}
+    signal.throwIfAborted();
+    const p=file(relPath);
+    const loaded=await guard([dirname(p)],async()=>{
+      const {b}=await bytes(p,0,maxFileBytes,true,undefined,signal);
+      const encoding=detectBomEncoding(b);
+      return {b,encoding,text:decode(b,encoding)};
+    },signal).catch(()=>undefined);
+    if(!loaded)continue;
+    const {count,next}=applyTextReplacement(loaded.text,opts.query,opts.replacement,useRegex,caseSensitive);
+    if(count===0)continue;
+    const hash=sha(loaded.b);
+    const diffBudgetHere=Math.max(0,Math.min(8000,diffBudget));
+    const diffInfo=diffBudgetHere>0?computeUnifiedDiff(loaded.text,next,relPath,relPath,2,diffBudgetHere):{diff:"",truncated:true};
+    diffBudget-=diffInfo.diff.length;
+    totalReplacements+=count;
+    expected_files.push({path:relPath,sha256:hash});
+    previews.push({path:relPath,sha256:hash,...(loaded.encoding!=="utf-8"?{encoding:loaded.encoding}:{}),replacements:count,diff:diffInfo.diff,...(diffInfo.truncated?{truncatedDiff:true}:{})});
+  }
+  return {status:"preview",totalFiles:previews.length,totalReplacements,truncated,files:previews,expected_files,
+    note:"No files changed. Re-call with apply=true and expected_files to commit atomically per file."};
 }
 type DiffOp={kind:"="|"-"|"+";line:string;oldNo:number;newNo:number};
 // Myers O(ND) diff keeps memory/time linear in edit distance for large files with localized changes.

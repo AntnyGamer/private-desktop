@@ -8,6 +8,7 @@ import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
 import { base, env, helper, policy, reject, file, Refusal, isUnrestricted } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
+import { guard } from "./local.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
 
 const cap=policy.editMiB*1024*1024;
@@ -442,6 +443,45 @@ export async function localDriveInfo(){
   return {drives,note:unrestricted?"All accessible local drives.":"Locally authorized ordinary drives only."};
 }
 export function systemInfo(){return {hostname:hostname(),platform:platform(),architecture:arch(),memoryBytes:totalmem(),freeMemoryBytes:freemem(),uptimeSeconds:uptime()};}
+const sqliteExtensions=new Set([".sqlite",".sqlite3",".db",".db3"]);
+export async function readSqlite(path:string,options:{action?:"tables"|"schema"|"query";table?:string;query?:string;limit?:number;include_internal?:boolean},signal:AbortSignal){
+  const ext=extname(path).toLowerCase();
+  if(!sqliteExtensions.has(ext))reject("Supported SQLite extensions: .sqlite, .sqlite3, .db, .db3.");
+  const p=file(path);
+  return guard([dirname(p)],async()=>{
+    const st=await lstat(p);
+    if(!st.isFile()||st.isSymbolicLink())reject("Expected a regular SQLite database file.");
+    return new Promise<unknown>((resolve,fail)=>{
+      const child=spawn(python,["-I",join(base,"src","read-sqlite.py")],{
+        cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])
+      });
+      const chunks:Buffer[]=[];
+      let size=0,overflow=false;
+      child.stdout.on("data",(chunk:Buffer)=>{
+        size+=chunk.length;
+        if(size>262144){overflow=true;child.kill();fail(new Refusal("SQLite output exceeded size limit."));}
+        else chunks.push(chunk);
+      });
+      child.stderr.resume();
+      child.stdin.on("error",()=>{});
+      child.on("error",fail);
+      child.on("close",code=>{
+        if(overflow)return;
+        try{
+          const parsed=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if(code!==0||parsed?.error)fail(new Refusal(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database."));
+          else resolve({path,...parsed});
+        }catch{fail(new Refusal("Could not read SQLite database."));}
+      });
+      try{child.stdin.end(JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}));}
+      catch{child.kill();fail(new Refusal("Could not communicate with SQLite reader."));}
+    }).catch(e=>{
+      signal.throwIfAborted();
+      if(e instanceof Refusal)throw e;
+      reject("Could not read SQLite database.");
+    });
+  },signal);
+}
 
 const pwsh=resolvePowerShell(env);
 export async function processInfo(pid:number,signal:AbortSignal) {

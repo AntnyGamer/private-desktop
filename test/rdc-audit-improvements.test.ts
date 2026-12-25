@@ -8,8 +8,8 @@ import { spawnSync } from "node:child_process";
 import { base, root, policy, file, redact, renameWithRetry } from "../src/local.ts";
 import { backupCorruptSettings } from "../src/settings-policy.ts";
 import { replaceExact } from "../src/vendor/desktop-commander/replace.ts";
-import { readText, readLines, readBatch, editFiles, diffFiles, countTextLines, computeUnifiedDiff } from "../src/files.ts";
-import { Searches, formatOp, formatInfo, archiveOp } from "../src/extras.ts";
+import { readText, readLines, readBatch, editFiles, replaceInFiles, removeDirectory, removeRegular, diffFiles, countTextLines, computeUnifiedDiff } from "../src/files.ts";
+import { Searches, formatOp, formatInfo, archiveOp, readSqlite } from "../src/extras.ts";
 import { needsOutputReview } from "../src/desktop.ts";
 import { detectPrompt, cleanTerminalOutput } from "../src/sessions.ts";
 import { buildDiagnosticsReport } from "../src/diagnostics-report.ts";
@@ -499,4 +499,96 @@ sys.stdout.buffer.write(buf.getvalue())
   assert.equal(res2.code, "peer_not_running");
   const secondMs = performance.now() - t1;
   assert.ok(secondMs < 3000 && t1 - t0 >= 0 && hitCount === 0, `expected cached failover fast path, got ${secondMs}ms`);
+});
+
+test("replace_in_files, remove_directory, streaming removeRegular, read_sqlite, and 64-tool surface", async t => {
+  const name = "pd-audit-newtools-" + randomUUID();
+  const dir = join(root, name);
+  await mkdir(join(dir, "empty"), { recursive: true });
+  await mkdir(join(dir, "nonempty"), { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rel = (p: string) => name + "/" + p;
+  const sig = AbortSignal.timeout(20000);
+
+  // replace_in_files: literal preserves $1 literally, preview -> stale refusal -> atomic apply
+  const f1 = join(dir, "a.txt");
+  const f2 = join(dir, "b.txt");
+  await writeFile(f1, "price old_tok id=42\n", "utf8");
+  await writeFile(f2, "other old_tok id=99\n", "utf8");
+  const preview = await replaceInFiles({ path: name, query: "old_tok", replacement: "$1_lit", apply: false }, sig) as any;
+  assert.equal(preview.status, "preview");
+  assert.equal(preview.totalFiles, 2);
+  assert.equal(preview.totalReplacements, 2);
+  assert.match(await readFile(f1, "utf8"), /old_tok/);
+
+  // Stale expected_files refuses without modifying either file
+  await assert.rejects(() => replaceInFiles({
+    path: name, query: "old_tok", replacement: "$1_lit", apply: true,
+    expected_files: [{ path: rel("a.txt"), sha256: "0".repeat(64) }, preview.expected_files[1]]
+  }, sig));
+  assert.match(await readFile(f2, "utf8"), /old_tok/);
+
+  const applied = await replaceInFiles({
+    path: name, query: "old_tok", replacement: "$1_lit", apply: true, expected_files: preview.expected_files
+  }, sig) as any;
+  assert.equal(applied.status, "completed");
+  assert.equal(await readFile(f1, "utf8"), "price $1_lit id=42\n");
+  assert.equal(await readFile(f2, "utf8"), "other $1_lit id=99\n");
+
+  // Regex lookbehind + capture group $1
+  const rxPrev = await replaceInFiles({ path: name, query: "(?<=id=)(\\d+)", replacement: "[$1]", regex: true, apply: false }, sig) as any;
+  assert.equal(rxPrev.totalFiles, 2);
+  await replaceInFiles({ path: name, query: "(?<=id=)(\\d+)", replacement: "[$1]", regex: true, apply: true, expected_files: rxPrev.expected_files }, sig);
+  assert.equal(await readFile(f1, "utf8"), "price $1_lit id=[42]\n");
+
+  // Zero-length regex refused
+  await assert.rejects(() => replaceInFiles({ path: name, query: "a*", replacement: "x", regex: true, apply: false }, sig));
+
+  // remove_directory: empty permanent succeeds, non-empty permanent refused outside Unrestricted, root refused
+  await writeFile(join(dir, "nonempty", "keep.txt"), "keep", "utf8");
+  const rmEmpty = await removeDirectory(rel("empty"), false, "permanent", sig) as any;
+  assert.equal(rmEmpty.mode, "permanent");
+  await assert.rejects(() => removeDirectory(rel("nonempty"), true, "permanent", sig));
+  await assert.rejects(() => removeDirectory(".", true, "recycle", sig));
+
+  // removeRegular streaming hash check
+  const delPath = join(dir, "nonempty", "keep.txt");
+  const delBuf = await readFile(delPath);
+  await assert.rejects(() => removeRegular(rel("nonempty/keep.txt"), "0".repeat(64), sig, "permanent"));
+  const rmFile = await removeRegular(rel("nonempty/keep.txt"), sha(delBuf), sig, "permanent") as any;
+  assert.equal(rmFile.removed, rel("nonempty/keep.txt"));
+
+  // read_sqlite: create disposable DB, test tables/schema/query/blob and C-level write refusal
+  const dbPath = join(dir, "sample.sqlite");
+  const py = join(base, ".runtime", "formats-env", "Scripts", "python.exe");
+  const made = spawnSync(py, ["-I", "-c", `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, raw BLOB)")
+conn.execute("INSERT INTO items VALUES (1, 'alpha', X'DEADBEEF'), (2, 'beta', NULL)")
+conn.commit()
+conn.close()
+`, dbPath], { encoding: "utf8", windowsHide: true });
+  assert.equal(made.status, 0, made.stderr);
+
+  const tables = await readSqlite(rel("sample.sqlite"), { action: "tables" }, sig) as any;
+  assert.equal(tables.count, 1);
+  assert.equal(tables.tables[0].name, "items");
+  const schema = await readSqlite(rel("sample.sqlite"), { action: "schema", table: "items" }, sig) as any;
+  assert.match(schema.items[0].sql, /CREATE TABLE items/);
+  const rows = await readSqlite(rel("sample.sqlite"), { action: "query", query: "SELECT id, label, raw FROM items ORDER BY id" }, sig) as any;
+  assert.equal(rows.rowCount, 2);
+  assert.equal(rows.rows[0][1], "alpha");
+  assert.equal(rows.rows[0][2].__blob_bytes__, 4);
+  await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "DROP TABLE items" }, sig));
+  await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "SELECT 1; DROP TABLE items" }, sig));
+  await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "WITH x AS (SELECT 1) INSERT INTO items VALUES (3, 'x', NULL)" }, sig));
+
+  // Verify live MCP tool count is exactly 64
+  const bridge = await startBridge(() => {}, "routine");
+  const client = new Client({ name: "tool-count-64", version: "1" });
+  t.after(async () => { await client.close(); await bridge.stop(); });
+  await client.connect(new StreamableHTTPClientTransport(bridge.url, { requestInit: { headers: { [localHeader]: bridge.secret } } }));
+  const listed = await client.listTools();
+  assert.equal(listed.tools.length, 64);
 });

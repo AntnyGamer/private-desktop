@@ -69,3 +69,17 @@ function Test-OwnTaskStrict($task, [string]$installRoot, [Security.Principal.Win
     }
     return [pscustomobject]@{ Status='invalid'; OtherDir='' }
 }
+function Optimize-NodePtyPrebuilds([string]$installRoot) {
+    $prebuilds = Join-Path $installRoot 'node_modules\node-pty\prebuilds'
+    if (-not (Test-Path -LiteralPath $prebuilds -PathType Container)) { return }
+    # Private Desktop targets win32-x64 only; prune unused architectures and PDB symbols (~55 MB).
+    Get-ChildItem -LiteralPath $prebuilds -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -ine 'win32-x64' -and -not (Test-ReparsePath $_.FullName)
+    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $x64 = Join-Path $prebuilds 'win32-x64'
+    if (Test-Path -LiteralPath $x64 -PathType Container) {
+        Get-ChildItem -LiteralPath $x64 -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue | Where-Object {
+            -not (Test-ReparsePath $_.FullName)
+        } | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+}
