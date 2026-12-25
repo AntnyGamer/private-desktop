@@ -26,8 +26,9 @@ rl.on("line",line=>{
       const a=launch.parse(request);
       const ps=a.shell==="powershell";
       const bin=ps?resolvePowerShell(env):env.ComSpec!;
+      // Pass cmd.exe command strings verbatim on Windows so embedded quotes are not MSVCRT-escaped as \".
       const args=ps?["-NoLogo","-NoProfile",...(a.command?["-EncodedCommand",Buffer.from(a.command,"utf16le").toString("base64")]:[])]:
-        a.command?["/D","/Q","/S","/C",a.command]:["/D","/Q"];
+        a.command?'/D /Q /S /C "'+a.command+'"':["/D","/Q"];
       terminal=pty.spawn(bin,args,{cwd:process.cwd(),env:{...getTerminalEnv(),TERM:"xterm-256color"},name:"xterm-256color",cols:a.cols,rows:a.rows,useConpty:true});
       terminal.onData(data=>{if(!ended)process.stdout.write(data);});
       terminal.onExit(({exitCode})=>{

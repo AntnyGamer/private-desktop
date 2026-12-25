@@ -1,5 +1,14 @@
 # Changelog
 
+## Version 1.2.0
+
+- **Tool consolidation (62 → 61 visible tools):** Merged `read_image` and `render_pdf_page` into `read_file` (`render_page`, `page`) and `write_spreadsheet` into `write_file`, and added `diff_files` and `archive_files`.
+- **Files, search & diffs:** Added UTF-16LE/BE BOM read/edit/diff support, O(tail) reverse chunk seek and raw-byte forward line seek for huge files in `read_file_lines`, Myers O(ND) diff in `diff_files` and `edit_files` previews, post-edit context snippets, upgraded `nearMatch()` diagnostics (similarity % + inline char diff, diagnostic-only), water-filling `read_files` budget, `file_info` text `lineCount` (<2 MiB) and PDF/DOCX/Excel `formatInfo`, `renameWithRetry()` for Windows locks, narrowed `protectedName` and `.env.example`/`.sample`/`.dist`/`.template` allowlist, smarter `redact()`, Office content search inside `.xlsx`/`.xlsm`/`.xls`/`.docx`, `skipReasons` breakdown, `include_hidden`, `early_termination`, negative search result offset, and `.tar`/`.tar.gz`/`.tgz` + directory archive support up to 1,000 files / 128 MiB (with matching `putBinary` cap).
+- **Documents & spreadsheets:** Added `Sheet1!A1:C10` / numeric sheet index parsing, row `offset`/`length` pagination (including negative tail), auto-create missing sheet, permissive sub-range writes, `allow_formulas` (default `false`) on legacy XLS, DOCX `outline` / `info` / `search` / pretty-printed XML / header-footer auto-search on `edit_docx`, and PDF `info`.
+- **Terminal, peers, browser & URL:** Added per-stream terminal output tails, `clean_output`, tightened `detectPrompt()`, verbatim `cmd.exe` quoting in `pty-worker.ts`, 30-min completed-session retention, `device_call` single-review fix (eliminating redundant controller output review), `peer-direct.ts` pre-send failover + serialized `saveControllers` + IPv6 ULA/GUA detection, `routine` peer mode, 5-min peer capability cache, `list_remote_tool_calls` filters (`tool`/`status`/`since`, cap 1,000), `public-url.py` bounded gzip/deflate + PDF text + image previews (incl. `application/javascript` and corrupt-deflate error handling), `browser_click` `hover`/`press`, `browser_navigate` `history`, PNG/`full_page` screenshots, and fixed `credentialRe` so links/buttons like `"Forgot password?"` are not blocked.
+- **UI modernization:** Redesigned `windows/Manager.cs` (`Private Desktop.exe`) with DWM rounded corners/caption blending, `Segoe UI Variable`/`Cascadia Mono` with fallbacks, card panels, owner-drawn tabs with dirty dot, rounded focus-ring inputs, 4-column `Resource limits` grid, haloed status dot, version pill, modernized `DataGridView`, `Export report` button, High-Contrast fallback, and refreshed `src/terminal-review.html`.
+- **Performance, cleanup & CI:** Single-handle BOM detection inside `bytes()`, banded Myers diff trace, parallel cross-directory `diffFiles()`, 256 KiB SIMD `indexOf(10)` line seeking, overlapped `file_info` batches, coalesced `Searches` notifications + timer cleanup, 1 MiB `trimSlack`, fast `redactTrigger` pre-check, guarded helper/format-worker `stdin.write`, centralized runtime paths/hashes in `src/runtime-config.ts`, shared extension sets in `src/files.ts`, shared `stripAnsi()` in `src/sessions.ts`, consolidated `src/formats.py` helpers, `src/diagnostics-report.ts` (`--report` local redacted ZIP), `backupCorruptSettings()`, `test/` added to `Check-Private-Desktop.ps1`, dynamic `src/*.py` syntax check in `.github/workflows/ci.yml`, and updated `Manager.ps1` / `docs/examples/settings.example.json`.
+
 ## Version 1.1.0
 
 - **Browser discovery & live values:** Replaced sequential locator inspection with a single-pass CSP-safe light + open Shadow DOM collector with `query` (including `<select multiple>` selected labels), `role`, `tag`, `editable`, and `include_text` filters, cached section/row `context`, duplicate-label `matchIndex`/`matchCount`, and live DOM values/states (passwords masked even in Unrestricted mode; body text redacted outside Unrestricted mode).
@@ -8,6 +17,8 @@
 - **Review UI & minor fixes:** Added review card previews for single/batch `browser_click`, `write_file`, `edit_files`, `move_file`/`copy_file`, `edit_spreadsheet`, and `archive_files` (removed dead `interact_with_process` branch); added `.pyc`/`.pyd`/`.pyz`/`.class` to `executableBinaryExt`; and reported `["powershell","cmd","ssh"]` from `get_config.shells` in Unrestricted mode.
 
 ## Version 1.0.0
+
+*(Version numbering reset to `1.0.0` following `2.7.0`.)*
 
 - **Devices:** Smaller Pair button and simplified SSH toggle label.
 - **Tests:** Remove redundant native regex calls and brittle timing and presentation assertions while retaining functional regression coverage.

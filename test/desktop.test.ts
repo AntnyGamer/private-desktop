@@ -63,12 +63,12 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   assert.match(xml.text,/Test Word body/);
   await call("edit_docx",{path:path("sample.docx"),old:"Test Word body",new:"Edited Word body",sha256:word.sha256});
   assert.match((await call("read_file",{path:path("sample.docx"),format:"docx"})).blocks[1].text,/Edited Word body/);
-  await call("write_spreadsheet",{path:path("sample.xls"),format:"xls",sheets:{Legacy:[["A","B"],[7,8]]}});
+  await call("write_file",{path:path("sample.xls"),format:"xls",mode:"create",content:JSON.stringify({Legacy:[["A","B"],[7,8]]})});
   assert.deepEqual((await call("read_file",{path:path("sample.xls"),format:"xls",range:"A1:B2"})).rows,[["A","B"],[7,8]]);
   await assert.rejects(()=>publicUrl("https://127.0.0.1/",100,AbortSignal.timeout(5000)));
   await assert.rejects(()=>publicUrl("https://[::1]/",100,AbortSignal.timeout(5000)));
   await assert.rejects(()=>publicUrl("http://example.com/",100,AbortSignal.timeout(5000)));
-  const excel=await call("write_spreadsheet",{path:path("sample.xlsx"),sheets:{Data:[["A","B"],[2,3]]}});
+  const excel=await call("write_file",{path:path("sample.xlsx"),mode:"create",content:JSON.stringify({Data:[["A","B"],[2,3]]})});
   assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A1:B2"})).rows,[["A","B"],[2,3]]);
   await call("edit_spreadsheet",{path:path("sample.xlsx"),sheet:"Data",range:"B2:B2",rows:[[9]],sha256:excel.sha256});
   assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A2:B2"})).rows,[[2,9]]);

@@ -8,27 +8,60 @@ import {join} from "node:path";
 import { getProcessWaitLimit } from "./vendor/desktop-commander/wait.ts";
 
 type Mode="powershell"|"cmd"|"ssh";
+type StreamTail={text:string;chars:number;turn:number};
 type Session={
   id:string; mode:Mode; child:ChildProcessWithoutNullStreams; created:number;
   text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; limitTimer?:ReturnType<typeof setTimeout>; pruneTimer?:ReturnType<typeof setTimeout>; changed:EventEmitter;
+  streams:{stdout:StreamTail;stderr:StreamTail}; lastInput?:string; lastInputAtPrompt?:boolean;
 };
 const capacity=policy.outputKiB*1024;
-const trimSlack=Math.min(262144,Math.max(32768,Math.floor(capacity/4)));
+const trimSlack=Math.min(1024*1024,Math.max(32768,Math.floor(capacity/4)));
+const completedRetentionMs=30*60000;
+const completedRetentionCount=Math.max(50,policy.maxSessions);
 type WaitFor="output"|"exit"|"prompt"|"idle";
-export type OutputOptions={plain?:boolean;idleMs?:number;maxChars?:number;filter?:string;invert?:boolean};
+export type OutputOptions={plain?:boolean;idleMs?:number;maxChars?:number;filter?:string;invert?:boolean;clean?:boolean};
+const OSC_RE=/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const CSI_CURSOR_POS_RE=/\x1b\[\d*(?:;1)?[Hf]/g;
+const CSI_RE=/\x1b\[[0-?]*[ -/]*[@-~]/g;
+function stripAnsi(text:string,cursorToNewline=false){
+  let out=text.replace(OSC_RE,"");
+  if(cursorToNewline)out=out.replace(CSI_CURSOR_POS_RE,"\n");
+  return out.replace(CSI_RE,"");
+}
 export function detectPrompt(text:string){
   // Inspect the tail only. Ignore terminal color, title and other control sequences.
-  const last=text.slice(-2048).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g,"")
-    .replace(/\x1b\[\d*(?:;1)?[Hf]/g,"\n")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]/).at(-1)?.trim()??"";
+  const rawLast=stripAnsi(text.slice(-2048),true).split(/[\r\n]/).at(-1)??"";
+  const last=rawLast.trim();
   if(!last||last.length>512)return undefined;
   if(/(?:password|passphrase|verification code|security code|recovery code|one.time (?:code|password)|enter pin|authenticator code|api key|access token)(?: for [^:\r\n]{1,200})?\s*:\s*$/i.test(last))return "sensitive_input";
   if(/^(?:\([^)]{1,64}\)\s*)?(?:PS [^<>]{1,400}>|[A-Za-z]:\\[^<>]{0,400}>)$/i.test(last))return "shell";
-  if(/^(?:>>>|>>|\.\.\.|In \[\d+\]:|\.\.\.+:|R>|irb(?:\([^)]*\))?:\d+:\d+>|js>|julia>|scala>|ghci>|lua>|>)$/.test(last))return "repl";
-  if(/^(?:sqlite>|mysql>|MariaDB \[[^\]]+\]>|[A-Za-z0-9_.-]+(?:=>|=#|->|-#))$/.test(last))return "database";
+  if(/^(?:>>>|>>|\.\.\.|In \[\d+\]:|\.\.\.+:|R>|irb(?:\([^)]*\))?:\d+:\d+>|js>|julia>|scala>|ghci>|lua>)$/.test(last))return "repl";
+  // Match bare "> " only when followed by prompt whitespace (avoids markdown/HTML ">").
+  if(/^>\s+$/.test(rawLast))return "repl";
+  if(/^(?:sqlite>|mysql>|MariaDB \[[^\]]+\]>|(?:postgres|psql|template\d*|[a-z][a-z0-9_]*db)[a-z0-9_.-]*(?:=>|=#|->|-#))$/i.test(last))return "database";
   if(/^(?:[$#]|\[[^\]]{1,160}\]\s*[$#]|[^\s@]+@[^\s:]+(?::|\s+)[^\r\n]{1,300}[$#])$/.test(last))return "shell";
   if(/(?:\[(?:y\/n|yes\/no)\]|\((?:y\/n|yes\/no)\)|\[y\] yes.*\[n\] no.*|\(default is "[yn]"\))\s*[:?]?$/i.test(last))return "confirmation";
   return undefined;
+}
+export function cleanTerminalOutput(output:string,inputSent?:string,readAtPrompt=true):string{
+  if(!output)return output;
+  const stripped=stripAnsi(output);
+  const lines=stripped.replace(/\r\n/g,"\n").split("\n");
+  if(inputSent){
+    const sentLines=(inputSent.endsWith("\n")?inputSent.slice(0,-1):inputSent).split("\n").map(l=>l.trim()).filter(Boolean);
+    if(sentLines.length>0&&lines[0]?.trim()===sentLines[0]){
+      lines.shift();
+    }
+  }
+  const promptOnly=/^(?:>>>|\.\.\.|>>|>|\|)\s*$/;
+  if(readAtPrompt&&lines.length>0){
+    const tail=lines[lines.length-1]??"";
+    const kind=detectPrompt(tail);
+    if(promptOnly.test(tail)||kind==="shell"||kind==="repl"||kind==="database"){
+      lines.pop();
+    }
+  }
+  return lines.join("\n").trimEnd();
 }
 const promptQuietMs=200;
 function permitted(text:string) {
@@ -73,6 +106,16 @@ async function writeInput(s:Session,text:string,signal:AbortSignal){
 export class Sessions {
   entries = new Map<string,Session>();
   closing=false;
+  private deliveryTurn=0;
+  private deliveryTurnOpen=false;
+  private currentTurn(){
+    if(!this.deliveryTurnOpen){
+      this.deliveryTurnOpen=true;
+      this.deliveryTurn++;
+      setImmediate(()=>{this.deliveryTurnOpen=false;});
+    }
+    return this.deliveryTurn;
+  }
   list() {
     return Array.from(this.entries.values(),s=>({session:s.id,mode:s.mode,terminal:s.native?"native":"pipe",done:s.done,
       created:new Date(s.created).toISOString(),exit:s.status,next:s.dropped+s.text.length,availableFrom:s.dropped,elapsedMs:(s.finished??Date.now())-s.created,
@@ -87,6 +130,7 @@ export class Sessions {
     return !!s?.shareOutput&&(from===undefined||from>=s.shareFrom);
   }
   isLocal(id:string){const s=this.entries.get(id);return !!s&&s.mode!=="ssh";}
+  isInteractive(id:string){const s=this.entries.get(id);return !!s&&(s.native||s.mode==="ssh");}
   async resize(id:string,cols:number,rows:number,signal:AbortSignal){
     const s=this.get(id);
     if(s.done||s.stopReason||!s.native)reject("Resize requires an active native terminal.");
@@ -139,11 +183,16 @@ export class Sessions {
     const changed=new EventEmitter();
     changed.setMaxListeners(0);
     const record:Session={id:randomUUID(),mode,child,created:began,text:"",dropped:0,
-      done:false,status:null,native,inputRevision:0,shareFrom:0,shareOutput:isUnrestricted()?shareOutput:shareOutput&&mode!=="ssh",changed};
+      done:false,status:null,native,inputRevision:0,shareFrom:0,shareOutput:isUnrestricted()?shareOutput:shareOutput&&mode!=="ssh",changed,
+      streams:{stdout:{text:"",chars:0,turn:0},stderr:{text:"",chars:0,turn:0}}};
     this.entries.set(record.id,record);
-    const append=(data:string)=>{
+    const append=(data:string,stream:"stdout"|"stderr"="stdout")=>{
       record.firstOutput??=Date.now();record.lastOutput=Date.now();
       record.text+=data;
+      const tail=record.streams[stream];
+      tail.text=(data.length>=4096?data:tail.text+data).slice(-4096);
+      tail.chars+=data.length;
+      tail.turn=this.currentTurn();
       const over=record.text.length-capacity;
       if(over>trimSlack){
         const boundary=record.text.charCodeAt(over);
@@ -152,7 +201,7 @@ export class Sessions {
       }
       record.changed.emit("output");
     };
-    child.stdout.setEncoding("utf8").on("data",append);
+    child.stdout.setEncoding("utf8").on("data",(chunk:string)=>append(chunk,"stdout"));
     child.stderr.setEncoding("utf8").on("data",(chunk:string)=>{
       if(!started){
         if(chunk.charCodeAt(0)!==1){child.kill();return;}
@@ -160,7 +209,7 @@ export class Sessions {
         ready.resolve();
         chunk=chunk.slice(1);
       }
-      if(chunk)append(chunk);
+      if(chunk)append(chunk,"stderr");
     });
     child.stdin.on("error",()=>{});
     if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows})+"\n");
@@ -178,10 +227,10 @@ export class Sessions {
         return;
       }
       record.done=true;record.status=code;record.finished=Date.now();record.changed.emit("output");record.changed.emit("exit");
-      record.pruneTimer=setTimeout(()=>{record.pruneTimer=undefined;this.entries.delete(record.id);},10*60000);
+      record.pruneTimer=setTimeout(()=>{record.pruneTimer=undefined;this.entries.delete(record.id);},completedRetentionMs);
       record.pruneTimer.unref();
       const finished=Array.from(this.entries.values()).filter(x=>x.done).sort((a,b)=>(a.finished??0)-(b.finished??0));
-      while(finished.length>policy.maxSessions){
+      while(finished.length>completedRetentionCount){
         const oldest=finished.shift()!;
         if(oldest.pruneTimer){clearTimeout(oldest.pruneTimer);oldest.pruneTimer=undefined;}
         this.entries.delete(oldest.id);
@@ -208,8 +257,36 @@ export class Sessions {
     if(tailChars===undefined && cursor>s.dropped+s.text.length)reject("Output cursor is beyond available data. Use the latest next cursor from this session.");
     // The input cursor is fixed even if the response later uses tail pagination.
     // Require new prompt text, not merely new ANSI bytes after the previous prompt.
+    // Inspect both merged tail and same-turn per-stream tails so a stderr warning
+    // arriving in the same event-loop turn never masks a stdout prompt.
     const promptCursor=cursor;
-    const candidate=()=>!s.done&&!s.stopReason?detectPrompt(requireFreshPrompt||waitFor==="prompt"?s.text.slice(Math.max(0,promptCursor-s.dropped)):s.text):undefined;
+    const candidate=()=>{
+      if(s.done||s.stopReason)return undefined;
+      if(requireFreshPrompt||waitFor==="prompt"){
+        const freshSlice=s.text.slice(Math.max(0,promptCursor-s.dropped));
+        const direct=detectPrompt(freshSlice);
+        if(direct)return direct;
+        if(freshSlice.trim().length===0)return undefined;
+        const maxTurn=Math.max(s.streams.stdout.turn,s.streams.stderr.turn);
+        for(const st of [s.streams.stdout,s.streams.stderr]){
+          if(st.turn===maxTurn&&st.text){
+            const k=detectPrompt(st.text);
+            if(k&&freshSlice.includes(st.text.slice(-Math.min(st.text.length,32)).trim()))return k;
+          }
+        }
+        return undefined;
+      }
+      const direct=detectPrompt(s.text);
+      if(direct)return direct;
+      const maxTurn=Math.max(s.streams.stdout.turn,s.streams.stderr.turn);
+      for(const st of [s.streams.stdout,s.streams.stderr]){
+        if(st.turn===maxTurn&&st.text){
+          const k=detectPrompt(st.text);
+          if(k)return k;
+        }
+      }
+      return undefined;
+    };
     const readyPrompt=()=>!!candidate()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
     const fresh=()=>cursor<s.dropped+s.text.length;
     const idle=()=>fresh()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=quietMs;
@@ -231,9 +308,14 @@ export class Sessions {
       reject("Output cursor splits a Unicode character. Use the returned next cursor.");
     let end=Math.min(s.text.length,from+maxChars);
     if(end<s.text.length && s.text.charCodeAt(end)>=0xDC00 && s.text.charCodeAt(end)<=0xDFFF)end--;
+    // A prompt is only a heuristic; shell output can resemble a prompt.
+    const promptKind=readyPrompt()?candidate():undefined;
+    const promptDetected=promptKind!==undefined;
     const render=()=>{
       const raw=s.text.slice(from,end);
-      return redact(options.plain?stripVTControlCharacters(raw).replace(/\r\n/g,"\n"):raw);
+      const plain=options.plain||options.clean?stripVTControlCharacters(raw).replace(/\r\n/g,"\n"):raw;
+      const cleaned=options.clean?cleanTerminalOutput(plain,s.dropped+from===s.shareFrom||cursor===0?s.lastInput:undefined,promptDetected&&(promptKind==="shell"||promptKind==="repl"||promptKind==="database")):plain;
+      return redact(cleaned);
     };
     let output=render();
     // Escaped control characters can make a JSON response much larger than its source text.
@@ -256,9 +338,6 @@ export class Sessions {
       filteredMeta={matchedLines:kept.length,totalLines:lines.length};
       output=kept.join("\n");
     }
-    // A prompt is only a heuristic; shell output can resemble a prompt.
-    const promptKind=readyPrompt()?candidate():undefined;
-    const promptDetected=promptKind!==undefined;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       ...(filteredMeta?{filtered:true,...filteredMeta}:{}),
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
@@ -285,6 +364,8 @@ export class Sessions {
     const s=this.validateInput(id,text,end);
     signal.throwIfAborted();
     const cursor=s.dropped+s.text.length;
+    s.lastInputAtPrompt=detectPrompt(s.text)!==undefined;
+    s.lastInput=text;
     s.shareOutput=false;
     s.inputBusy=true;
     s.inputRevision++;

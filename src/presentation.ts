@@ -9,7 +9,7 @@ const presentation:Record<string,[string,string]>={
   write_file:["Write file","Writing file"],
   edit_files:["Edit files","Processing file edits"],
   diff_files:["Diff files","Comparing files"],
-  archive_files:["Archive files","Processing ZIP archive"],
+  archive_files:["Archive files","Processing archive"],
   create_directory:["Create directory","Creating directory"],
   move_file:["Move file","Moving file"],
   start_process:["Start process","Starting process"],
@@ -28,10 +28,7 @@ const presentation:Record<string,[string,string]>={
   read_docx_xml:["Read DOCX XML","Reading document XML"],
   edit_docx:["Edit DOCX","Editing document"],
   write_pdf:["Create PDF","Creating PDF"],
-  write_spreadsheet:["Create spreadsheet","Creating spreadsheet"],
   edit_spreadsheet:["Edit spreadsheet","Editing spreadsheet"],
-  render_pdf_page:["Render PDF page","Rendering PDF page"],
-  read_image:["Read image","Reading image preview"],
   start_search:["Start search","Starting search"],
   get_more_search_results:["Read search results","Retrieving search results"],
   list_searches:["List searches","Listing searches"],
@@ -95,7 +92,7 @@ function commandFamily(value:unknown){
 }
 function fileKind(value:unknown){
   if(typeof value!=="string")return "";
-  const ext=/\.(ts|tsx|js|jsx|ps1|cs|py|json|md|txt|csv|pdf|docx|xlsx|xls|xlsm|html|css|cmd|bat|zip|png|jpg|jpeg|webp)$/i.exec(value)?.[1]?.toLowerCase();
+  const ext=/\.(ts|tsx|js|jsx|ps1|cs|py|json|md|txt|csv|pdf|docx|xlsx|xls|xlsm|html|css|cmd|bat|zip|tar|gz|tgz|yml|yaml|toml|xml|sql|go|rs|java|c|cpp|h|sh|png|jpg|jpeg|webp)$/i.exec(value)?.[1]?.toLowerCase();
   return ext?ext.toUpperCase():"";
 }
 function fileKinds(values:unknown[]){
@@ -105,7 +102,7 @@ function fileKinds(values:unknown[]){
 // Local console only, never appended to audit events or returned over MCP.
 // Hide commands that may carry credentials even in Unrestricted mode.
 export function localCommandPreview(command:string):string {
-  if(/(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|encodedcommand|sshpass|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[A-Za-z0-9_-]{8,}|https?:\/\/[^/\s]+:[^@\s]+@)/i.test(command))
+  if(/(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|encodedcommand|sshpass|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|https?:\/\/[^/\s]+:[^@\s]+@)/i.test(command))
     return "[command hidden: possible sensitive value]";
   // Escape terminal controls, bidi controls, newlines and tabs so a command
   // cannot impersonate another log line or send an escape sequence.
@@ -132,6 +129,8 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
     case "edit_files":return (a.apply===true?"apply edits to ":"preview edits for ")+quantity(countOf(a.files),"file")+fileKinds(Array.isArray(a.files)?a.files.map(v=>v?.path):[])+"; "+quantity(Array.isArray(a.files)?a.files.reduce((n,v)=>n+countOf(v?.edits),0):0,"replacement");
     case "write_file":return (a.mode==="append"?"append to file":a.mode==="replace"?"replace file":"create file")+fileKinds([a.path]);
     case "list_directory":return (a.format==="tree"?"directory tree":"directory listing")+(a.recursive===true?"; recursive":"");
+    case "diff_files":return "compare file"+fileKinds([a.path,a.other_path]);
+    case "archive_files":return (a.action==="create"?"create archive":a.action==="extract"?"extract archive":"list archive")+fileKinds([a.path]);
     case "copy_file":case "move_file":case "delete_file":return quantity(1+countOf(a.additional),"item");
     case "start_search":return (a.in_content===true?"file content":"file name")+"; "+(a.regex===true?"regex":"literal")+" search"+(countOf(a.exclude_directories)?"; "+quantity(countOf(a.exclude_directories),"directory exclusion"):"");
     case "get_more_search_results":return "next page of existing search";

@@ -1,6 +1,7 @@
 #Requires -Version 7.0
-param([switch]$Unattended,[switch]$Trusted,[switch]$SshOnly)
+param([switch]$Unattended,[switch]$Trusted,[switch]$Routine,[switch]$SshOnly)
 $ErrorActionPreference='Stop'
+if($Trusted -and $Routine){throw 'Choose either -Trusted or -Routine, not both.'}
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
 $installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
@@ -18,7 +19,7 @@ try {
         Remove-Item Env:PRIVATE_PC_GRANT,Env:PRIVATE_PC_DIRECT_PAIR,Env:PRIVATE_PC_PRINT_CODE -ErrorAction SilentlyContinue
     }else{
         Remove-Item Env:PRIVATE_PC_UNATTENDED -ErrorAction SilentlyContinue
-        $env:PRIVATE_PC_GRANT=if($Trusted){'trusted'}else{'review'}
+        $env:PRIVATE_PC_GRANT=if($Trusted){'trusted'}elseif($Routine){'routine'}else{'review'}
         if($SshOnly){
             Remove-Item Env:PRIVATE_PC_DIRECT_PAIR,Env:PRIVATE_PC_PRINT_CODE -ErrorAction SilentlyContinue
         }else{
@@ -27,6 +28,7 @@ try {
         }
     }
     if($Trusted -and -not $Unattended){Write-Host 'Starting peer in one-session TRUST mode (review mode is the default).'}
+    elseif($Routine -and -not $Unattended){Write-Host 'Starting peer in ROUTINE mode (non-dangerous authorized tools run automatically).'}
     elseif($SshOnly){Write-Host 'Starting loopback SSH-only peer (review mode).'}
     $launcherTicks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
     Push-Location -LiteralPath $PSScriptRoot

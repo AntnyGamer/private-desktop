@@ -28,7 +28,10 @@ try {
                 if ($cell.MergeCells -or $cell.HasArray) {throw 'Merged or array-formula cells are not supported.'}
                 $v=$inputData.rows[$y][$x]
                 if ($null -eq $v) {$cell.ClearContents() | Out-Null}
-                elseif ($v -is [string]) {$cell.Value2="'"+$v}
+                elseif ($v -is [string]) {
+                    if ($inputData.allowFormulas -eq $true -and $v.StartsWith('=')) { $cell.Formula = $v }
+                    else { $cell.Value2="'"+$v }
+                }
                 elseif ($v -is [bool]) {$cell.Value2=$v}
                 else {$cell.Value2=[double]$v}
             } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($cell) }

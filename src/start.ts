@@ -9,11 +9,10 @@ import {consoleMessage} from "./presentation.ts";
 import { once } from "node:events";
 import { startBridge } from "./bridge.ts";
 import { checkExecutable, clientOptions, doctor, ready, runClient, testId } from "./tunnel.ts";
+import { REQUIRED_NODE_DIR, REQUIRED_RIPGREP_DIR, REQUIRED_TUNNEL_DIR } from "./runtime-config.ts";
+import { buildDiagnosticsReport } from "./diagnostics-report.ts";
 
 const execFileAsync = promisify(execFile);
-const REQUIRED_NODE_DIR = "node-v26.15.1";
-const REQUIRED_TUNNEL_DIR = "tunnel-0.0.23";
-const REQUIRED_RIPGREP_DIR = "ripgrep-16.0.0";
 const MAX_SESSION_LOGS = 30;
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ACTIVE_GRACE_MS = 60 * 60 * 1000;
@@ -38,6 +37,12 @@ async function readCredentials() {
 }
 
 async function main() {
+  if (process.argv[2] === "--report") {
+    const appRoot = fileURLToPath(new URL("../", import.meta.url));
+    const { reportPath } = buildDiagnosticsReport(appRoot);
+    console.log("Saved local diagnostic report (no data uploaded):", reportPath);
+    return;
+  }
   const local = process.argv[2] === "--local";
   const pc = process.argv[2] === "--desktop";
   if (!local && !pc && process.argv[2] !== "--tunnel") throw new Error("Missing mode");

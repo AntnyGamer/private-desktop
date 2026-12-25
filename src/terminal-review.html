@@ -6,76 +6,129 @@
 <style>
   :root {
     color-scheme: light dark;
-    --fg: var(--color-text-primary, light-dark(#0d0d0d, #ececec));
-    --muted: var(--color-text-secondary, light-dark(#676767, #a1a1aa));
-    --line: var(--color-border-primary, light-dark(#e5e5e5, #333336));
-    --surface: var(--color-background-secondary, light-dark(#f7f7f8, #242426));
-    --btn-bg: var(--color-background-inverse, light-dark(#0d0d0d, #ececec));
-    --btn-fg: var(--color-text-inverse, light-dark(#ffffff, #0d0d0d));
-    --danger: var(--color-text-danger, light-dark(#b42318, #f97066));
-    --ok: var(--color-text-success, light-dark(#067647, #47cd89));
-    --ring: var(--color-ring-primary, light-dark(#0d0d0d, #d4d4d8));
-    --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
-    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    --fg: var(--color-text-primary, light-dark(#0f172a, #f1f5f9));
+    --muted: var(--color-text-secondary, light-dark(#64748b, #94a3b8));
+    --line: var(--color-border-primary, light-dark(#e2e8f0, #334155));
+    --card: var(--color-background-primary, light-dark(#ffffff, #18181b));
+    --surface: var(--color-background-secondary, light-dark(#f8fafc, #27272a));
+    --accent: light-dark(#2563eb, #60a5fa);
+    --accent-soft: light-dark(#eff6ff, #1e293b);
+    --btn-bg: var(--color-background-inverse, light-dark(#0f172a, #f1f5f9));
+    --btn-fg: var(--color-text-inverse, light-dark(#ffffff, #0f172a));
+    --danger: var(--color-text-danger, light-dark(#dc2626, #f87171));
+    --danger-soft: light-dark(#fef2f2, #3b1919);
+    --amber: light-dark(#b45309, #fbbf24);
+    --amber-soft: light-dark(#fffbeb, #332711);
+    --ok: var(--color-text-success, light-dark(#059669, #34d399));
+    --ring: var(--color-ring-primary, light-dark(#2563eb, #60a5fa));
+    --font: var(--font-sans, "Segoe UI Variable Text", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+    --mono: var(--font-mono, "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   }
   :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: transparent; color: var(--fg); font: 13.5px/1.4 var(--font); }
+  html, body { margin: 0; padding: 0; background: transparent; color: var(--fg); font: 13.5px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
   main { width: 100%; padding: 14px 16px; }
   .card {
-    animation: enter 120ms ease-out;
+    animation: enter 150ms cubic-bezier(.16,1,.3,1);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 15px 12px;
+    box-shadow: 0 1px 2px light-dark(rgba(15,23,42,.04), rgba(0,0,0,.35));
   }
   .head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
   }
-  .title { font-size: 13.5px; font-weight: 600; margin: 0; min-width: 0; }
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+  .badge-icon {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .card[data-phase="output"] .badge-icon { background: var(--amber-soft); color: var(--amber); }
+  .card[data-delete="true"] .badge-icon { background: var(--danger-soft); color: var(--danger); }
+  .title-col { min-width: 0; }
+  .eyebrow {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    line-height: 1.2;
+  }
+  .card[data-phase="output"] .eyebrow { color: var(--amber); }
+  .card[data-delete="true"] .eyebrow { color: var(--danger); }
+  .title { font-size: 14px; font-weight: 600; margin: 1px 0 0; min-width: 0; letter-spacing: -.01em; }
   time {
     flex: none;
-    font-size: 11.5px;
+    font-size: 11px;
+    font-weight: 600;
     color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 3px 8px;
     font-variant-numeric: tabular-nums;
   }
   .target {
-    margin: 7px 0 0;
-    padding: 7px 10px;
+    margin: 10px 0 0;
+    padding: 9px 11px;
     border-radius: 8px;
     background: var(--surface);
-    font: 12px/1.45 var(--mono);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    font: 12px/1.5 var(--mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
     direction: ltr;
-    max-height: 96px;
+    max-height: 104px;
     overflow: auto;
   }
+  .card[data-phase="output"] .target { border-left-color: var(--amber); }
+  .card[data-delete="true"] .target { border-left-color: var(--danger); }
   .target:empty { display: none; }
-  .note { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+  .note { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
   .note:empty { display: none; }
-  .note.warn { color: var(--danger); }
+  .note.warn { color: var(--danger); font-weight: 500; }
   .bar {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 10px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
   }
   details { min-width: 0; flex: 1 1 120px; }
   details[open] { flex-basis: 100%; }
   summary {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     font-size: 12px;
+    font-weight: 500;
     color: var(--muted);
     cursor: pointer;
     list-style: none;
     user-select: none;
-    padding: 4px 0;
+    padding: 4px 6px 4px 2px;
+    border-radius: 6px;
   }
   summary::-webkit-details-marker { display: none; }
   summary::before {
@@ -89,10 +142,10 @@
     margin-right: 2px;
   }
   details[open] > summary::before { transform: rotate(45deg); }
-  summary:hover { color: var(--fg); }
+  summary:hover { color: var(--fg); background: var(--surface); }
   pre {
-    margin: 6px 0 0;
-    padding: 8px 10px;
+    margin: 7px 0 2px;
+    padding: 9px 11px;
     border-radius: 8px;
     border: 1px solid var(--line);
     background: var(--surface);
@@ -101,31 +154,34 @@
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
     direction: ltr;
-    max-height: 190px;
+    max-height: 200px;
     overflow: auto;
   }
-  .actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  .actions { display: flex; align-items: center; gap: 7px; margin-left: auto; }
   button {
     font: 500 12.5px/1 var(--font);
-    padding: 7px 14px;
-    min-height: 30px;
-    border-radius: 999px;
+    padding: 8px 15px;
+    min-height: 32px;
+    border-radius: 8px;
     border: 1px solid var(--line);
-    background: transparent;
+    background: var(--card);
     color: var(--fg);
     cursor: pointer;
-    transition: opacity 120ms ease, background-color 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease, opacity 120ms ease;
     white-space: nowrap;
   }
+  button#deny:enabled:hover { background: var(--surface); }
   button#allow { background: var(--btn-bg); border-color: transparent; color: var(--btn-fg); }
-  button#allow[data-delete="true"] { background: light-dark(#b42318, #d92d20); color: #fff; }
-  button:enabled:hover { opacity: 0.86; }
+  button#allow[data-delete="true"] { background: light-dark(#dc2626, #ef4444); color: #fff; }
+  button:enabled:hover { opacity: 0.92; }
+  button:enabled:active { transform: translateY(0.5px); }
   button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   button:disabled { opacity: 0.45; cursor: default; }
   #state {
     margin: 0;
-    padding: 2px 0;
+    padding: 4px 2px;
     font-size: 12.5px;
+    font-weight: 500;
     color: var(--muted);
     transition: opacity 120ms ease;
   }
@@ -133,12 +189,13 @@
   #state[data-tone="ok"] { color: var(--ok); }
   #state[data-tone="err"] { color: var(--danger); }
   #review[hidden] { display: none; }
-  @keyframes enter { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
   @media (prefers-reduced-motion: reduce) {
     .card, summary::before, button, #state { animation: none; transition: none; }
   }
   @media (max-width: 360px) {
-    main { padding: 12px; }
+    main { padding: 10px; }
+    .card { padding: 12px; }
     .actions { width: 100%; justify-content: flex-end; }
     button { flex: 1 1 auto; }
   }
@@ -146,7 +203,15 @@
 <main id="root">
   <section hidden id="review" class="card" aria-labelledby="title">
     <div class="head">
-      <h1 id="title" class="title"></h1>
+      <div class="title-wrap">
+        <span class="badge-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <div class="title-col">
+          <div id="eyebrow" class="eyebrow">Action review</div>
+          <h1 id="title" class="title"></h1>
+        </div>
+      </div>
       <time id="timer"></time>
     </div>
     <div id="target" class="target" tabindex="0"></div>
@@ -286,7 +351,8 @@
       if(rangeInfo)note=rangeInfo;
     }else if(item.tool==="archive_files"){
       const action=typeof args.action==="string"?args.action:"process";
-      title=prefix+(action==="create"?"Create ZIP archive":action==="extract"?"Extract ZIP archive":"List ZIP archive");
+      const fmt=/\.(?:tar\.gz|tgz)$/i.test(String(args.path??""))?"tar.gz":/\.tar$/i.test(String(args.path??""))?"tar":"ZIP";
+      title=prefix+(action==="create"?"Create "+fmt+" archive":action==="extract"?"Extract "+fmt+" archive":"List "+fmt+" archive");
       target=typeof args.path==="string"?args.path+(action==="extract"&&typeof args.target==="string"?" → "+args.target:""):"";
       if(action==="create"&&Array.isArray(args.entries))note=args.entries.length+" entr"+(args.entries.length===1?"y":"ies")+".";
     }else if(item.tool==="read_url"){
@@ -306,20 +372,20 @@
     }else if(item.tool==="browser_click"||item.tool==="browser_fill"){
       if(Array.isArray(args.actions)){
         title=prefix+"Run "+args.actions.length+" browser step"+(args.actions.length===1?"":"s");
-        target=args.actions.map((s,i)=>(i+1)+". "+(s?.action??"step")+" "+(s?.label??"")+(s?.action==="fill"&&typeof s?.value==="string"?" → "+s.value:s?.action==="select"&&typeof s?.option==="string"?" → "+s.option:"")).join("\n");
+        target=args.actions.map((s,i)=>(i+1)+". "+(s?.action??"step")+" "+(s?.label??"")+(s?.action==="fill"&&typeof s?.value==="string"?" → "+s.value:s?.action==="select"&&typeof s?.option==="string"?" → "+s.option:s?.action==="press"&&typeof s?.key==="string"?" → "+s.key:"")).join("\n");
       }else{
-        const verb=item.tool==="browser_fill"?"Fill browser field":args.action==="select"?"Select dropdown option":args.action==="check"?"Check browser control":args.action==="uncheck"?"Uncheck browser control":"Click browser element";
+        const verb=item.tool==="browser_fill"?"Fill browser field":args.action==="select"?"Select dropdown option":args.action==="check"?"Check browser control":args.action==="uncheck"?"Uncheck browser control":args.action==="hover"?"Hover browser element":args.action==="press"?"Press key on element":"Click browser element";
         title=prefix+verb;
-        const suffix=item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:args.action==="select"&&typeof args.option==="string"?" → "+args.option:"";
+        const suffix=item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:args.action==="select"&&typeof args.option==="string"?" → "+args.option:args.action==="press"&&typeof args.key==="string"?" → "+args.key:"";
         target=(typeof args.label==="string"?args.label:"")+suffix;
       }
       note=typeof args.page_url==="string"?args.page_url:"";
     }else if(item.tool==="browser_screenshot"){
       title=prefix+"Share browser screenshot";
       target=typeof args.browser==="string"?args.browser:"";
-    }else if(item.tool==="read_image"||item.tool==="render_pdf_page"){
-      title=prefix+"Share "+(item.tool==="read_image"?"image preview":"PDF page preview");
-      target=typeof args.path==="string"?args.path+(typeof args.page==="number"?" (page "+(args.page+1)+")":""):"";
+    }else if(item.tool==="read_file"&&(args.render_page===true||args.format==="image"||/\.(?:png|jpe?g|webp|bmp|gif|tiff?|ico|avif)$/i.test(String(args.path??"")))){
+      title=prefix+"Share "+(args.render_page===true?"PDF page preview":"image preview");
+      target=typeof args.path==="string"?args.path+(args.render_page===true&&typeof args.page==="number"?" (page "+(args.page+1)+")":""):"";
     }else if(item.tool==="read_binary"||item.tool==="write_binary"){
       title=prefix+(item.tool==="read_binary"?"Share binary file":"Write binary file");
       target=typeof args.path==="string"?args.path:"";
@@ -356,6 +422,8 @@
     const info=describe(item);
     review=Object.freeze(item);
     view.dataset.phase=item.phase;
+    view.dataset.delete=String(info.deletion);
+    el("eyebrow").textContent=info.output?"Output sharing review":info.deletion?"Permanent deletion":"Action review";
     allow.dataset.delete=String(info.deletion);
     el("title").textContent=info.title;
     el("target").textContent=info.target;

@@ -10,8 +10,10 @@ test("saved routine approvals remain restricted; one-session TRUST unchanged",()
   assert.equal(needsReview("read_files",false,false,false,false),true);
   for(const name of ["start_process","send_input","read_process_output","device_call","device_status","read_url"])
     assert.equal(needsReview(name,false,true,false,true),true);
-  for(const name of ["delete_file","write_binary","read_binary","read_image","render_pdf_page","kill_process","shutdown","set_config_value","get_tool_result"])
+  for(const name of ["delete_file","write_binary","read_binary","kill_process","shutdown","set_config_value","get_tool_result"])
     assert.equal(needsReview(name,false,true,true,false),true);
+  for(const removed of ["read_image","render_pdf_page","write_spreadsheet"])
+    assert.equal(needsReview(removed,false,true,false,false),true);
   assert.equal(needsReview("new_unknown_tool",false,true,false,false),true);
   assert.equal(needsReview("start_process",true,false,false,true),false);
   assert.equal(needsReview("delete_file",true,false,true,false),true);

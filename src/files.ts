@@ -2,14 +2,14 @@ import { lstat, stat, open, opendir, realpath, mkdir, rename, unlink, link, type
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "./vendor/desktop-commander/replace.ts";
-import { file, guard, helper, root, policy, reject, Refusal, workspacePath, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable, isUnrestricted } from "./local.ts";
+import { file, guard, helper, root, policy, reject, Refusal, workspacePath, ordinaryDotFile, ordinaryHiddenDirectory, directoryReader, DirectoryUnavailable, isUnrestricted, renameWithRetry } from "./local.ts";
 import {setImmediate as yieldIO} from "node:timers/promises";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {regexMatches,verifyRipgrep} from "./regex.ts";
+import {sha256Hex as sha} from "./runtime-config.ts";
 
 const maxEdit = policy.editMiB * 1024 * 1024;
-const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 async function checked(p: string) {
   if (isUnrestricted()) return stat(p, { bigint: true });
   const s = await lstat(p, { bigint: true });
@@ -18,54 +18,78 @@ async function checked(p: string) {
       (await realpath(p)).toLowerCase() !== p.toLowerCase()) reject("Linked or special path refused.");
   return s;
 }
-async function bytes(p: string, offset: number, size: number, whole = false, prior?:Awaited<ReturnType<typeof checked>>,signal?:AbortSignal,rejectBinaryPrefix=false) {
+async function bytes(p: string, offset: number, size: number, whole = false, prior?:Awaited<ReturnType<typeof checked>>,signal?:AbortSignal,rejectBinaryPrefix=false,detectEncoding=false) {
   const s = prior??await checked(p);
   if (!s.isFile() || (whole && s.size > BigInt(size))) reject("Expected a regular file within the editing limit.");
   const h = await open(p,"r");
+  const detect = async (buf: Buffer, readLen: number, readStart: number, fileSize: number): Promise<TextEncoding | undefined> => {
+    if (!detectEncoding) return undefined;
+    if (fileSize < 2) return "utf-8";
+    if (readStart === 0 && readLen >= 2) return detectBomEncoding(buf.subarray(0, 2));
+    const bom = Buffer.alloc(2);
+    const { bytesRead: bomRead } = await h.read(bom, 0, 2, 0);
+    return detectBomEncoding(bom.subarray(0, bomRead));
+  };
   try {
     const now = await h.stat({ bigint: true });
     if (s.ino !== now.ino || s.dev !== now.dev || (!isUnrestricted() && now.nlink !== 1n) || !now.isFile() || s.size!==now.size || s.mtimeNs!==now.mtimeNs || s.ctimeNs!==now.ctimeNs || (whole && now.size>BigInt(size))) reject("File changed or linked.");
     const n = Number(now.size);
     const start = offset < 0 ? Math.max(0,n + offset) : Math.min(offset,n);
     const total = Math.min(size, n - start);
-    if (rejectBinaryPrefix && start === 0 && n > 65536) {
-      const probe = Buffer.alloc(Math.min(8192, total));
-      const { bytesRead: probed } = await h.read(probe, 0, probe.length, 0);
-      if (probe.subarray(0, probed).includes(0)) reject("Binary file. Only UTF-8 text is supported.");
-      const b = Buffer.alloc(total);
-      probe.copy(b, 0, 0, probed);
-      let bytesRead = probed;
-      while (bytesRead < b.length) {
-        signal?.throwIfAborted();
-        const part = await h.read(b, bytesRead, Math.min(1024 * 1024, b.length - bytesRead), bytesRead);
-        if (!part.bytesRead) break;
-        bytesRead += part.bytesRead;
-      }
-      const after = await h.stat({ bigint: true });
-      if (after.size !== now.size || after.mtimeNs !== now.mtimeNs || after.ctimeNs !== now.ctimeNs ||
-          (!isUnrestricted() && after.nlink !== 1n) || bytesRead !== b.length || (whole && (bytesRead !== n || n > size)))
-        reject("File changed during read.");
-      return { b: b.subarray(0, bytesRead), start, n, stamp: [now.dev, now.ino, now.size, now.mtimeNs, now.ctimeNs].join("-") };
-    }
     const b = Buffer.alloc(total);
-    let bytesRead=0;
+    let bytesRead = 0;
+    if (rejectBinaryPrefix && start === 0 && n > 65536) {
+      const probeLen = Math.min(8192, total);
+      const { bytesRead: probed } = await h.read(b, 0, probeLen, 0);
+      if (b.subarray(0, probed).includes(0)) reject("Binary file. Only UTF-8 text is supported.");
+      bytesRead = probed;
+    }
     while(bytesRead<b.length) {
       signal?.throwIfAborted();
       const part=await h.read(b,bytesRead,Math.min(1024*1024,b.length-bytesRead),start+bytesRead);
       if(!part.bytesRead)break;
       bytesRead+=part.bytesRead;
     }
+    const encoding = await detect(b, bytesRead, start, n);
     const after=await h.stat({bigint:true});
     if(after.size!==now.size || after.mtimeNs!==now.mtimeNs || after.ctimeNs!==now.ctimeNs ||
         (!isUnrestricted() && after.nlink!==1n) || bytesRead!==b.length || (whole && (bytesRead!==n || n>size)))
       reject("File changed during read.");
-    return { b: b.subarray(0,bytesRead), start, n, stamp: [now.dev,now.ino,now.size,now.mtimeNs,now.ctimeNs].join("-") };
+    return { b: b.subarray(0,bytesRead), start, n, stamp: [now.dev,now.ino,now.size,now.mtimeNs,now.ctimeNs].join("-"), encoding };
   } finally { await h.close(); }
 }
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-function decode(b: Buffer) {
-  if (b.includes(0)) reject("Binary file. Only UTF-8 text is supported.");
+const utf16leDecoder = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: true });
+const utf16beDecoder = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: true });
+export type TextEncoding = "utf-8" | "utf-16le" | "utf-16be";
+function detectBomEncoding(buf: Buffer): TextEncoding {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return "utf-16le";
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return "utf-16be";
+  return "utf-8";
+}
+function decode(b: Buffer, encoding?: TextEncoding) {
+  const enc = encoding ?? detectBomEncoding(b);
+  if (enc === "utf-16le") {
+    try { return utf16leDecoder.decode(b.length >= 2 && b[0] === 0xff && b[1] === 0xfe ? b.subarray(2) : b); }
+    catch { reject("Invalid UTF-16LE text. Use the binary tools."); }
+  }
+  if (enc === "utf-16be") {
+    try { return utf16beDecoder.decode(b.length >= 2 && b[0] === 0xfe && b[1] === 0xff ? b.subarray(2) : b); }
+    catch { reject("Invalid UTF-16BE text. Use the binary tools."); }
+  }
+  if (b.includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
   try{return utf8FatalDecoder.decode(b);}catch{reject("Invalid UTF-8 text. Use a supported encoding or the binary tools.");}
+}
+function encodeText(text: string, encoding: TextEncoding): Buffer {
+  if (encoding === "utf-16le") {
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+  }
+  if (encoding === "utf-16be") {
+    const le = Buffer.from(text, "utf16le");
+    le.swap16();
+    return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+  }
+  return Buffer.from(text, "utf8");
 }
 export async function readText(path: string, offset: number, length: number, known?: string, signal?: AbortSignal) {
   const p = file(path);
@@ -73,27 +97,40 @@ export async function readText(path: string, offset: number, length: number, kno
 }
 async function readGuarded(p:string,path:string,offset:number,length:number,known?:string,signal?:AbortSignal){
     const prior=known?await checked(p):undefined;
-    if(prior?.isFile() && stampOf(prior)===known)return {path,unchanged:true,stamp:known};
-    const { b, start, n, stamp } = await bytes(p, offset, length,false,prior,signal);
+    if(prior?.isFile() && stampOf(prior)===known)return {path,unchanged:true,stamp:known,size:undefined as number|undefined,next:undefined as number|null|undefined,text:undefined as string|undefined,encoding:undefined as TextEncoding|undefined,sha256:undefined as string|undefined};
+    const { b, start, n, stamp, encoding="utf-8" } = await bytes(p, offset, length, false, prior, signal, false, true);
+    const isUtf16=encoding!=="utf-8";
     let a = 0, end = b.length;
-    if (start > 0) while (a < end && (b[a]! & 192) === 128) a++;
-    if (start + end < n && end) {
-      let i = end - 1;
-      while (i > a && (b[i]! & 192) === 128) i--;
-      const c = b[i]!;
-      if (end-i < (c>=240 ? 4 : c>=224 ? 3 : c>=192 ? 2 : 1)) end=i;
+    if (isUtf16) {
+      if (start === 0 && end >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) a = 2;
+      else if (start > 0 && (start + a) % 2 !== 0) a++;
+      if (start + end < n && (end - a) % 2 !== 0) end--;
+    } else {
+      if (start > 0) while (a < end && (b[a]! & 192) === 128) a++;
+      if (start + end < n && end) {
+        let i = end - 1;
+        while (i > a && (b[i]! & 192) === 128) i--;
+        const c = b[i]!;
+        if (end-i < (c>=240 ? 4 : c>=224 ? 3 : c>=192 ? 2 : 1)) end=i;
+      }
     }
-    let text=decode(b.subarray(a,end));
+    let text=decode(b.subarray(a,end), encoding);
     // Control characters can expand sixfold when serialized. Keep byte cursors
-    // aligned with the actual returned UTF-8 prefix.
+    // aligned with the actual returned character prefix.
     const budget=Math.min(90000,length*2);
-    while(JSON.stringify(text).length>budget && end-a>4){
+    while(JSON.stringify(text).length>budget && end-a>(isUtf16?4:4)){
       end=a+Math.floor((end-a)/2);
-      while(end>a && (b[end]! & 192)===128)end--;
-      text=decode(b.subarray(a,end));
+      if (isUtf16) {
+        if ((end - a) % 2 !== 0) end--;
+      } else {
+        while(end>a && (b[end]! & 192)===128)end--;
+      }
+      text=decode(b.subarray(a,end), encoding);
     }
-    return { path, stamp, size:n, next: start+end<n ? start+end : null, text,
-      sha256:start===0 && end===n ? sha(b) : undefined };
+    const atStart = start === 0;
+    return { path, unchanged: undefined as boolean | undefined, stamp, size:n, next: start+end<n ? start+end : null, text,
+      ...(isUtf16?{encoding}:{}),
+      sha256:atStart && end===n ? sha(b) : undefined };
 }
 const lineScanLimit=256*1024*1024;
 const stampOf=(s:{dev:bigint;ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint})=>[s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join("-");
@@ -105,24 +142,114 @@ async function readAt(h:FileHandle,b:Buffer,pos:number,length:number){
     count+=part.bytesRead;
   }
 }
-// Large files are scanned with bounded memory. Hashing and line counts are exact;
-// negative offsets use a second scan only to locate the requested starting line.
-async function largeLineRead(p:string,path:string,offset:number,limit:number,budget:number,signal?:AbortSignal){
+// Reverse 8 KiB chunk scan for tail reads on huge UTF-8 files (O(tail bytes), no full decode/hash).
+async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: number, signal?: AbortSignal): Promise<{ startByte: number; matched: number }> {
+  if (lineCount <= 0 || size <= 0) return { startByte: size, matched: 0 };
+  const chunk = Buffer.alloc(8192);
+  let pos = size;
+  let breaks = 0;
+  let after = -1;
+  while (pos > 0) {
+    signal?.throwIfAborted();
+    const take = Math.min(chunk.length, pos);
+    pos -= take;
+    await readAt(h, chunk, pos, take);
+    for (let i = take - 1; i >= 0; i--) {
+      const b = chunk[i]!;
+      if (after !== -1 && (b === 10 || (b === 13 && after !== 10)) && ++breaks === lineCount) {
+        return { startByte: pos + i + 1, matched: breaks };
+      }
+      after = b;
+    }
+  }
+  return { startByte: 0, matched: breaks + (size > 0 && after !== 10 ? 1 : 0) };
+}
+// Raw-byte forward newline scan for deep offsets on huge UTF-8 files (skips UTF-8 decode & SHA-256).
+async function findLineStartBytes(h: FileHandle, size: number, targetLine: number, signal?: AbortSignal): Promise<number> {
+  if (targetLine <= 0) return 0;
+  const chunk = Buffer.alloc(262144);
+  let pos = 0;
+  let breaks = 0;
+  let prev = -1;
+  while (pos < size) {
+    signal?.throwIfAborted();
+    const take = Math.min(chunk.length, size - pos);
+    await readAt(h, chunk, pos, take);
+    const part = chunk.subarray(0, take);
+    if (part.includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
+    if (prev !== 10 && prev !== 13 && part.indexOf(13) === -1) {
+      // Fast SIMD path for LF-only chunks when no line break carries over from the prior chunk.
+      for (let i = part.indexOf(10); i !== -1; i = part.indexOf(10, i + 1)) {
+        if (++breaks === targetLine) return pos + i + 1;
+      }
+      prev = -1;
+    } else {
+      for (let i = 0; i < take; i++) {
+        const b = part[i]!;
+        if ((prev === 10 || (prev === 13 && b !== 10)) && ++breaks === targetLine) {
+          return pos + i;
+        }
+        prev = b;
+      }
+    }
+    pos += take;
+  }
+  return size;
+}
+// Large files use O(tail) reverse scanning for negative offsets and raw-byte
+// seeking for deep positive offsets when includeSha256 is false.
+async function largeLineRead(p:string,path:string,offset:number,limit:number,budget:number,signal?:AbortSignal,includeSha256=false){
   const original=await checked(p);
   if(!original.isFile()||original.size>BigInt(lineScanLimit))reject("Line scanning supports regular files up to 256 MiB; use byte pagination for larger files.");
   const h=await open(p,"r");
   try{
     const now=await h.stat({bigint:true});
     if(stampOf(now)!==stampOf(original)||(!isUnrestricted() && now.nlink!==1n))reject("File changed or linked.");
-    const n=Number(now.size),chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
+    const n=Number(now.size);
+    const bom=Buffer.alloc(Math.min(2,n));
+    if(bom.length>0)await readAt(h,bom,0,bom.length);
+    const encoding=detectBomEncoding(bom);
+    // Fast path for huge UTF-8 files when full hash & exact totalLines aren't requested.
+    if(encoding==="utf-8" && !includeSha256 && (offset < 0 && Math.abs(offset) <= 2000 || offset >= 0)){
+      const startByte = offset < 0
+        ? (await findLastLinesStartBytes(h, n, Math.abs(offset), signal)).startByte
+        : await findLineStartBytes(h, n, offset, signal);
+      const selected=Buffer.alloc(Math.min(n-startByte,budget+1));
+      if(selected.length>0)await readAt(h,selected,startByte,selected.length);
+      let pos=0,used=0,linesRead=0;
+      const parts:string[]=[];
+      const maxLines=offset<0?Math.abs(offset):limit;
+      while(linesRead<maxLines && pos<selected.length){
+        const nl=selected.indexOf(10,pos);
+        if(nl<0 && startByte+selected.length<n)break;
+        const after=nl<0?selected.length:nl+1;
+        const text=decode(selected.subarray(pos,after),"utf-8");
+        const cost=Math.max(JSON.stringify(text).length,after-pos);
+        if(used+cost>budget)break;
+        used+=cost;parts.push(text);linesRead++;pos=after;
+      }
+      if(startByte<n && linesRead===0)reject("A line exceeds the response budget. Use byte pagination.");
+      signal?.throwIfAborted();
+      const after=await h.stat({bigint:true});
+      if(stampOf(after)!==stampOf(now)||(!isUnrestricted() && after.nlink!==1n))reject("File changed during line scan.");
+      const endByte=startByte+pos;
+      return {path,stamp:stampOf(now),size:n,startLine:offset<0?undefined:offset+1,lineCount:linesRead,
+        nextLine:offset<0?null:(endByte<n?offset+linesRead:null),text:parts.join(""),
+        fastSeek:true,sha256:undefined as string|undefined};
+    }
+    const chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
     const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
     let total=0,last=-1,startByte=offset===0?0:undefined as number|undefined;
+    if(encoding!=="utf-8"){
+      // Bounded UTF-16 large-file fallback: reject > maxEdit for full-scan mode.
+      reject("Large UTF-16 file exceeds the in-memory line limit; use byte pagination.");
+    }
     for(let pos=0;pos<n;){
       signal?.throwIfAborted();
       const size=Math.min(chunk.length,n-pos);
       await readAt(h,chunk,pos,size);
       const part=chunk.subarray(0,size);
-      if(part.includes(0))reject("Binary file. Only UTF-8 text is supported.");
+      if(part.includes(0))reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
       try{decoder.decode(part,{stream:true});}catch{reject("Invalid UTF-8 text.");}
       hash.update(part);last=part[size-1]!;
       for(let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)){
@@ -158,7 +285,7 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
       const nl=selected.indexOf(10,pos);
       if(nl<0&&startByte+selected.length<n)break;
       const after=nl<0?selected.length:nl+1;
-      const text=decode(selected.subarray(pos,after));
+      const text=decode(selected.subarray(pos,after),"utf-8");
       const cost=Math.max(JSON.stringify(text).length,after-pos);
       if(used+cost>budget)break;
       used+=cost;parts.push(text);end++;pos=after;
@@ -185,12 +312,13 @@ function lineJsonBudgetCost(text:string,start:number,end:number):number{
   }
   return Math.max(escaped,end-start);
 }
-async function readLinesGuarded(p:string,path:string,offset:number,limit:number,budget=90000,signal?:AbortSignal){
+async function readLinesGuarded(p:string,path:string,offset:number,limit:number,budget=90000,signal?:AbortSignal,includeSha256=false){
     signal?.throwIfAborted();
     const stat=await checked(p);
-    if(stat.size>BigInt(maxEdit))return largeLineRead(p,path,offset,limit,budget,signal);
+    if(stat.size>BigInt(maxEdit))return largeLineRead(p,path,offset,limit,budget,signal,includeSha256);
     const {b,n,stamp}=await bytes(p,0,maxEdit,true,stat,signal);
-    const text=decode(b);
+    const encoding=detectBomEncoding(b);
+    const text=decode(b,encoding);
     // Count lines without building an array of every line in a large file.
     let totalLines=0;
     for(let i=0;i<text.length;){const nl=text.indexOf("\n",i);totalLines++;if(nl<0)break;i=nl+1;}
@@ -207,11 +335,11 @@ async function readLinesGuarded(p:string,path:string,offset:number,limit:number,
     }
     if(start<totalLines && end===start)reject("A line exceeds the response budget. Read this file using byte pagination instead.");
     return {path,stamp,size:n,totalLines,startLine:start+1,lineCount:end-start,nextLine:end<totalLines?end:null,
-      text:text.slice(first,pos),sha256:sha(b)};
+      text:text.slice(first,pos),...(encoding!=="utf-8"?{encoding}:{}),sha256:sha(b)};
 }
-export async function readLines(path:string,offset:number,limit:number,budget=90000,signal?:AbortSignal){
+export async function readLines(path:string,offset:number,limit:number,budget=90000,signal?:AbortSignal,includeSha256=false){
   const p=file(path);
-  return guard([dirname(p)],()=>readLinesGuarded(p,path,offset,limit,budget,signal),signal);
+  return guard([dirname(p)],()=>readLinesGuarded(p,path,offset,limit,budget,signal,includeSha256),signal);
 }
 // Reuse one directory guard across sections in the same folder while preserving request order.
 export async function readLinesBatch(sections:{path:string;line_offset:number;line_limit:number}[],signal:AbortSignal,totalBudget=90000){
@@ -275,8 +403,9 @@ function fileError(e:unknown){
   };
   return messages[(e as NodeJS.ErrnoException)?.code??""]??"File operation failed. Check its path and permissions.";
 }
-// Group siblings under one lock, retain request order and bound read fan-out.
-export async function readBatch(paths:string[],signal:AbortSignal,partial:boolean,read?:{offset:number;length:number;stamp?:string},includeSha256=false){
+// Group siblings under one lock, retain request order and dynamically share
+// byte budget across multi-file reads so tiny files leave headroom for larger ones.
+export async function readBatch(paths:string[],signal:AbortSignal,partial:boolean,read?:{offset:number;length:number;stamp?:string;totalBudget?:number},includeSha256=false){
   if(JSON.stringify(paths).length>60000)reject("Paths exceed the batch response budget. Split this request into smaller batches.");
   const entries=new Map<string,{p:string;path:string;i:number}[]>();
   const results:object[]=new Array(paths.length);
@@ -294,6 +423,38 @@ export async function readBatch(paths:string[],signal:AbortSignal,partial:boolea
     }catch(e){failure(i,e);}
   }
   const reader=directoryReader(signal);
+  const budgets=new Array<number>(paths.length).fill(read?.length??0);
+  if(read && paths.length>1){
+    const totalBudget=read.totalBudget??48000;
+    const sized:{i:number;need:number}[]=[];
+    for(const [dir,group] of entries){
+      try{
+        await reader.use(dir,async()=>{
+          const stats=await Promise.allSettled(group.map(item=>checked(item.p)));
+          for(const [j,st] of stats.entries()){
+            const item=group[j]!;
+            if(st.status==="fulfilled"&&st.value.isFile()){
+              sized.push({i:item.i,need:Math.min(read.length,Math.max(8,Number(st.value.size)))});
+            }else{
+              sized.push({i:item.i,need:read.length});
+            }
+          }
+        });
+      }catch{
+        for(const item of group)sized.push({i:item.i,need:read.length});
+      }
+    }
+    sized.sort((a,b)=>a.need-b.need);
+    let rem=totalBudget;
+    let left=sized.length;
+    for(const item of sized){
+      const share=left>0?Math.max(8,Math.floor(rem/left)):8;
+      const alloc=Math.min(item.need,share);
+      budgets[item.i]=alloc;
+      rem=Math.max(0,rem-alloc);
+      left--;
+    }
+  }
   try{
     for(const [dir,group] of entries){
       try{
@@ -301,8 +462,8 @@ export async function readBatch(paths:string[],signal:AbortSignal,partial:boolea
           for(let i=0;i<group.length;i+=16){
             signal.throwIfAborted();
             const batch=group.slice(i,i+16);
-            const pages=await Promise.allSettled(batch.map(({p,path})=>read?
-              readGuarded(p,path,read.offset,read.length,read.stamp,signal):metadata(p,path,includeSha256,signal)));
+            const pages=await Promise.allSettled(batch.map(({p,path,i:idx})=>read?
+              readGuarded(p,path,read.offset,paths.length>1?budgets[idx]!:read.length,read.stamp,signal):metadata(p,path,includeSha256,signal)));
             for(const [j,page] of pages.entries()){
               const index=batch[j]!.i;
               if(page.status==="fulfilled")results[index]=page.value;
@@ -319,56 +480,113 @@ async function missing(p: string) {
   try { await lstat(p); return false; }
   catch (e:any) { if (e.code === "ENOENT") return true; throw e; }
 }
-// Suggest only a line number and mismatch type; never auto-apply a fuzzy edit.
-function nearMatch(content:string,needle:string){
-  const first=needle.split(/\r?\n/).find(line=>line.trim().length>0)?.trim();
-  if(!first||first.length>300)return "";
-  let line=1,bestLine=0,best=4;
-  // Bounded diagnostic only: never substitute fuzzy content.
-  const distance=(a:string,b:string,max:number)=>{
-    if(Math.abs(a.length-b.length)>=max)return max;
-    let prev=Array.from({length:b.length+1},(_,i)=>i);
-    for(let i=1;i<=a.length;i++){
-      const row=[i];let min=i;
-      for(let j=1;j<=b.length;j++){
-        const v=Math.min(row[j-1]!+1,prev[j]!+1,prev[j-1]!+(a[i-1]===b[j-1]?0:1));
-        row.push(v);min=Math.min(min,v);
-      }
-      if(min>=max)return max;
-      prev=row;
+function inlineCharDiff(expected:string,actual:string):string{
+  let pre=0;
+  const minLen=Math.min(expected.length,actual.length);
+  while(pre<minLen&&expected[pre]===actual[pre])pre++;
+  let suf=0;
+  while(suf<minLen-pre&&expected[expected.length-1-suf]===actual[actual.length-1-suf])suf++;
+  const eDiff=expected.slice(pre,expected.length-suf).slice(0,180);
+  const aDiff=actual.slice(pre,actual.length-suf).slice(0,180);
+  const lead=expected.slice(Math.max(0,pre-30),pre);
+  const tail=expected.slice(expected.length-suf,Math.min(expected.length,expected.length-suf+30));
+  return `${lead}{-${eDiff}-}{+${aDiff}+}${tail}`;
+}
+function boundedEditDistance(a:string,b:string,max:number):number{
+  if(Math.abs(a.length-b.length)>=max)return max;
+  let prev=new Int32Array(b.length+1);
+  for(let j=0;j<=b.length;j++)prev[j]=j;
+  let row=new Int32Array(b.length+1);
+  for(let i=1;i<=a.length;i++){
+    row[0]=i;let min=i;
+    for(let j=1;j<=b.length;j++){
+      const v=Math.min(row[j-1]!+1,prev[j]!+1,prev[j-1]!+(a[i-1]===b[j-1]?0:1));
+      row[j]=v;if(v<min)min=v;
     }
-    return prev[b.length]!;
-  };
-  for(let i=0;i<content.length;){
-    const end=content.indexOf("\n",i),stop=end<0?content.length:end;
-    const candidate=content.slice(i,stop).trim();
-    if(candidate===first)return " Similar first line at line "+line+"; re-read surrounding text to check whitespace or context.";
-    if(line<=4000 && i<2*1024*1024 && first.length>=8 && first.length<=120 && candidate.length<=123){
-      const d=distance(first,candidate,best);
-      if(d<best){best=d;bestLine=line;}
-    }
-    if(end<0)break;i=end+1;line++;
+    if(min>=max)return max;
+    const tmp=prev;prev=row;row=tmp;
   }
-  return bestLine?" Possible near match at line "+bestLine+" ("+best+" character edits in the first line). Re-read it; no fuzzy replacement was applied.":"";
+  return prev[b.length]!;
+}
+// Suggest line number, similarity % and inline diff; never auto-apply a fuzzy edit.
+function nearMatch(content:string,needle:string){
+  const normNeedle=needle.replace(/\r\n/g,"\n");
+  const needleLines=normNeedle.split("\n");
+  const firstIdx=needleLines.findIndex(line=>line.trim().length>0);
+  if(firstIdx<0)return "";
+  const first=needleLines[firstIdx]!.trim();
+  if(first.length>400)return "";
+  const maxLines=50000,maxBytes=16*1024*1024;
+  let line=1,bestLine=0,bestSim=0,bestActual="";
+  const lines:string[]=[];
+  for(let i=0;i<content.length&&line<=maxLines&&i<maxBytes;){
+    const end=content.indexOf("\n",i),stop=end<0?content.length:end;
+    lines.push(content.slice(i,stop).replace(/\r$/,""));
+    if(end<0)break;
+    i=end+1;line++;
+  }
+  const winLen=Math.min(needleLines.length,20);
+  for(let i=0;i<lines.length;i++){
+    const cand=lines[i]!.trim();
+    if(cand===first){
+      const start=Math.max(0,i-firstIdx);
+      const actualBlock=lines.slice(start,start+winLen).join("\n");
+      const diff=inlineCharDiff(normNeedle.slice(0,400),actualBlock.slice(0,400));
+      return ` Similar block at line ${start+1}; diff: ${diff} (no fuzzy replacement was applied).`;
+    }
+    if(first.length>=6&&first.length<=240&&Math.abs(cand.length-first.length)<=Math.max(6,Math.floor(first.length*0.4))){
+      const maxDist=Math.max(4,Math.floor(Math.max(first.length,cand.length)*0.35));
+      const d=boundedEditDistance(first,cand,maxDist);
+      if(d<maxDist){
+        const sim=Math.round((1-d/Math.max(first.length,cand.length,1))*100);
+        if(sim>bestSim){
+          bestSim=sim;bestLine=Math.max(0,i-firstIdx)+1;
+          bestActual=lines.slice(Math.max(0,i-firstIdx),Math.max(0,i-firstIdx)+winLen).join("\n");
+        }
+      }
+    }
+  }
+  if(!bestLine)return "";
+  const diff=inlineCharDiff(normNeedle.slice(0,400),bestActual.slice(0,400));
+  return ` Closest match (${bestSim}% similarity on anchor line) near line ${bestLine}; diff: ${diff} Re-read surrounding lines; no fuzzy replacement was applied.`;
+}
+function editContextSnippet(oldContent:string,nextContent:string,needle:string,replacement:string,contextLines=4):string{
+  const normOld=oldContent.replace(/\r\n/g,"\n");
+  const normNext=nextContent.replace(/\r\n/g,"\n");
+  const lines=normNext.split("\n");
+  const normRep=replacement.replace(/\r\n/g,"\n");
+  const normNeedle=needle.replace(/\r\n/g,"\n");
+  const pos=normRep?normNext.indexOf(normRep):normOld.indexOf(normNeedle);
+  const src=normRep?normNext:normOld;
+  const startLine=pos>=0?src.slice(0,pos).split("\n").length-1:0;
+  const repLines=Math.max(1,normRep?normRep.split("\n").length:1);
+  const from=Math.max(0,startLine-contextLines);
+  const to=Math.min(lines.length,startLine+repLines+contextLines);
+  return lines.slice(from,to).map((l,i)=>`${from+i+1}: ${l}`).join("\n").slice(0,3000);
 }
 export async function change(path: string, op: "create"|"replace"|"append"|"edit", content: string,
-  hash?:string, find?:string, expected=1, signal?:AbortSignal, edits?:{old_text:string;new_text:string;expected:number}[], preview=false) {
+  hash?:string, find?:string, expected=1, signal?:AbortSignal, edits?:{old_text:string;new_text:string;expected:number}[], preview=false, includeDiff=false) {
   const p=file(path);
   return guard([dirname(p)], async () => {
+    let old="";
     let next=content;
+    let encoding:TextEncoding="utf-8";
     let originalHash:string|undefined,originalStamp:string|undefined;
+    let firstEdit:{old_text:string;new_text:string}|undefined;
     signal?.throwIfAborted();
     if (op !== "create") {
       const {b,stamp}=await bytes(p,0,maxEdit,true,undefined,signal);
       originalHash=sha(b);
       originalStamp=stamp;
+      encoding=detectBomEncoding(b);
       if (hash && originalHash!==hash) reject("File changed. Read it again.");
-      const old=decode(b);
+      old=decode(b,encoding);
       if (op==="replace" && !hash) reject("Supply sha256 from a full read to replace.");
       if (op==="append") next=old+content;
       if (op==="edit") {
         next=old;
         const blocks=edits??[{old_text:find??"",new_text:content,expected}];
+        firstEdit=blocks[0];
         for(const [i,block] of blocks.entries()){
           if(!block.old_text)reject("Supply the exact text to replace.");
           const result=replaceExact(next,block.old_text,block.new_text,block.expected,maxEdit);
@@ -380,9 +598,13 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
         }
       }
     }
-    const data=Buffer.from(next);
-    if (data.length>maxEdit || data.includes(0)) reject("Content too large or binary.");
-    if(preview)return {path,bytes:data.length,sha256:sha(data),preview:true,changed:sha(data)!==originalHash};
+    const data=encodeText(next,encoding);
+    if (data.length>maxEdit || (encoding==="utf-8" && data.includes(0))) reject("Content too large or binary.");
+    if(preview){
+      const changed=sha(data)!==originalHash;
+      const diffResult=includeDiff&&changed&&op!=="create"?computeUnifiedDiff(old,next,path,path+" (proposed)",3,12000):undefined;
+      return {path,bytes:data.length,sha256:sha(data),preview:true,changed,...(encoding!=="utf-8"?{encoding}:{}),...(diffResult?{added:diffResult.added,removed:diffResult.removed,diff:diffResult.diff,diffTruncated:diffResult.truncated}:{})};
+    }
     const temp=join(dirname(p),".private-pc-"+randomUUID());
     const h=await open(temp,"wx");
     try {
@@ -392,10 +614,10 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
       else {
         if(stampOf(await checked(p))!==originalStamp)reject("File changed during edit. Read it again.");
         signal?.throwIfAborted();
-        await rename(temp,p);
+        await renameWithRetry(temp,p);
       }
     } finally { await unlink(temp).catch(()=>{}); }
-    return {path,bytes:data.length,sha256:sha(data)};
+    return {path,bytes:data.length,sha256:sha(data),...(encoding!=="utf-8"?{encoding}:{}),...(op==="edit"&&firstEdit?{context:editContextSnippet(old,next,firstEdit.old_text,firstEdit.new_text)}:{})};
   },signal);
 }
 type Mover=(p:string,to:string,directory:boolean,signal?:AbortSignal)=>Promise<void>;
@@ -443,7 +665,7 @@ export async function editFiles(files:FileEdits[],apply:boolean,signal:AbortSign
   // Validate every expected hash and replacement count before writing any file.
   for(const item of files){
     signal.throwIfAborted();
-    try{previews.push(await change(item.path,"edit","",item.sha256,undefined,1,signal,item.edits,true));}
+    try{previews.push(await change(item.path,"edit","",item.sha256,undefined,1,signal,item.edits,true,!apply));}
     catch(e){
       if(signal.aborted)throw e;
       reject("Batch preflight failed at file "+(previews.length+1)+": "+(e instanceof Refusal?e.message:"File unavailable.")+" No files were changed.");
@@ -454,7 +676,7 @@ export async function editFiles(files:FileEdits[],apply:boolean,signal:AbortSign
   for(const [index,item] of files.entries()){
     try{
       signal.throwIfAborted();
-      if(!previews[index]!.changed){
+      if(!("changed" in previews[index]!)||!previews[index]!.changed){
         const current=await change(item.path,"edit","",item.sha256,undefined,1,signal,item.edits,true);
         committed.push({...current,preview:false,status:"unchanged"});continue;
       }
@@ -692,14 +914,14 @@ export async function digest(path:string,signal?:AbortSignal) {
   const p=file(path);
   return guard([dirname(p)],()=>hashRegular(p,path,undefined,signal),signal);
 }
-export async function putBinary(path:string,data:Buffer,expected?:string,signal?:AbortSignal) {
+export async function putBinary(path:string,data:Buffer,expected?:string,signal?:AbortSignal,maxBytes=maxEdit) {
   const p=file(path);
-  if(data.length>maxEdit) reject("File exceeds editing limit.");
+  if(data.length>maxBytes) reject("File exceeds editing limit.");
   return guard([dirname(p)],async()=>{
     signal?.throwIfAborted();
     let originalStamp:string|undefined;
     if(expected) {
-      const {b,stamp}=await bytes(p,0,maxEdit,true,undefined,signal);
+      const {b,stamp}=await bytes(p,0,maxBytes,true,undefined,signal);
       if(sha(b)!==expected) reject("File changed. Read it again.");
       originalStamp=stamp;
     } else if(!(await missing(p))) reject("Destination exists. Supply current SHA-256 to replace.");
@@ -711,7 +933,7 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
       if(expected) {
         if(stampOf(await checked(p))!==originalStamp) reject("File changed during edit.");
         signal?.throwIfAborted();
-        await rename(temp,p);
+        await renameWithRetry(temp,p);
       } else await link(temp,p);
     } finally {await unlink(temp).catch(()=>{});}
     return {path,bytes:data.length,sha256:sha(data)};
@@ -788,22 +1010,60 @@ export async function removeBatch(items:{path:string;sha256:string}[],signal:Abo
   }
   return {status:"completed",completed};
 }
-// Bounded unified diff between two authorized UTF-8 files (or a file vs proposed content).
-export async function diffFiles(pathA:string,otherPath:string|undefined,proposedContent:string|undefined,contextLines=3,signal?:AbortSignal){
-  if((otherPath===undefined)===(proposedContent===undefined))reject("Provide either other_path or content, not both.");
-  const readFull=async(target:string)=>{
-    const p=file(target);
-    return guard([dirname(p)],async()=>{
-      const {b}=await bytes(p,0,maxEdit,true,undefined,signal);
-      return {text:decode(b),sha256:sha(b)};
-    },signal);
-  };
-  const a=await readFull(pathA);
-  const b=otherPath!==undefined?await readFull(otherPath):{text:proposedContent!,sha256:sha(Buffer.from(proposedContent!,"utf8"))};
-  if(a.sha256===b.sha256)return {path:pathA,...(otherPath?{otherPath}:{}),sha256:a.sha256,otherSha256:b.sha256,changed:false,added:0,removed:0,truncated:false,diff:""};
-  const linesA=a.text.replace(/\r\n/g,"\n").split("\n");
-  const linesB=b.text.replace(/\r\n/g,"\n").split("\n");
-  // Trim common prefix and suffix before bounded LCS DP so large files with small edits run in milliseconds.
+type DiffOp={kind:"="|"-"|"+";line:string;oldNo:number;newNo:number};
+// Myers O(ND) diff keeps memory/time linear in edit distance for large files with localized changes.
+function myersDiff(midA:string[],midB:string[],prefix:number,maxD=2000):DiffOp[]|null{
+  const n=midA.length,m=midB.length,max=n+m;
+  const limit=Math.min(max,maxD);
+  const offset=limit;
+  const trace:Int32Array[]=[];
+  const v=new Int32Array(2*limit+1);
+  let foundD=-1;
+  for(let d=0;d<=limit;d++){
+    // Keep only the active [-d, d] diagonal band to avoid O(d * maxD) memory churn.
+    trace.push(v.slice(offset-d,offset+d+1));
+    for(let k=-d;k<=d;k+=2){
+      let x:number;
+      if(k===-d||(k!==d&&v[offset+k-1]!<v[offset+k+1]!))x=v[offset+k+1]!;
+      else x=v[offset+k-1]!+1;
+      let y=x-k;
+      while(x<n&&y<m&&midA[x]===midB[y]){x++;y++;}
+      v[offset+k]=x;
+      if(x>=n&&y>=m){foundD=d;break;}
+    }
+    if(foundD>=0)break;
+  }
+  if(foundD<0)return null;
+  const ops:DiffOp[]=[];
+  let x=n,y=m;
+  for(let d=foundD;d>0;d--){
+    const prev=trace[d]!;
+    const k=x-y;
+    const prevK=(k===-d||(k!==d&&prev[d+k-1]!<prev[d+k+1]!))?k+1:k-1;
+    const prevX=prev[d+prevK]!;
+    const prevY=prevX-prevK;
+    while(x>prevX&&y>prevY){
+      x--;y--;
+      ops.push({kind:"=",line:midA[x]!,oldNo:prefix+x+1,newNo:prefix+y+1});
+    }
+    if(x===prevX){
+      y--;
+      ops.push({kind:"+",line:midB[y]!,oldNo:prefix+x+1,newNo:prefix+y+1});
+    }else{
+      x--;
+      ops.push({kind:"-",line:midA[x]!,oldNo:prefix+x+1,newNo:prefix+y+1});
+    }
+  }
+  while(x>0&&y>0){
+    x--;y--;
+    ops.push({kind:"=",line:midA[x]!,oldNo:prefix+x+1,newNo:prefix+y+1});
+  }
+  ops.reverse();
+  return ops;
+}
+export function computeUnifiedDiff(textA:string,textB:string,labelA:string,labelB:string,contextLines=3,maxOutputChars=80000){
+  const linesA=textA.replace(/\r\n/g,"\n").split("\n");
+  const linesB=textB.replace(/\r\n/g,"\n").split("\n");
   let prefix=0;
   const minLen=Math.min(linesA.length,linesB.length);
   while(prefix<minLen&&linesA[prefix]===linesB[prefix])prefix++;
@@ -812,38 +1072,18 @@ export async function diffFiles(pathA:string,otherPath:string|undefined,proposed
   const midA=linesA.slice(prefix,linesA.length-suffix);
   const midB=linesB.slice(prefix,linesB.length-suffix);
   if(midA.length===0&&midB.length===0){
-    return {path:pathA,...(otherPath?{otherPath}:{}),sha256:a.sha256,otherSha256:b.sha256,changed:true,lineEndingOnly:true,added:0,removed:0,truncated:false,diff:""};
+    return {changed:true,lineEndingOnly:true,added:0,removed:0,truncated:false,diff:""};
   }
-  type Op={kind:"="| "-"| "+";line:string;oldNo:number;newNo:number};
-  const ops:Op[]=[];
-  let truncated=false;
-  let cellTruncated=false;
-  const maxCells=4_000_000;
-  signal?.throwIfAborted();
-  if(midA.length*midB.length<=maxCells){
-    const m=midA.length,n=midB.length;
-    const width=n+1;
-    const dp=new Int32Array((m+1)*width);
-    for(let i=m-1;i>=0;i--){
-      for(let j=n-1;j>=0;j--){
-        dp[i*width+j]=midA[i]===midB[j]?dp[(i+1)*width+j+1]!+1:Math.max(dp[(i+1)*width+j]!,dp[i*width+j+1]!);
-      }
-    }
-    let i=0,j=0;
-    while(i<m&&j<n){
-      if(midA[i]===midB[j]){ops.push({kind:"=",line:midA[i]!,oldNo:prefix+i+1,newNo:prefix+j+1});i++;j++;}
-      else if(dp[(i+1)*width+j]!>=dp[i*width+j+1]!){ops.push({kind:"-",line:midA[i]!,oldNo:prefix+i+1,newNo:prefix+j+1});i++;}
-      else{ops.push({kind:"+",line:midB[j]!,oldNo:prefix+i+1,newNo:prefix+j+1});j++;}
-    }
-    while(i<m){ops.push({kind:"-",line:midA[i]!,oldNo:prefix+i+1,newNo:prefix+j+1});i++;}
-    while(j<n){ops.push({kind:"+",line:midB[j]!,oldNo:prefix+i+1,newNo:prefix+j+1});j++;}
-  }else{
+  let ops:DiffOp[]|null=myersDiff(midA,midB,prefix,2000);
+  let truncated=false,cellTruncated=false;
+  if(!ops){
     truncated=true;
     cellTruncated=true;
+    ops=[];
     for(let i=0;i<Math.min(midA.length,500);i++)ops.push({kind:"-",line:midA[i]!,oldNo:prefix+i+1,newNo:prefix+1});
     for(let j=0;j<Math.min(midB.length,500);j++)ops.push({kind:"+",line:midB[j]!,oldNo:prefix+1,newNo:prefix+j+1});
   }
-  const fullOps:Op[]=[];
+  const fullOps:DiffOp[]=[];
   const lead=Math.min(prefix,contextLines);
   for(let k=prefix-lead;k<prefix;k++)fullOps.push({kind:"=",line:linesA[k]!,oldNo:k+1,newNo:k+1});
   fullOps.push(...ops);
@@ -853,7 +1093,7 @@ export async function diffFiles(pathA:string,otherPath:string|undefined,proposed
   }
   let added=0,removed=0;
   for(const op of fullOps){if(op.kind==="+")added++;else if(op.kind==="-")removed++;}
-  const diffLines:string[]=["--- "+pathA,"+++ "+(otherPath??pathA+" (proposed)")];
+  const diffLines:string[]=["--- "+labelA,"+++ "+labelB];
   let idx=0,size=diffLines.join("\n").length;
   while(idx<fullOps.length){
     while(idx<fullOps.length&&fullOps[idx]!.kind==="=")idx++;
@@ -874,13 +1114,33 @@ export async function diffFiles(pathA:string,otherPath:string|undefined,proposed
     diffLines.push(header);size+=header.length+1;
     for(const o of slice){
       const row=(o.kind==="="?" ":o.kind)+o.line;
-      if(size+row.length+1>80000){truncated=true;break;}
+      if(size+row.length+1>maxOutputChars){truncated=true;break;}
       diffLines.push(row);size+=row.length+1;
     }
     if(truncated)break;
     idx=stop;
   }
-  return {path:pathA,...(otherPath?{otherPath}:{}),sha256:a.sha256,otherSha256:b.sha256,changed:true,added,removed,truncated,diff:diffLines.join("\n")};
+  return {changed:true,added,removed,truncated,diff:diffLines.join("\n")};
+}
+// Bounded unified diff between two authorized UTF-8/UTF-16 files (or a file vs proposed content).
+export async function diffFiles(pathA:string,otherPath:string|undefined,proposedContent:string|undefined,contextLines=3,signal?:AbortSignal){
+  if((otherPath===undefined)===(proposedContent===undefined))reject("Provide either other_path or content, not both.");
+  const readOne=async(p:string)=>{
+    const {b}=await bytes(p,0,maxEdit,true,undefined,signal);
+    return {text:decode(b),sha256:sha(b)};
+  };
+  const pA=file(pathA);
+  let a:{text:string;sha256:string},b:{text:string;sha256:string};
+  if(otherPath!==undefined){
+    const pB=file(otherPath);
+    [a,b]=await guard([dirname(pA),dirname(pB)],()=>Promise.all([readOne(pA),readOne(pB)]),signal);
+  }else{
+    a=await guard([dirname(pA)],()=>readOne(pA),signal);
+    b={text:proposedContent!,sha256:sha(Buffer.from(proposedContent!,"utf8"))};
+  }
+  if(a.sha256===b.sha256)return {path:pathA,...(otherPath?{otherPath}:{}),sha256:a.sha256,otherSha256:b.sha256,changed:false,added:0,removed:0,truncated:false,diff:""};
+  const result=computeUnifiedDiff(a.text,b.text,pathA,otherPath??pathA+" (proposed)",contextLines,80000);
+  return {path:pathA,...(otherPath?{otherPath}:{}),sha256:a.sha256,otherSha256:b.sha256,...result};
 }
 export type Transfer={path:string;destination:string};
 export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSignal){
@@ -911,15 +1171,73 @@ export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSi
     return {status:"completed",completed};
   }finally{mover?.close();}
 }
-export type ScanStats={scanned:number;skipped:number;oversize:number;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
+export type SkipReasons={symlink:number;permissions:number;binary:number;invalidUtf8:number;oversize:number;officeError:number;other:number};
+export type ScanStats={scanned:number;skipped:number;oversize:number;skipReasons?:SkipReasons;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
+const knownBinaryExtensions=new Set([
+  ".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".tif",".tiff",".avif",".heic",".heif",
+  ".mp4",".mkv",".avi",".mov",".wmv",".flv",".webm",".m4v",".mp3",".wav",".flac",".ogg",".aac",".m4a",".wma",
+  ".zip",".7z",".tar",".gz",".bz2",".xz",".rar",".zst",".cab",
+  ".exe",".dll",".sys",".drv",".scr",".cpl",".msi",".msp",".ocx",".com",".pdb",".obj",".lib",".a",".so",".dylib",".wasm",
+  ".woff",".woff2",".ttf",".otf",".eot",
+  ".pyc",".pyo",".pyd",".pyz",".class",".jar",".war",".apk",".appx",".msix",".bin",".iso",".img",".vhd",".vhdx",
+  ".sqlite",".sqlite3",".db",".db-wal",".db-shm",".mdb",".accdb"
+]);
+export const officeExtensions=new Set([".xlsx",".xlsm",".xls",".docx"]);
+export const documentExtensions=new Set([".pdf",".docx",".xlsx",".xlsm",".xls"]);
+export const imageExtensions=new Set([".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff",".ico",".avif"]);
+const textLineCountLimit=2*1024*1024;
+export async function countTextLines(path:string,signal?:AbortSignal):Promise<number|undefined>{
+  const ext=extname(path).toLowerCase();
+  if(knownBinaryExtensions.has(ext)||officeExtensions.has(ext)||ext===".pdf")return undefined;
+  const p=file(path);
+  return guard([dirname(p)],async()=>{
+    const s=await checked(p);
+    if(!s.isFile()||s.size>BigInt(textLineCountLimit))return undefined;
+    if(s.size===0n)return 0;
+    const {b}=await bytes(p,0,textLineCountLimit,true,s,signal);
+    const enc=detectBomEncoding(b);
+    if(enc==="utf-8"){
+      if(b.includes(0))return undefined;
+      let lines=1;
+      for(let i=0;i<b.length;i++)if(b[i]===10)lines++;
+      if(b[b.length-1]===10)lines--;
+      return lines;
+    }
+    const text=decode(b,enc);
+    if(!text.length)return 0;
+    let lines=1;
+    for(let i=0;i<text.length;i++)if(text.charCodeAt(i)===10)lines++;
+    if(text.charCodeAt(text.length-1)===10)lines--;
+    return lines;
+  },signal);
+}
+function noteSkip(stats:ScanStats,reason:keyof SkipReasons){
+  stats.skipped++;
+  const reasons=(stats.skipReasons??={symlink:0,permissions:0,binary:0,invalidUtf8:0,oversize:0,officeError:0,other:0});
+  reasons[reason]++;
+}
+function classifySkip(error:unknown):keyof SkipReasons{
+  const code=(error as NodeJS.ErrnoException)?.code;
+  if(code==="EACCES"||code==="EPERM")return "permissions";
+  if(error instanceof Refusal){
+    if(error.message.startsWith("Binary file."))return "binary";
+    if(/Invalid UTF-/i.test(error.message))return "invalidUtf8";
+    if(/protected/i.test(error.message))return "permissions";
+  }
+  return "other";
+}
 type NativeRow={line:number;column:number};
 type SearchFile={name:string;data:Buffer;text:string};
 const newlineBuf=Buffer.from("\n");
 export async function scanMatches(path:string,query:string,contents:boolean,signal:AbortSignal,
-  stats:ScanStats, filters:{extensions?:string[];excludeDirectories?:string[];caseSensitive?:boolean;alternatives?:string[];regex?:boolean;globs?:string[];excludeGlobs?:string[];nameOnly?:boolean;depth?:number;contextLines?:number;maxFileMiB?:number;resultLimit?:number}, onMatch:(row:object)=>boolean) {
+  stats:ScanStats, filters:{extensions?:string[];excludeDirectories?:string[];caseSensitive?:boolean;alternatives?:string[];regex?:boolean;globs?:string[];excludeGlobs?:string[];nameOnly?:boolean;depth?:number;contextLines?:number;maxFileMiB?:number;resultLimit?:number;includeHidden?:boolean;earlyTermination?:boolean;includeOffice?:boolean;officeSearch?:(name:string,data:Buffer,ext:string,signal:AbortSignal)=>Promise<object[]>}, onMatch:(row:object)=>boolean) {
   const initial=file(path,true),dirs=[initial];
   const needles=[query,...(filters.alternatives??[])];
   const maxMatches=Math.min(3001,(filters.resultLimit??3000)+1);
+  const explicitTarget=Boolean(filters.extensions?.length||filters.globs?.length);
+  const wantOffice=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>officeExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx)\b/i.test(g))));
+  const officeCap=Math.min((filters.maxFileMiB??16)*1024*1024,policy.editMiB*1024*1024);
+  const exactTargets=!contents&&filters.earlyTermination?new Set(needles.map(n=>filters.caseSensitive?n:n.toLowerCase())):undefined;
   // File-wide anchors cannot safely be evaluated on a joined input stream.
   const isolated=needles.some(n=>/\\[Az]/.test(n));
   async function native(data:Buffer){
@@ -1151,8 +1469,12 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
       for(let j=0;j<group.length;j++){
         signal.throwIfAborted();
         const st=metadata[j]!,item=group[j]!;
-        if(st.status==="rejected"){stats.skipped++;continue;}
+        if(st.status==="rejected"){noteSkip(stats,classifySkip(st.reason));continue;}
         if(!onMatch({path:item.path,folder:st.value.isDirectory(),bytes:Number(st.value.size)}))return false;
+        if(exactTargets){
+          const leaf=basename(item.path);
+          if(exactTargets.has(filters.caseSensitive?leaf:leaf.toLowerCase()))return false;
+        }
       }
     }
     if(result&&result.rows.length>=maxMatches)stats.regexTruncated=(stats.regexTruncated??0)+1;
@@ -1181,8 +1503,13 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
           const ready:{item:{p:string;name:string};st:Awaited<ReturnType<typeof checked>>}[]=[];
           for(const res of inspected){
             signal.throwIfAborted();
-            if(res.status==="rejected"){stats.skipped++;continue;}
+            if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
             if(!res.value.st.isFile())continue;
+            const ext=extname(res.value.item.name).toLowerCase();
+            if(wantOffice&&officeExtensions.has(ext)){
+              if(res.value.st.size>BigInt(officeCap)){stats.oversize++;noteSkip(stats,"oversize");continue;}
+              ready.push(res.value);continue;
+            }
             if(res.value.st.size>BigInt(fileCap)){stats.oversize++;continue;}
             ready.push(res.value);
           }
@@ -1197,22 +1524,39 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
                 if(group.length&&total+size>32*1024*1024)break;
                 group.push(next);total+=size;i++;
               }while(i<ready.length);
-              yield await Promise.allSettled(group.map(async ({item,st})=>{
+              type LoadedSearchFile =
+                | { skipped: "binary"; name?: undefined; b?: undefined; text?: undefined; officeExt?: undefined }
+                | { name: string; b: Buffer; officeExt: string; skipped?: undefined; text?: undefined }
+                | { name: string; b: Buffer; text: string; skipped?: undefined; officeExt?: undefined };
+              yield await Promise.allSettled(group.map(async ({item,st}):Promise<LoadedSearchFile>=>{
+                const ext=extname(item.name).toLowerCase();
+                if(wantOffice&&officeExtensions.has(ext)){
+                  const {b}=await bytes(item.p,0,officeCap,true,st,signal,false);
+                  return {name:item.name,b,officeExt:ext};
+                }
                 let b:Buffer;
                 try{({b}=await bytes(item.p,0,fileCap,true,st,signal,true));}
-                catch(e){if(e instanceof Refusal&&e.message.startsWith("Binary file."))return {skipped:true as const};throw e;}
+                catch(e){if(e instanceof Refusal&&e.message.startsWith("Binary file."))return {skipped:"binary"};throw e;}
                 return {name:item.name,b,text:decode(b)};
               }));
             }
           }
           for await(const loaded of readBatches())for(const res of loaded){
             signal.throwIfAborted();
-            if(res.status==="rejected"){stats.skipped++;continue;}
+            if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
             const value=res.value;
             if(!value)continue;
-            if("skipped" in value){stats.skipped++;continue;}
+            if(value.skipped){noteSkip(stats,value.skipped);continue;}
             stats.filesRead=(stats.filesRead??0)+1;
             stats.bytesRead=(stats.bytesRead??0)+value.b.length;
+            if(value.officeExt){
+              try{
+                const hits=await filters.officeSearch!(value.name,value.b,value.officeExt,signal);
+                for(const hit of hits){if(!onMatch(hit))return false;}
+              }catch(e){if(signal.aborted)throw e;noteSkip(stats,"officeError");}
+              continue;
+            }
+            if(value.text===undefined)continue;
             if(!filters.regex){if(!await publish(value.name,value.text))return false;continue;}
             if(!value.b.length)continue;
             const f={name:value.name,data:value.b,text:value.text};
@@ -1236,9 +1580,15 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             if(!await flush())return false;
           }
           if(++stats.scanned>2000000) reject("Search scan limit reached. Narrow the path or use directory exclusions.");
-          if(entry.isSymbolicLink()){stats.skipped++;continue;}
+          if(entry.isSymbolicLink()){noteSkip(stats,"symlink");continue;}
           if(entry.isDirectory()&&excluded.has(entry.name.toLowerCase()))continue;
-          if(entry.isFile()&&extensions.size&&!extensions.has(extname(entry.name).toLowerCase()))continue;
+          if(!filters.includeHidden&&entry.name.startsWith(".")&&!(entry.isDirectory()?ordinaryHiddenDirectory(entry.name):ordinaryDotFile(entry.name))){
+            if(!isUnrestricted())continue;
+          }
+          const lowerExt=entry.isFile()?extname(entry.name).toLowerCase():"";
+          if(entry.isFile()&&extensions.size&&!extensions.has(lowerExt))continue;
+          if(contents&&entry.isFile()&&!explicitTarget&&knownBinaryExtensions.has(lowerExt)){noteSkip(stats,"binary");continue;}
+          if(contents&&entry.isFile()&&!wantOffice&&officeExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
           try {
             const full=join(dir,entry.name);
             if(glob(full,filters.excludeGlobs))continue;

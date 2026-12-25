@@ -42,10 +42,75 @@ internal sealed class PrivateDesktopManager : Form
     {
         try { BringWindowToTop(Handle); SetForegroundWindow(Handle); } catch {}
     }
-    private static readonly Color Ink = Color.FromArgb(28, 40, 55);
-    private static readonly Color Muted = Color.FromArgb(93, 108, 124);
-    private static readonly Color Accent = Color.FromArgb(32, 78, 153);
-    private static readonly Color Background = Color.FromArgb(244, 247, 251);
+    private Bitmap appIconBmp;
+    private static readonly Color Ink = Color.FromArgb(15, 23, 42);
+    private static readonly Color Muted = Color.FromArgb(100, 116, 139);
+    private static readonly Color Accent = Color.FromArgb(37, 99, 235);
+    private static readonly Color AccentHover = Color.FromArgb(29, 78, 216);
+    private static readonly Color AccentPress = Color.FromArgb(30, 64, 175);
+    private static readonly Color AccentSoft = Color.FromArgb(239, 246, 255);
+    private static readonly Color Background = Color.FromArgb(243, 245, 249);
+    private static readonly Color Surface = Color.White;
+    private static readonly Color CardBorder = Color.FromArgb(226, 232, 240);
+    private static readonly Color InputBorder = Color.FromArgb(203, 213, 225);
+    private static readonly Color Success = Color.FromArgb(5, 150, 105);
+    private static readonly Color SuccessSoft = Color.FromArgb(236, 253, 245);
+    private static readonly Color Danger = Color.FromArgb(220, 38, 38);
+    private static readonly Color DangerSoft = Color.FromArgb(254, 242, 242);
+    private static readonly Color WarningInk = Color.FromArgb(146, 64, 14);
+    private static readonly Color WarningSoft = Color.FromArgb(255, 251, 235);
+    private static readonly Color WarningBorder = Color.FromArgb(253, 230, 138);
+    private static readonly string UiFontFamily = ResolveFont("Segoe UI Variable Text", "Segoe UI");
+    private static readonly string DisplayFontFamily = ResolveFont("Segoe UI Variable Display", UiFontFamily);
+    private static readonly string MonoFontFamily = ResolveFont("Cascadia Mono", "Consolas");
+    private static string ResolveFont(string preferred, string fallback)
+    {
+        try {
+            using (var probe = new Font(preferred, 10f)) {
+                if (String.Equals(probe.Name, preferred, StringComparison.OrdinalIgnoreCase)) return preferred;
+            }
+        } catch {}
+        return fallback;
+    }
+    private static Font UiFont(float size, FontStyle style = FontStyle.Regular) { return new Font(UiFontFamily, size, style); }
+    private static Font DisplayFont(float size, FontStyle style = FontStyle.Regular) { return new Font(DisplayFontFamily, size, style); }
+    private static Font MonoFont(float size) { return new Font(MonoFontFamily, size, FontStyle.Regular); }
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    private static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
+    private void ApplyModernChrome()
+    {
+        if (SystemInformation.HighContrast || !IsHandleCreated) return;
+        try {
+            int round = 2;
+            DwmSetWindowAttribute(Handle, 33, ref round, 4);
+            int caption = ColorRef(Background);
+            DwmSetWindowAttribute(Handle, 35, ref caption, 4);
+            int textColor = ColorRef(Ink);
+            DwmSetWindowAttribute(Handle, 36, ref textColor, 4);
+        } catch {}
+    }
+    private static Color OpaqueBack(Control c)
+    {
+        for (Control cur = c; cur != null; cur = cur.Parent) {
+            if (cur.BackColor != Color.Empty && cur.BackColor != Color.Transparent && cur.BackColor.A == 255) {
+                return cur.BackColor;
+            }
+        }
+        return Background;
+    }
+    private static GraphicsPath RoundedRect(RectangleF box, float radius)
+    {
+        var path = new GraphicsPath();
+        float r = Math.Min(radius, Math.Min(box.Width, box.Height) / 2f);
+        if (r <= 0.5f) { path.AddRectangle(box); return path; }
+        float d = r * 2f;
+        path.AddArc(box.Left, box.Top, d, d, 180, 90);
+        path.AddArc(box.Right - d, box.Top, d, d, 270, 90);
+        path.AddArc(box.Right - d, box.Bottom - d, d, d, 0, 90);
+        path.AddArc(box.Left, box.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 524288, RecursionLimit = 32 };
     private readonly Label state = new Label(), detail = new Label(), version = new Label(), notice = new Label();
     private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
@@ -54,7 +119,8 @@ internal sealed class PrivateDesktopManager : Form
     private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
     private readonly Panel statusDot = new Panel();
     private readonly Panel noticeBar = new Panel();
-    private Color statusDotColor = Color.FromArgb(123, 138, 156);
+    private Color statusDotColor = Color.FromArgb(100, 116, 139);
+    private Color statusHaloColor = Color.FromArgb(241, 245, 249);
     private string latestLog = "";
     private readonly List<Label> wrappingLabels = new List<Label>();
     private readonly DataGridView devices = new DataGridView();
@@ -65,7 +131,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly FlowLayoutPanel connectionActionRow;
     private readonly TextBox pairCode = new TextBox(), sshNameBox = new TextBox(), sshInstallBox = new TextBox(), sharingCodeBox = new TextBox();
     private readonly ComboBox sshHostCombo = new ComboBox();
-    private readonly TableLayoutPanel sshPanel = new TableLayoutPanel();
+    private readonly TableLayoutPanel sshPanel = Card(Color.FromArgb(248, 250, 252), CardBorder);
     private readonly Label sshHintLabel = new Label(), sharingStateLabel = new Label(), sharingDetailLabel = new Label();
     private readonly Button pairBtn, toggleSshBtn, addSshBtn, saveSshOfflineBtn, checkDevicesBtn, saveDevicesBtn, removeDeviceBtn, reloadDevicesBtn;
     private readonly Button shareToggleBtn, newCodeBtn, copyCodeBtn, revokeControllersBtn;
@@ -79,7 +145,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
     private readonly TabControl tabs = new BufferedTabs();
-    private readonly Button connect, disconnect, refresh, startup, viewLog, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
+    private readonly Button connect, disconnect, refresh, startup, viewLog, exportReportBtn, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
     private readonly Label updateLabel = new Label();
     private readonly List<Button> actionButtons = new List<Button>();
     private const int NormalPoll = 12000, MinimizedPoll = 30000, ConnectingPoll = 250;
@@ -241,42 +307,41 @@ internal sealed class PrivateDesktopManager : Form
         protected override void OnPaint(PaintEventArgs e)
         {
             bool hc = SystemInformation.HighContrast;
+            bool dangerBtn = Text == "Disconnect" || Text == "Revoke all" || Text == "Remove";
             Color fill, text, border;
             if (hc) {
                 fill = Enabled && primary ? SystemColors.Highlight : SystemColors.Control;
                 text = !Enabled ? SystemColors.GrayText : primary ? SystemColors.HighlightText : SystemColors.ControlText;
                 border = SystemColors.WindowText;
             } else if (!Enabled) {
-                fill = Color.FromArgb(235, 239, 244);
-                text = Color.FromArgb(83, 96, 111);
-                border = Color.FromArgb(211, 219, 229);
+                fill = Color.FromArgb(241, 245, 249);
+                text = Color.FromArgb(148, 163, 184);
+                border = Color.FromArgb(226, 232, 240);
             } else if (primary) {
-                fill = down ? Color.FromArgb(22, 55, 115) : hover ? Color.FromArgb(29, 69, 137) : Accent;
+                fill = down ? AccentPress : hover ? AccentHover : Accent;
                 text = Color.White; border = fill;
+            } else if (dangerBtn) {
+                fill = down ? Color.FromArgb(254, 226, 226) : hover ? DangerSoft : Surface;
+                text = hover || down ? Danger : Ink;
+                border = hover || down ? Color.FromArgb(252, 165, 165) : InputBorder;
             } else {
-                fill = down ? Color.FromArgb(221, 231, 244) : hover ? Color.FromArgb(235, 242, 250) : Color.White;
-                text = Ink; border = Color.FromArgb(180, 194, 210);
+                fill = down ? Color.FromArgb(226, 232, 240) : hover ? Color.FromArgb(248, 250, 252) : Surface;
+                text = Ink; border = hover ? Color.FromArgb(148, 163, 184) : InputBorder;
             }
-            e.Graphics.Clear(Parent == null ? Background : Parent.BackColor);
+            e.Graphics.Clear(OpaqueBack(Parent));
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
             float inset = stroke / 2f;
             var box = new RectangleF(inset, inset, ClientSize.Width - stroke, ClientSize.Height - stroke);
-            float radius = Math.Min(6f * e.Graphics.DpiX / 96f, Math.Min(box.Width, box.Height) / 3f);
+            float radius = Math.Min(7f * e.Graphics.DpiX / 96f, Math.Min(box.Width, box.Height) / 3f);
             if (radius <= 0) return;
-            float d = radius * 2;
-            using (var shape = new GraphicsPath())
+            using (var shape = RoundedRect(box, radius))
             using (var brush = new SolidBrush(fill))
             using (var pen = new Pen(border, stroke)) {
-                shape.AddArc(box.Left, box.Top, d, d, 180, 90);
-                shape.AddArc(box.Right-d, box.Top, d, d, 270, 90);
-                shape.AddArc(box.Right-d, box.Bottom-d, d, d, 0, 90);
-                shape.AddArc(box.Left, box.Bottom-d, d, d, 90, 90);
-                shape.CloseFigure();
                 e.Graphics.FillPath(brush, shape); e.Graphics.DrawPath(pen, shape);
             }
-            TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Inflate(ClientRectangle,-5,-2), text,
+            TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Inflate(ClientRectangle,-4,-2), text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             if (Focused && ShowFocusCues && Enabled) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle,-4,-4), text, fill);
         }
@@ -285,28 +350,188 @@ internal sealed class PrivateDesktopManager : Form
     private Button ButtonOf(string text, Action click, bool primary = false)
     {
         var b = new ManagerButton(primary) { Text = text, AccessibleName = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(76, 37), Padding = new Padding(12, 4, 12, 4),
-            Margin = new Padding(0, 0, 8, 5), Font = new Font("Segoe UI", 10, FontStyle.Regular) };
+            MinimumSize = new Size(70, 36), Padding = new Padding(12, 4, 12, 4),
+            Margin = new Padding(0, 0, 7, 5), Font = UiFont(9.5f, primary ? FontStyle.Bold : FontStyle.Regular),
+            Cursor = Cursors.Hand };
         b.Click += delegate { if (!busy) click(); };
         actionButtons.Add(b); return b;
     }
     private static Label LabelOf(string text, bool bold = false, List<Label> track = null)
     {
-        var label = new Label { Text = text, AutoSize = true, ForeColor = bold ? Ink : Muted,
-            Font = new Font("Segoe UI", bold ? 10.5f : 9.5f, bold ? FontStyle.Bold : FontStyle.Regular),
-            Margin = new Padding(0, 3, 0, 6), MaximumSize = new Size(690, 0) };
+        var label = new Label { Text = text, AutoSize = true, ForeColor = bold ? Ink : Muted, BackColor = Color.Transparent,
+            Font = UiFont(bold ? 9.5f : 9f, bold ? FontStyle.Bold : FontStyle.Regular),
+            Margin = new Padding(0, 2, 0, 5), MaximumSize = new Size(660, 0) };
         if (track != null) track.Add(label);
         return label;
     }
     private static FlowLayoutPanel Row(params Control[] children)
     {
         var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
-            FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 4), Dock = DockStyle.Fill };
+            Size = new Size(720, 0), BackColor = Color.Transparent, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 0) };
         row.Controls.AddRange(children); return row;
+    }
+    private sealed class CardPanel : TableLayoutPanel
+    {
+        private readonly Color fill;
+        private readonly Color border;
+        private readonly float radius;
+        public CardPanel(Color fillColor, Color borderColor, float cornerRadius = 10f)
+        {
+            fill = fillColor;
+            border = borderColor;
+            radius = cornerRadius;
+            DoubleBuffered = true;
+            BackColor = fillColor;
+            ColumnCount = 1;
+            RowCount = 0;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Size = new Size(760, 0);
+            Padding = new Padding(16, 11, 16, 9);
+            Margin = new Padding(0, 0, 0, 8);
+            GrowStyle = TableLayoutPanelGrowStyle.AddRows;
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(OpaqueBack(Parent));
+            if (SystemInformation.HighContrast) {
+                using (var b = new SolidBrush(SystemColors.Window))
+                using (var p = new Pen(SystemColors.WindowFrame, 1f)) {
+                    e.Graphics.FillRectangle(b, 0, 0, Width - 1, Height - 1);
+                    e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+                }
+                return;
+            }
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
+            float inset = stroke / 2f;
+            float rad = radius * e.Graphics.DpiX / 96f;
+            // Subtle shadow lip under card for gentle depth.
+            var shadow = new RectangleF(inset, inset + 1f, Width - stroke, Math.Max(1f, Height - stroke - 1f));
+            using (var sp = RoundedRect(shadow, rad))
+            using (var sb = new SolidBrush(Color.FromArgb(10, 15, 23, 42))) {
+                e.Graphics.FillPath(sb, sp);
+            }
+            var box = new RectangleF(inset, inset, Width - stroke, Math.Max(1f, Height - stroke - 1f));
+            using (var shape = RoundedRect(box, rad))
+            using (var br = new SolidBrush(fill))
+            using (var pen = new Pen(border, stroke)) {
+                e.Graphics.FillPath(br, shape);
+                e.Graphics.DrawPath(pen, shape);
+            }
+        }
+    }
+    private static CardPanel Card(Color fillColor, Color borderColor, float cornerRadius = 10f)
+    {
+        return new CardPanel(fillColor, borderColor, cornerRadius);
+    }
+    private static CardPanel CardOf(string heading = null)
+    {
+        var card = Card(Surface, CardBorder, 10f);
+        if (!String.IsNullOrEmpty(heading)) {
+            var lbl = new Label {
+                Text = heading, AutoSize = true, ForeColor = Ink, BackColor = Color.Transparent,
+                Font = DisplayFont(10.5f, FontStyle.Bold), Margin = new Padding(0, 0, 0, 6)
+            };
+            Add(card, lbl);
+        }
+        return card;
     }
     private sealed class BufferedTabs : TabControl
     {
-        public BufferedTabs() { DoubleBuffered = true; }
+        private int hovered = -1;
+        public BufferedTabs()
+        {
+            DoubleBuffered = true;
+            SizeMode = TabSizeMode.Fixed;
+            ItemSize = new Size(124, 42);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        protected override void WndProc(ref Message m)
+        {
+            // Suppress classic 3D TabControl border around each TabPage.
+            if (m.Msg == 0x1328 && !DesignMode) {
+                base.WndProc(ref m);
+                RECT rc = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+                rc.Left -= 4; rc.Top -= 1; rc.Right += 4; rc.Bottom += 4;
+                Marshal.StructureToPtr(rc, m.LParam, true);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int hit = -1;
+            for (int i = 0; i < TabCount; i++) {
+                if (GetTabRect(i).Contains(e.Location)) { hit = i; break; }
+            }
+            if (hit != hovered) { hovered = hit; Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hovered != -1) { hovered = -1; Cursor = Cursors.Default; Invalidate(); }
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            bool hc = SystemInformation.HighContrast;
+            var g = e.Graphics;
+            g.Clear(hc ? SystemColors.Control : Background);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int barBottom = TabCount > 0 ? GetTabRect(0).Bottom : 42;
+            if (!hc) {
+                using (var line = new Pen(CardBorder, 1f)) {
+                    g.DrawLine(line, 0, barBottom - 1, Width, barBottom - 1);
+                }
+            }
+            for (int i = 0; i < TabCount; i++) {
+                Rectangle r = GetTabRect(i);
+                r.Inflate(-4, -5);
+                bool active = i == SelectedIndex;
+                bool isHover = i == hovered && !active;
+                bool enabled = TabPages[i].Enabled;
+                string raw = TabPages[i].Text ?? "";
+                bool dirtyDot = raw.EndsWith(" \u2022");
+                string text = dirtyDot ? raw.Substring(0, raw.Length - 2) : raw;
+                if (isHover && enabled && !hc) {
+                    using (var path = RoundedRect(new RectangleF(r.X, r.Y, r.Width, r.Height), 7f))
+                    using (var hb = new SolidBrush(Color.FromArgb(232, 237, 245))) {
+                        g.FillPath(hb, path);
+                    }
+                } else if (active && !hc) {
+                    using (var path = RoundedRect(new RectangleF(r.X, r.Y + 1, r.Width, r.Height - 2), 7f))
+                    using (var ab = new SolidBrush(Color.FromArgb(227, 236, 252))) {
+                        g.FillPath(ab, path);
+                    }
+                }
+                Color fg = hc
+                    ? (active ? SystemColors.Highlight : !enabled ? SystemColors.GrayText : SystemColors.ControlText)
+                    : (!enabled ? Color.FromArgb(148, 163, 184) : active ? Accent : Muted);
+                using (var tf = UiFont(9.5f, active ? FontStyle.Bold : FontStyle.Regular)) {
+                    Size measured = TextRenderer.MeasureText(g, text, tf);
+                    int textOffset = dirtyDot ? -5 : 0;
+                    Rectangle tr = new Rectangle(r.X + textOffset, r.Y, r.Width, r.Height);
+                    TextRenderer.DrawText(g, text, tf, tr, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    if (dirtyDot && !hc) {
+                        int dotX = r.X + (r.Width + measured.Width) / 2 - 2;
+                        int dotY = r.Y + r.Height / 2 - 3;
+                        using (var db = new SolidBrush(Color.FromArgb(217, 119, 6))) {
+                            g.FillEllipse(db, dotX, dotY, 6, 6);
+                        }
+                    }
+                }
+                if (active && !hc) {
+                    using (var bar = new SolidBrush(Accent)) {
+                        g.FillRectangle(bar, r.X + 18, barBottom - 3, Math.Max(12, r.Width - 36), 3);
+                    }
+                }
+            }
+        }
     }
     private sealed class BufferedTabPage : TabPage
     {
@@ -318,8 +543,8 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
-        var page = new BufferedTabPage(title) { BackColor = Color.White, UseVisualStyleBackColor = false, Padding = new Padding(16), AutoScroll = true };
-        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        var page = new BufferedTabPage(title) { BackColor = Background, UseVisualStyleBackColor = false, Padding = new Padding(18, 14, 18, 14), AutoScroll = true };
+        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
     private static void Add(TableLayoutPanel table, Control control)
@@ -327,25 +552,65 @@ internal sealed class PrivateDesktopManager : Form
         int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize)); control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         table.Controls.Add(control, 0, i);
     }
-    private static Control Section(string text)
+    private sealed class InputFrame : Panel
     {
-        var section = new TableLayoutPanel { ColumnCount=1, RowCount=0, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, Margin=new Padding(0,7,0,2) };
-        section.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        Add(section,new Panel { Height=1, BackColor=Color.FromArgb(210,220,232), Margin=new Padding(0,4,0,5) });
-        var heading=LabelOf(text,true);
-        heading.Font=new Font("Segoe UI",11.5f,FontStyle.Bold);
-        Add(section,heading);
-        return section;
+        private bool focused;
+        public InputFrame(Control inner, bool multiline = false)
+        {
+            BackColor = Surface;
+            Padding = new Padding(9, multiline ? 6 : 5, 9, multiline ? 6 : 5);
+            Margin = new Padding(0, 0, 0, 6);
+            Height = multiline ? 74 : 32;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            inner.Dock = DockStyle.Fill;
+            inner.GotFocus += delegate { focused = true; Invalidate(); };
+            inner.LostFocus += delegate { focused = false; Invalidate(); };
+            inner.EnabledChanged += delegate { BackColor = inner.Enabled ? Surface : Color.FromArgb(248, 250, 252); Invalidate(); };
+            Controls.Add(inner);
+        }
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(OpaqueBack(Parent));
+            if (SystemInformation.HighContrast) {
+                using (var b = new SolidBrush(SystemColors.Window))
+                using (var p = new Pen(focused ? SystemColors.Highlight : SystemColors.WindowFrame, focused ? 2f : 1f)) {
+                    e.Graphics.FillRectangle(b, 0, 0, Width - 1, Height - 1);
+                    e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+                }
+                return;
+            }
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            float stroke = focused ? 1.5f : 1f;
+            float inset = stroke / 2f;
+            var box = new RectangleF(inset, inset, Width - stroke, Height - stroke);
+            using (var shape = RoundedRect(box, 7f * e.Graphics.DpiX / 96f))
+            using (var br = new SolidBrush(Enabled && BackColor != Color.Empty ? BackColor : Color.FromArgb(248, 250, 252)))
+            using (var pen = new Pen(focused ? Accent : InputBorder, stroke)) {
+                e.Graphics.FillPath(br, shape);
+                e.Graphics.DrawPath(pen, shape);
+            }
+        }
     }
     private static void Field(TableLayoutPanel table, string label, Control control)
     {
-        Add(table, LabelOf(label, true)); control.Margin = new Padding(0, 0, 0, 6); Add(table, control);
+        Add(table, LabelOf(label, true));
+        TextBox tb = control as TextBox;
+        if (tb != null) {
+            bool multi = tb.Multiline;
+            tb.BorderStyle = BorderStyle.None;
+            tb.BackColor = tb.ReadOnly ? Color.FromArgb(248, 250, 252) : Surface;
+            var frame = new InputFrame(tb, multi);
+            if (tb.ReadOnly) frame.BackColor = Color.FromArgb(248, 250, 252);
+            Add(table, frame);
+            return;
+        }
+        control.Margin = new Padding(0, 0, 0, 8);
+        Add(table, control);
     }
     private static void LineBox(TextBox box)
     {
-        box.BorderStyle = BorderStyle.FixedSingle; box.Font = new Font("Segoe UI", 11); box.Width = 640;
-        box.HandleCreated += delegate { if (!box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16))); };
-        if (box.IsHandleCreated && !box.Multiline) SendMessage(box.Handle, 0xD3, new IntPtr(3), new IntPtr(2 | (2 << 16)));
+        box.BorderStyle = BorderStyle.None; box.Font = UiFont(10f); box.ForeColor = Ink; box.BackColor = Surface; box.Width = 600;
     }
     private static void MultiBox(TextBox box)
     {
@@ -353,51 +618,129 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
-        box.Minimum = min; box.Maximum = max; box.Width = 110; box.ThousandsSeparator = true; box.Margin = new Padding(0, 0, 18, 10);
+        box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 16, 6);
     }
     private static Control LimitField(string text, NumericUpDown box)
     {
-        var t = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, RowCount = 0, Margin = new Padding(0, 0, 14, 0) };
-        Add(t, LabelOf(text)); Add(t, box); return t;
+        var t = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 0, BackColor = Color.Transparent, Margin = new Padding(0, 0, 12, 0) };
+        Add(t, LabelOf(text, true)); Add(t, box); return t;
     }
-    private static void Check(CheckBox box, string text) { box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.Margin = new Padding(0, 3, 18, 5); }
+    private static void Check(CheckBox box, string text)
+    {
+        box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.BackColor = Color.Transparent;
+        box.ForeColor = Ink; box.Font = UiFont(9.5f); box.Cursor = Cursors.Hand; box.Margin = new Padding(0, 3, 18, 5);
+    }
     private static void SetLabel(Label label, string text, int size)
     {
-        label.Text = text; label.AutoSize = true; label.Font = new Font("Segoe UI", size, FontStyle.Bold); label.ForeColor = Ink;
+        label.Text = text; label.AutoSize = true; label.BackColor = Color.Transparent;
+        label.Font = DisplayFont(size, FontStyle.Bold); label.ForeColor = Ink;
     }
+    private sealed class PillLabel : Control
+    {
+        private Color fill = Color.FromArgb(241, 245, 249);
+        private Color ink = Muted;
+        private Color border = CardBorder;
+        public PillLabel()
+        {
+            AutoSize = false;
+            Height = 26;
+            Font = UiFont(8.5f, FontStyle.Bold);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+        public void SetStyle(string text, Color bg, Color fg, Color edge)
+        {
+            Text = text;
+            fill = bg; ink = fg; border = edge;
+            Size measured = TextRenderer.MeasureText(text ?? "", Font);
+            Size = new Size(Math.Max(54, measured.Width + 20), 26);
+            Invalidate();
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(OpaqueBack(Parent));
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var box = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            using (var shape = RoundedRect(box, (Height - 1f) / 2f))
+            using (var br = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Control : fill))
+            using (var pen = new Pen(SystemInformation.HighContrast ? SystemColors.WindowText : border, 1f)) {
+                e.Graphics.FillPath(br, shape);
+                e.Graphics.DrawPath(pen, shape);
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, SystemInformation.HighContrast ? SystemColors.ControlText : ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+    private readonly PillLabel versionPill = new PillLabel();
 
     public PrivateDesktopManager()
     {
         Text = "Private Desktop"; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Font = new Font("Segoe UI", 10); ForeColor = Ink; BackColor = Background;
+        Font = UiFont(9.5f); ForeColor = Ink; BackColor = Background;
         AutoScaleMode = AutoScaleMode.Dpi; ClientSize = new Size(820, 790); MinimumSize = new Size(720, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 86, ColumnCount = 2, RowCount = 2, Padding = new Padding(22, 12, 22, 10), BackColor = Background };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var title = LabelOf("Private Desktop", true); title.Font = new Font("Segoe UI", 20, FontStyle.Bold); title.ForeColor = Ink;
-        version.Text = "Local connection manager"; version.AutoSize = true; version.ForeColor = Muted; version.Anchor = AnchorStyles.Right;
-        header.Controls.Add(title, 0, 0); header.Controls.Add(version, 1, 0);
-        header.Controls.Add(LabelOf("Manage access to this PC through your private ChatGPT tunnel."), 0, 1);
-        header.SetColumnSpan(header.GetControlFromPosition(0, 1), 2);
+        HandleCreated += delegate { ApplyModernChrome(); };
+        if (IsHandleCreated) ApplyModernChrome();
+
+        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 78, ColumnCount = 3, RowCount = 2, Padding = new Padding(22, 14, 22, 8), BackColor = Background };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var iconBox = new PictureBox { Size = new Size(40, 40), Margin = new Padding(0, 2, 13, 0), BackColor = Color.Transparent };
+        if (Icon != null) {
+            try {
+                using (var big = new Icon(Icon, new Size(64, 64))) appIconBmp = big.ToBitmap();
+            } catch {
+                try { appIconBmp = Icon.ToBitmap(); } catch {}
+            }
+        }
+        iconBox.Paint += delegate(object sender, PaintEventArgs pe) {
+            pe.Graphics.Clear(OpaqueBack(iconBox.Parent));
+            pe.Graphics.SmoothingMode = SmoothingMode.HighQuality;
+            pe.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            pe.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            if (appIconBmp != null && !IsDisposed) pe.Graphics.DrawImage(appIconBmp, new Rectangle(0, 0, iconBox.Width, iconBox.Height));
+        };
+        header.Controls.Add(iconBox, 0, 0); header.SetRowSpan(iconBox, 2);
+        var title = new Label { Text = "Private Desktop", AutoSize = true, Font = DisplayFont(17f, FontStyle.Bold), ForeColor = Ink, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 0) };
+        var subtitle = new Label { Text = "Manage access to this PC through your private ChatGPT tunnel.", AutoSize = true, Font = UiFont(9f), ForeColor = Muted, BackColor = Color.Transparent, Margin = new Padding(0, 1, 0, 0) };
+        header.Controls.Add(title, 1, 0);
+        header.Controls.Add(subtitle, 1, 1);
+        version.Text = "Local manager"; version.Visible = false;
+        versionPill.SetStyle("Local manager", Color.FromArgb(226, 232, 240), Muted, CardBorder);
+        versionPill.Anchor = AnchorStyles.Right;
+        versionPill.Margin = new Padding(10, 4, 0, 0);
+        header.Controls.Add(versionPill, 2, 0); header.SetRowSpan(versionPill, 2);
+
         noticeBar.Dock = DockStyle.Bottom; noticeBar.AutoSize = true; noticeBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        noticeBar.MinimumSize = new Size(0, 40); noticeBar.Padding = new Padding(22, 9, 22, 10); noticeBar.BackColor = Background;
-        notice.AutoSize = true; notice.ForeColor = Muted; notice.Dock = DockStyle.Fill; notice.MaximumSize = new Size(740, 0);
+        noticeBar.MinimumSize = new Size(0, 42); noticeBar.Padding = new Padding(22, 10, 22, 11); noticeBar.BackColor = Surface;
+        noticeBar.Paint += delegate(object sender, PaintEventArgs pe) {
+            if (SystemInformation.HighContrast) return;
+            using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
+        };
+        notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Fill; notice.MaximumSize = new Size(740, 0);
         noticeBar.Controls.Add(notice);
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
+
         var connection = Page(tabs, "Connection");
-        SetLabel(state, "Loading connection…", 17);
-        statusDot.Size = new Size(12, 12); statusDot.Margin = new Padding(0, 11, 9, 0); statusDot.BackColor = Color.White;
+        var statusCard = CardOf();
+        SetLabel(state, "Loading connection\u2026", 15);
+        statusDot.Size = new Size(22, 22); statusDot.Margin = new Padding(0, 6, 10, 0); statusDot.BackColor = Surface;
         statusDot.AccessibleName = "Connection indicator";
         statusDot.Paint += delegate(object sender, PaintEventArgs pe) {
             pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var color = SystemInformation.HighContrast ? SystemColors.WindowText : statusDotColor;
-            using (var brush = new SolidBrush(color)) pe.Graphics.FillEllipse(brush, 1, 1, statusDot.Width - 2, statusDot.Height - 2);
+            pe.Graphics.Clear(Surface);
+            if (SystemInformation.HighContrast) {
+                using (var brush = new SolidBrush(SystemColors.WindowText)) pe.Graphics.FillEllipse(brush, 5, 5, 11, 11);
+                return;
+            }
+            using (var halo = new SolidBrush(statusHaloColor)) pe.Graphics.FillEllipse(halo, 0, 0, 21, 21);
+            using (var brush = new SolidBrush(statusDotColor)) pe.Graphics.FillEllipse(brush, 6, 6, 9, 9);
         };
-        var stateRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = new Padding(0, 0, 0, 2) };
+        var stateRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 2) };
         stateRow.Controls.Add(statusDot); stateRow.Controls.Add(state);
-        Add(connection, stateRow);
-        detail.AutoSize = true; detail.ForeColor = Muted; detail.MaximumSize = new Size(690, 0);
-        detail.Margin = new Padding(21, 2, 3, 10); wrappingLabels.Add(detail); Add(connection, detail);
+        Add(statusCard, stateRow);
+        detail.AutoSize = true; detail.ForeColor = Muted; detail.BackColor = Color.Transparent; detail.Font = UiFont(9.5f); detail.MaximumSize = new Size(660, 0);
+        detail.Margin = new Padding(32, 0, 3, 10); wrappingLabels.Add(detail); Add(statusCard, detail);
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -415,7 +758,7 @@ internal sealed class PrivateDesktopManager : Form
         connectOnOpen.AutoCheck = false;
         connectOnOpen.CheckAlign = ContentAlignment.MiddleLeft;
         connectOnOpen.TextAlign = ContentAlignment.MiddleLeft;
-        connectOnOpen.MinimumSize = new Size(0, 37);
+        connectOnOpen.MinimumSize = new Size(0, 36);
         connectOnOpen.Margin = new Padding(4, 0, 0, 5);
         connectOnOpen.Click += async delegate {
             var request = Request("autoConnect");
@@ -425,40 +768,52 @@ internal sealed class PrivateDesktopManager : Form
         tips.SetToolTip(startup, "Start Private Desktop automatically when you sign in to Windows.");
         tips.SetToolTip(connectOnOpen, "Connect automatically when you open Private Desktop (hold Shift to skip once).");
         connectionActionRow = Row(connect, disconnect, refresh, startup, connectOnOpen);
-        Add(connection, connectionActionRow);
-        Add(connection, Section("Connection profile"));
+        Add(statusCard, connectionActionRow);
+        Add(connection, statusCard);
+
+        var profileCard = CardOf("Connection profile");
         profileState.AutoSize = true;
         profileState.ForeColor = Muted;
-        profileState.Margin = new Padding(0, 2, 0, 6);
+        profileState.BackColor = Color.Transparent;
+        profileState.Font = UiFont(9f);
+        profileState.Margin = new Padding(0, 0, 0, 8);
         wrappingLabels.Add(profileState);
-        Add(connection, profileState);
+        Add(profileCard, profileState);
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
-        Field(connection, "Tunnel ID", tunnel);
-        Field(connection, "New API key", key);
-        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.Margin = new Padding(0, 4, 14, 4);
+        Field(profileCard, "Tunnel ID", tunnel);
+        Field(profileCard, "New API key", key);
+        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Margin = new Padding(0, 2, 14, 6);
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
-        Add(connection, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
+        Add(profileCard, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
-        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[]{"Review — individual approvals", "Routine — non-dangerous authorized actions", "Unrestricted — no approvals or restrictions"});
-        mode.SelectedIndex = 0; Field(connection, "Approval mode", mode);
-        mode.Margin = new Padding(0, 0, 0, 12);
+        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Font = UiFont(10f);
+        mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
+        mode.SelectedIndex = 0; Field(profileCard, "Approval mode", mode);
+        mode.Margin = new Padding(0, 0, 0, 10);
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
-        Add(connection, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
-        Add(connection, Section("Updates"));
+        exportReportBtn = ButtonOf("Export report", async () => await ExportDiagnosticReport());
+        tips.SetToolTip(exportReportBtn, "Save a local-only redacted diagnostic ZIP to your user folder (nothing uploaded).");
+        Add(profileCard, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
+        Add(connection, profileCard);
+
+        var updatesCard = CardOf("Updates & diagnostics");
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
-        updateLabel.Margin = new Padding(0, 4, 0, 6);
+        updateLabel.BackColor = Color.Transparent;
+        updateLabel.Font = UiFont(9f);
+        updateLabel.Margin = new Padding(0, 0, 0, 8);
         wrappingLabels.Add(updateLabel);
-        Add(connection, updateLabel);
+        Add(updatesCard, updateLabel);
         checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
-        Add(connection, Row(checkUpdates, rollbackUpdate, viewLog));
+        Add(updatesCard, Row(checkUpdates, rollbackUpdate, viewLog, exportReportBtn));
+        Add(connection, updatesCard);
 
         var general = Page(tabs, "Settings");
-        Add(general, Section("Activity display"));
+        var activityCard = CardOf("Activity display");
         Check(detailedActivity, "Detailed activity messages");
         detailedActivity.AutoCheck = false;
         detailedActivity.Checked = true;
@@ -467,84 +822,118 @@ internal sealed class PrivateDesktopManager : Form
             request["enabled"] = !detailedActivity.Checked;
             await Execute(request, false);
         };
-        Add(general, detailedActivity);
-        Add(general, LabelOf("Show commands and results. Sensitive-command detection is best-effort; interactive input is hidden. Saved logs contain only metadata.", false, wrappingLabels));
-        Add(general, Section("Workspace and drives"));
-        LineBox(workspace); LineBox(drives); Field(general, "Default workspace", workspace);
-        Add(general, Row(ButtonOf("Browse workspace", () => {
+        Add(activityCard, detailedActivity);
+        Add(activityCard, LabelOf("Show commands and results. Sensitive-command detection is best-effort; interactive input is hidden. Saved logs contain only metadata.", false, wrappingLabels));
+        Add(general, activityCard);
+
+        var workspaceCard = CardOf("Workspace and drives");
+        LineBox(workspace); LineBox(drives); Field(workspaceCard, "Default workspace", workspace);
+        Add(workspaceCard, Row(ButtonOf("Browse workspace", () => {
             using (var dialog = new FolderBrowserDialog { Description = "Choose a dedicated local workspace", ShowNewFolderButton = true }) {
                 if (dialog.ShowDialog(this) == DialogResult.OK) workspace.Text = dialog.SelectedPath;
             }
         })));
-        Field(general, "Authorized drive letters (comma separated)", drives);
-        Add(general, LabelOf("Windows permissions always apply; protected paths are blocked outside Unrestricted mode.", false, wrappingLabels));
-        Add(general, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
-        unrestrictedSettingsNote.Text = "Unrestricted mode disables approval and restriction options.";
-        unrestrictedSettingsNote.AutoSize = true; unrestrictedSettingsNote.ForeColor = Color.FromArgb(145, 55, 25);
-        unrestrictedSettingsNote.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        unrestrictedSettingsNote.Margin = new Padding(0, 6, 0, 8);
-        unrestrictedSettingsNote.MaximumSize = new Size(690, 0);
+        Field(workspaceCard, "Authorized drive letters (comma separated)", drives);
+        Add(workspaceCard, LabelOf("Windows permissions always apply; protected paths are blocked outside Unrestricted mode.", false, wrappingLabels));
+        Add(workspaceCard, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
+        Add(general, workspaceCard);
+
+        var unrestrictedBanner = Card(WarningSoft, WarningBorder, 10f);
+        unrestrictedSettingsNote.Text = "Unrestricted mode disables approval and restriction options. Anyone with tunnel access has full Windows account access.";
+        unrestrictedSettingsNote.AutoSize = true; unrestrictedSettingsNote.ForeColor = WarningInk; unrestrictedSettingsNote.BackColor = Color.Transparent;
+        unrestrictedSettingsNote.Font = UiFont(9.5f, FontStyle.Bold);
+        unrestrictedSettingsNote.Margin = new Padding(0, 0, 0, 0);
+        unrestrictedSettingsNote.MaximumSize = new Size(660, 0);
         unrestrictedSettingsNote.Visible = false;
         wrappingLabels.Add(unrestrictedSettingsNote);
-        Add(general, unrestrictedSettingsNote);
+        Add(unrestrictedBanner, unrestrictedSettingsNote);
+        unrestrictedBanner.Visible = false;
+        Add(general, unrestrictedBanner);
+
         Action<Control> addRestriction = c => { restrictionControls.Add(c); Add(general, c); };
-        addRestriction(Section("File and output access"));
-        Check(writable, "Allow file edits"); Check(review, "Review sensitive output in ChatGPT"); addRestriction(Row(writable, review));
-        addRestriction(Section("Routine mode approvals"));
+        var accessCard = CardOf("File and output access");
+        Check(writable, "Allow file edits"); Check(review, "Review sensitive output in ChatGPT");
+        Add(accessCard, Row(writable, review));
+        addRestriction(accessCard);
+
+        var routineCard = CardOf("Routine mode approvals");
         Check(autoDelete, "Allow verified file deletions without asking");
-        addRestriction(Row(autoDelete));
-        addRestriction(LabelOf("Permanently deletes one SHA-256-verified file; no Recycle Bin. Folders and protected paths remain blocked.", false, wrappingLabels));
+        Add(routineCard, Row(autoDelete));
+        Add(routineCard, LabelOf("Permanently deletes one SHA-256-verified file; no Recycle Bin. Folders and protected paths remain blocked.", false, wrappingLabels));
         Check(autoPreview, "Auto-allow image/PDF previews");
         Check(autoBrowser, "Auto-allow browser clicks/fills");
-        addRestriction(Row(autoPreview, autoBrowser));
+        Add(routineCard, Row(autoPreview, autoBrowser));
         Check(autoGitHub, "Allow GitHub changes without asking");
-        addRestriction(Row(autoGitHub));
-        addRestriction(LabelOf("Allows repository changes, including deletion, via GitHub CLI. Off by default. Does not authorize credential, security or arbitrary shell commands.", false, wrappingLabels));
-        Check(ps, "PowerShell"); Check(cmd, "CMD"); Check(ssh, "SSH"); addRestriction(Section("Allowed shells")); addRestriction(Row(ps, cmd, ssh));
+        Add(routineCard, Row(autoGitHub));
+        Add(routineCard, LabelOf("Allows repository changes, including deletion, via GitHub CLI. Off by default. Does not authorize credential, security or arbitrary shell commands.", false, wrappingLabels));
+        addRestriction(routineCard);
+
+        var shellsCard = CardOf("Allowed shells");
+        Check(ps, "PowerShell"); Check(cmd, "CMD"); Check(ssh, "SSH");
+        Add(shellsCard, Row(ps, cmd, ssh));
+        addRestriction(shellsCard);
+
         Add(general, LabelOf("Access changes apply on the next connection.", false, wrappingLabels));
         saveSettings = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(general, Row(saveSettings, ButtonOf("Reload", async () => await ReloadSettings())));
+
         var advanced = Page(tabs, "Advanced");
-        Add(advanced, Section("Resource limits"));
+        var limitsCard = CardOf("Resource limits");
         Limit(minutes, 1, 30000); Limit(sessions, 1, 64); Limit(output, 16, 65536); Limit(edit, 1, 64);
-        Add(advanced, Row(LimitField("Session minutes", minutes), LimitField("Terminal sessions", sessions), LimitField("Output KiB", output), LimitField("Edit MiB", edit)));
-        Add(advanced, Section("Additional folders"));
+        var limitsGrid = new TableLayoutPanel { ColumnCount = 4, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 2) };
+        for (int i = 0; i < 4; i++) limitsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+        limitsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        limitsGrid.Controls.Add(LimitField("Session minutes", minutes), 0, 0);
+        limitsGrid.Controls.Add(LimitField("Terminal sessions", sessions), 1, 0);
+        limitsGrid.Controls.Add(LimitField("Output KiB", output), 2, 0);
+        limitsGrid.Controls.Add(LimitField("Edit MiB", edit), 3, 0);
+        Add(limitsCard, limitsGrid);
+        Add(advanced, limitsCard);
+
+        var foldersCard = CardOf("Additional folders");
         MultiBox(roots);
-        Field(advanced, "Folder aliases (alias=C:\\path, one per line)", roots);
-        Add(advanced, Section("Terminal configuration"));
+        Field(foldersCard, "Folder aliases (alias=C:\\path, one per line)", roots);
+        Add(advanced, foldersCard);
+
+        var termCard = CardOf("Terminal configuration");
         MultiBox(workspaceCommands);
-        Field(advanced, "Always allow these exact workspace commands in Routine mode", workspaceCommands);
-        Add(advanced, LabelOf("One per line, prefixed with cmd or powershell and a space. Output is shared automatically. No wildcards or passwords.", false, wrappingLabels));
-        MultiBox(paths); MultiBox(hosts); MultiBox(blocked);
-        Field(advanced, "Extra terminal PATH directories (one per line)", paths);
-        Field(advanced, "Allowed SSH hosts (one per line; empty = any approved alias)", hosts);
-        Add(advanced, Section("Command restrictions"));
-        Field(advanced, "Blocked command terms (one per line)", blocked);
+        Field(termCard, "Always allow these exact workspace commands in Routine mode", workspaceCommands);
+        Add(termCard, LabelOf("One per line, prefixed with cmd or powershell and a space. Output is shared automatically. No wildcards or passwords.", false, wrappingLabels));
+        MultiBox(paths); MultiBox(hosts);
+        Field(termCard, "Extra terminal PATH directories (one per line)", paths);
+        Field(termCard, "Allowed SSH hosts (one per line; empty = any approved alias)", hosts);
+        Add(advanced, termCard);
+
+        var blockCard = CardOf("Command restrictions");
+        MultiBox(blocked);
+        Field(blockCard, "Blocked command terms (one per line)", blocked);
+        Add(advanced, blockCard);
+
         Add(advanced, LabelOf("Changes apply on the next connection.", false, wrappingLabels));
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
+
         var peers = Page(tabs, "Devices");
-        Add(peers, Section("Add another PC"));
-        Add(peers, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));
+        var addPeerCard = CardOf("Add another PC");
+        Add(addPeerCard, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));
         LineBox(pairCode);
         pairCode.MaxLength = 1024;
         pairCode.AccessibleName = "Pairing code";
+        var pairFrame = new InputFrame(pairCode, false) { Margin = new Padding(0, 0, 8, 0) };
         pairBtn = ButtonOf("Pair", async () => await PairWithCode(), true);
         pairBtn.AutoSize = false;
-        pairBtn.MinimumSize = Size.Empty;
-        pairBtn.Size = new Size(50, pairCode.Height);
-        pairBtn.Padding = new Padding(6, 0, 6, 0);
+        pairBtn.MinimumSize = new Size(76, 32);
+        pairBtn.Size = new Size(76, 32);
+        pairBtn.Padding = new Padding(10, 0, 10, 0);
         pairBtn.Anchor = AnchorStyles.None;
-        pairCode.SizeChanged += delegate { pairBtn.Height = pairCode.Height; };
-        var pairTable = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 2, 0, 4) };
+        pairBtn.Margin = new Padding(0, 0, 0, 0);
+        var pairTable = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, BackColor = Color.Transparent, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 2, 0, 6) };
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         pairTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        pairCode.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        pairCode.Margin = new Padding(0, 0, 8, 5);
-        pairBtn.Margin = new Padding(0, 0, 0, 5);
-        pairTable.Controls.Add(pairCode, 0, 0);
+        pairFrame.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        pairTable.Controls.Add(pairFrame, 0, 0);
         pairTable.Controls.Add(pairBtn, 1, 0);
-        Add(peers, pairTable);
+        Add(addPeerCard, pairTable);
         toggleSshBtn = ButtonOf("Use SSH instead", () => {
             sshPanelOpen = !sshPanelOpen;
             sshPanel.Visible = sshPanelOpen;
@@ -552,19 +941,13 @@ internal sealed class PrivateDesktopManager : Form
             toggleSshBtn.AccessibleName = toggleSshBtn.Text;
             peers.PerformLayout();
         });
-        Add(peers, Row(toggleSshBtn));
+        Add(addPeerCard, Row(toggleSshBtn));
 
-        sshPanel.ColumnCount = 1;
-        sshPanel.RowCount = 0;
-        sshPanel.AutoSize = true;
-        sshPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         sshPanel.Visible = false;
-        sshPanel.Padding = new Padding(10, 8, 10, 8);
-        sshPanel.Margin = new Padding(0, 2, 0, 8);
-        sshPanel.BackColor = Background;
-        sshPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        sshPanel.Padding = new Padding(14, 12, 14, 10);
+        sshPanel.Margin = new Padding(0, 6, 0, 2);
         sshHostCombo.DropDownStyle = ComboBoxStyle.DropDown;
-        sshHostCombo.Font = new Font("Segoe UI", 10.5f);
+        sshHostCombo.Font = UiFont(10f);
         sshHostCombo.MaxLength = 260;
         sshHostCombo.AccessibleName = "SSH host, IP, or user@host";
         sshHostCombo.TextChanged += delegate {
@@ -584,7 +967,9 @@ internal sealed class PrivateDesktopManager : Form
         Field(sshPanel, "Name (optional \u2014 auto-suggested)", sshNameBox);
         Field(sshPanel, "Remote installation folder (optional \u2014 auto-detected)", sshInstallBox);
         sshHintLabel.AutoSize = true;
-        sshHintLabel.ForeColor = Color.FromArgb(160, 40, 40);
+        sshHintLabel.BackColor = Color.Transparent;
+        sshHintLabel.ForeColor = Danger;
+        sshHintLabel.Font = UiFont(9f);
         sshHintLabel.Margin = new Padding(0, 2, 0, 6);
         sshHintLabel.Visible = false;
         wrappingLabels.Add(sshHintLabel);
@@ -593,26 +978,40 @@ internal sealed class PrivateDesktopManager : Form
         saveSshOfflineBtn = ButtonOf("Save anyway", async () => await AddSshDevice(true, false));
         saveSshOfflineBtn.Visible = false;
         Add(sshPanel, Row(addSshBtn, saveSshOfflineBtn));
-        Add(peers, sshPanel);
+        Add(addPeerCard, sshPanel);
+        Add(peers, addPeerCard);
 
-        Add(peers, Section("Your devices"));
-        devices.Height = 190;
-        devices.BackgroundColor = Color.White;
-        devices.BorderStyle = BorderStyle.FixedSingle;
-        devices.GridColor = Color.FromArgb(220, 226, 232);
+        var devicesCard = CardOf("Your devices");
+        devices.Height = 180;
+        devices.BackgroundColor = Surface;
+        devices.BorderStyle = BorderStyle.None;
+        devices.GridColor = Color.FromArgb(238, 242, 247);
         devices.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
-        devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(246, 248, 251);
+        devices.DefaultCellStyle.BackColor = Surface;
+        devices.DefaultCellStyle.ForeColor = Ink;
+        devices.DefaultCellStyle.Font = UiFont(9.5f);
+        devices.DefaultCellStyle.SelectionBackColor = AccentSoft;
+        devices.DefaultCellStyle.SelectionForeColor = Ink;
+        devices.DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+        devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
+        devices.AlternatingRowsDefaultCellStyle.SelectionBackColor = AccentSoft;
+        devices.AlternatingRowsDefaultCellStyle.SelectionForeColor = Ink;
         devices.EnableHeadersVisualStyles = false;
-        devices.ColumnHeadersDefaultCellStyle.BackColor = Background;
-        devices.ColumnHeadersDefaultCellStyle.ForeColor = Ink;
-        devices.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
+        devices.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        devices.ColumnHeadersHeight = 34;
+        devices.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
+        devices.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
+        devices.ColumnHeadersDefaultCellStyle.Font = UiFont(8.5f, FontStyle.Bold);
+        devices.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+        devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+        devices.AdvancedColumnHeadersBorderStyle.Bottom = DataGridViewAdvancedCellBorderStyle.Single;
+        devices.RowTemplate.Height = 34;
+        devices.RowHeadersVisible = false;
         devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         devices.AllowUserToAddRows = false;
         devices.AllowUserToResizeRows = false;
         devices.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         devices.MultiSelect = false;
-        devices.RowHeadersWidth = 28;
         var colId = devices.Columns.Add("id", "ID");
         devices.Columns[colId].ReadOnly = true;
         devices.Columns[colId].FillWeight = 75;
@@ -632,37 +1031,50 @@ internal sealed class PrivateDesktopManager : Form
         devices.CurrentCellDirtyStateChanged += delegate { if (!updating && devices.IsCurrentCellDirty) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
         devices.CellValueChanged += delegate { if (!updating) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
         devices.UserDeletedRow += delegate { if (!updating) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
-        Add(peers, devices);
+        var gridWrap = new Panel { BackColor = Surface, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 8), Height = 184 };
+        devices.Dock = DockStyle.Fill;
+        gridWrap.Paint += delegate(object sender, PaintEventArgs pe) {
+            if (SystemInformation.HighContrast) return;
+            using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawRectangle(pen, 0, 0, gridWrap.Width - 1, gridWrap.Height - 1);
+        };
+        gridWrap.Controls.Add(devices);
+        Add(devicesCard, gridWrap);
         checkDevicesBtn = ButtonOf("Check status", async () => await CheckDevicesStatus());
         saveDevicesBtn = ButtonOf("Save changes", async () => await EditDevices(true), true);
         removeDeviceBtn = ButtonOf("Remove", async () => await RemoveSelectedDevice());
         reloadDevicesBtn = ButtonOf("Reload", async () => await EditDevices(false));
-        Add(peers, Row(checkDevicesBtn, saveDevicesBtn, removeDeviceBtn, reloadDevicesBtn));
+        Add(devicesCard, Row(checkDevicesBtn, saveDevicesBtn, removeDeviceBtn, reloadDevicesBtn));
+        Add(peers, devicesCard);
 
-        Add(peers, Section("Share this PC"));
+        var shareCard = CardOf("Share this PC");
         sharingStateLabel.AutoSize = true;
-        sharingStateLabel.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+        sharingStateLabel.Font = UiFont(10f, FontStyle.Bold);
         sharingStateLabel.ForeColor = Ink;
-        sharingStateLabel.Margin = new Padding(0, 2, 0, 2);
-        Add(peers, sharingStateLabel);
+        sharingStateLabel.BackColor = Color.Transparent;
+        sharingStateLabel.Margin = new Padding(0, 0, 0, 2);
+        Add(shareCard, sharingStateLabel);
         sharingDetailLabel.AutoSize = true;
         sharingDetailLabel.ForeColor = Muted;
-        sharingDetailLabel.Margin = new Padding(0, 0, 0, 6);
+        sharingDetailLabel.BackColor = Color.Transparent;
+        sharingDetailLabel.Font = UiFont(9f);
+        sharingDetailLabel.Margin = new Padding(0, 0, 0, 8);
         sharingDetailLabel.Text = "Start sharing to generate a one-time pairing code for another PC. Private network or VPN only.";
         wrappingLabels.Add(sharingDetailLabel);
-        Add(peers, sharingDetailLabel);
+        Add(shareCard, sharingDetailLabel);
         LineBox(sharingCodeBox);
         sharingCodeBox.ReadOnly = true;
-        sharingCodeBox.Font = new Font("Consolas", 9.5f);
-        sharingCodeBox.BackColor = Background;
+        sharingCodeBox.Font = MonoFont(9.5f);
+        sharingCodeBox.BackColor = Color.FromArgb(248, 250, 252);
         sharingCodeBox.AccessibleName = "Pairing code for this PC";
-        sharingCodeBox.Visible = false;
-        Add(peers, sharingCodeBox);
+        var sharingCodeWrap = new InputFrame(sharingCodeBox, false) { BackColor = Color.FromArgb(248, 250, 252), Visible = false };
+        sharingCodeBox.VisibleChanged += delegate { sharingCodeWrap.Visible = sharingCodeBox.Visible; };
+        Add(shareCard, sharingCodeWrap);
         shareToggleBtn = ButtonOf("Start sharing", async () => await ToggleSharing(), true);
         newCodeBtn = ButtonOf("New code", async () => await SharingAction("sharingNewCode"));
         copyCodeBtn = ButtonOf("Copy code", CopySharingCode);
         revokeControllersBtn = ButtonOf("Revoke all", async () => await RevokeControllers());
-        Add(peers, Row(shareToggleBtn, newCodeBtn, copyCodeBtn, revokeControllersBtn));
+        Add(shareCard, Row(shareToggleBtn, newCodeBtn, copyCodeBtn, revokeControllersBtn));
+        Add(peers, shareCard);
         tabs.SelectedIndexChanged += async delegate {
             if (tabs.SelectedTab == peers.Parent && !busy && !string.IsNullOrEmpty(root)) {
                 if (originalDevices == null) await EditDevices(false);
@@ -746,23 +1158,28 @@ internal sealed class PrivateDesktopManager : Form
             StopController();
             controllerLock.Dispose();
             tips.Dispose();
+            if (appIconBmp != null) { appIconBmp.Dispose(); appIconBmp = null; }
         }
         base.Dispose(disposing);
     }
     private void UpdateWrapWidths() {
-        int max = Math.Max(420, ClientSize.Width - 76);
-        notice.MaximumSize = new Size(Math.Max(420, ClientSize.Width - 48), 0);
+        int max = Math.Max(380, ClientSize.Width - 116);
+        notice.MaximumSize = new Size(Math.Max(380, ClientSize.Width - 52), 0);
         foreach (var label in wrappingLabels) label.MaximumSize = new Size(max, 0);
     }
     private void UpdateModeVisibility() {
         bool isUnrestricted = mode.SelectedIndex == 2;
         foreach (var control in restrictionControls) control.Visible = !isUnrestricted;
         unrestrictedSettingsNote.Visible = isUnrestricted;
+        if (unrestrictedSettingsNote.Parent != null) unrestrictedSettingsNote.Parent.Visible = isUnrestricted;
         if (restrictionControls.Count > 0 && restrictionControls[0].Parent != null) restrictionControls[0].Parent.PerformLayout();
         if (tabs.TabPages.Count > 1) tabs.TabPages[1].PerformLayout();
     }
     private static void SetTabTitle(TabPage page, string title) {
-        if (page.Text != title) page.Text = title;
+        if (page.Text != title) {
+            page.Text = title;
+            if (page.Parent != null) page.Parent.Invalidate();
+        }
     }
     private string SettingsState() {
         return Json.Serialize(new object[] { workspace.Text, drives.Text, writable.Checked, review.Checked, autoDelete.Checked, autoPreview.Checked, autoBrowser.Checked, autoGitHub.Checked, ps.Checked, cmd.Checked, ssh.Checked });
@@ -777,6 +1194,27 @@ internal sealed class PrivateDesktopManager : Form
         SetTabTitle(tabs.TabPages[1], SettingsEdited() ? "Settings •" : "Settings");
         SetTabTitle(tabs.TabPages[2], AdvancedEdited() ? "Advanced •" : "Advanced");
         SetTabTitle(tabs.TabPages[3], devicesEdited ? "Devices •" : "Devices");
+    }
+    private async Task ExportDiagnosticReport()
+    {
+        if (busy || string.IsNullOrEmpty(root)) return;
+        busy = true; revision++; UpdateButtons();
+        notice.ForeColor = Muted;
+        notice.Text = "Generating redacted local diagnostic report\u2026";
+        try {
+            var data = await Call(Request("exportReport"));
+            string reportPath = TextValue(data, "reportPath");
+            notice.ForeColor = Success;
+            notice.Text = "Saved redacted diagnostic report (nothing uploaded): " + reportPath;
+            try {
+                if (File.Exists(reportPath)) Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + reportPath + "\"") { UseShellExecute = false });
+            } catch {}
+        } catch (Exception ex) {
+            ShowError(ex.Message);
+        } finally {
+            busy = false;
+            UpdateButtons();
+        }
     }
     private void OpenLatestLog() {
         try {
@@ -844,8 +1282,9 @@ internal sealed class PrivateDesktopManager : Form
         detailedActivity.Checked = !data.ContainsKey("detailedActivity") || Flag(data,"detailedActivity");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
         bool isReady = Flag(data,"ready"), isFailed = Flag(data,"failed");
-        statusDotColor = isReady ? Color.FromArgb(22,112,75) : isFailed ? Color.FromArgb(165,45,45) : running ? Accent : Color.FromArgb(123,138,156);
-        state.ForeColor = isReady ? Color.FromArgb(22,112,75) : isFailed ? Color.FromArgb(165, 45, 45) : running ? Accent : Ink;
+        statusDotColor = isReady ? Success : isFailed ? Danger : running ? Accent : Color.FromArgb(100,116,139);
+        statusHaloColor = isReady ? SuccessSoft : isFailed ? DangerSoft : running ? AccentSoft : Color.FromArgb(241,245,249);
+        state.ForeColor = isReady ? Success : isFailed ? Danger : running ? Accent : Ink;
         statusDot.Invalidate();
         latestLog = TextValue(data,"latestLog");
         string ver = TextValue(data,"version");
@@ -857,9 +1296,12 @@ internal sealed class PrivateDesktopManager : Form
             rollbackAvailable = Flag(data,"rollbackAvailable");
             rollbackVersion = TextValue(data,"rollbackVersion");
         }
-        version.Text = updateAvailable && !string.IsNullOrEmpty(latestVersion)
-            ? "Version " + ver + "  \u2022  v" + latestVersion + " available"
-            : "Version " + ver;
+        string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
+            ? "v" + ver + " \u2022 v" + latestVersion + " available"
+            : "v" + ver;
+        version.Text = verLabel;
+        if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
+        else versionPill.SetStyle(verLabel, Color.FromArgb(226, 232, 240), Muted, CardBorder);
         updateLabel.Text = updateAvailable && !string.IsNullOrEmpty(latestVersion)
             ? "Update available: v" + latestVersion + " (settings, credentials and workspace are preserved)."
             : rollbackAvailable && !string.IsNullOrEmpty(rollbackVersion)
@@ -937,6 +1379,7 @@ internal sealed class PrivateDesktopManager : Form
         startup.Text = autoStart ? "Disable startup" : "Enable startup";
         startup.AccessibleName = autoStart ? "Disable Windows startup" : "Enable Windows startup";
         viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
+        exportReportBtn.Enabled = !busy && loaded;
         checkUpdates.Enabled = ready && !updateCheckRunning;
         checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check updates";
         checkUpdates.AccessibleName = checkUpdates.Text;
@@ -970,7 +1413,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private void ShowError(string message)
     {
-        notice.Text = message; notice.ForeColor = Color.FromArgb(160,40,40);
+        notice.Text = message; notice.ForeColor = Danger;
     }
     private async Task Initialize(bool onLaunch)
     {
@@ -1056,9 +1499,12 @@ internal sealed class PrivateDesktopManager : Form
             rollbackAvailable = Flag(data, "rollbackAvailable");
             rollbackVersion = TextValue(data, "rollbackVersion");
             string curVer = TextValue(data, "currentVersion");
-            version.Text = updateAvailable && !string.IsNullOrEmpty(latestVersion)
-                ? "Version " + curVer + "  \u2022  v" + latestVersion + " available"
-                : "Version " + curVer;
+            string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
+                ? "v" + curVer + " \u2022 v" + latestVersion + " available"
+                : "v" + curVer;
+            version.Text = verLabel;
+            if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
+            else versionPill.SetStyle(verLabel, Color.FromArgb(226, 232, 240), Muted, CardBorder);
             updateLabel.Text = updateAvailable && !string.IsNullOrEmpty(latestVersion)
                 ? "Update available: v" + latestVersion + " (settings, credentials and workspace are preserved)."
                 : rollbackAvailable && !string.IsNullOrEmpty(rollbackVersion)
@@ -1161,7 +1607,7 @@ internal sealed class PrivateDesktopManager : Form
             // Retry the status check only, never the operation that started it.
             statusUnavailable = true;
             if (connecting.Elapsed.TotalSeconds >= 60) EndWait();
-            statusDotColor = Color.FromArgb(165, 45, 45); statusDot.Invalidate();
+            statusDotColor = Danger; statusHaloColor = DangerSoft; statusDot.Invalidate();
             state.Text = "Status unavailable"; state.ForeColor = Ink;
             detail.Text = connecting.IsRunning ? "Checking again shortly. The connection may still be starting."
                 : "Status will refresh automatically. You can also choose Refresh.";
@@ -1452,7 +1898,8 @@ internal sealed class PrivateDesktopManager : Form
                         if (String.Equals(Convert.ToString(row.Cells["id"].Value), id, StringComparison.OrdinalIgnoreCase)) {
                             row.Cells["status"].Value = text;
                             row.Cells["status"].ToolTipText = up ? text : err;
-                            row.Cells["status"].Style.ForeColor = up ? Color.FromArgb(22, 112, 75) : Color.FromArgb(160, 40, 40);
+                            row.Cells["status"].Style.ForeColor = up ? Success : Danger;
+                    row.Cells["status"].Style.SelectionForeColor = up ? Success : Danger;
                             break;
                         }
                     }

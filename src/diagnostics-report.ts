@@ -1,0 +1,127 @@
+// Local-only redacted diagnostic ZIP bundle generator (no cloud upload).
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { arch, freemem, homedir, platform, release, totalmem, uptime } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import pkg from "../package.json" with { type: "json" };
+import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, sha256Hex, tunnelExePath } from "./runtime-config.ts";
+import { redact } from "./local.ts";
+
+function sha256File(filePath: string): string | null {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 128 * 1024 * 1024) return null;
+    return sha256Hex(readFileSync(filePath));
+  } catch {
+    return null;
+  }
+}
+
+export function buildDiagnosticsReport(appRoot: string): { reportPath: string; summary: Record<string, unknown> } {
+  const runtimeDir = join(appRoot, ".runtime");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const reportPath = join(homedir(), `private-desktop-report-${stamp}.zip`);
+
+  let settingsSummary: Record<string, unknown> = { available: false };
+  try {
+    const raw = JSON.parse(readFileSync(join(appRoot, "settings.json"), "utf8").replace(/^\uFEFF/, ""));
+    settingsSummary = {
+      available: true,
+      writable: Boolean(raw.writable),
+      shells: Array.isArray(raw.shells) ? raw.shells : [],
+      ordinaryDrivesCount: Array.isArray(raw.ordinaryDrives) ? raw.ordinaryDrives.length : 0,
+      additionalRootsCount: raw.additionalRoots && typeof raw.additionalRoots === "object" ? Object.keys(raw.additionalRoots).length : 0,
+      workspaceCommandsCount: Array.isArray(raw.workspaceCommands) ? raw.workspaceCommands.length : 0,
+      sessionMinutes: raw.sessionMinutes,
+      maxSessions: raw.maxSessions,
+      outputKiB: raw.outputKiB,
+      editMiB: raw.editMiB,
+      reviewOutput: raw.reviewOutput,
+      autoDeleteVerifiedFiles: raw.autoDeleteVerifiedFiles,
+      autoPreviewAuthorizedFiles: raw.autoPreviewAuthorizedFiles,
+      autoBrowserActions: raw.autoBrowserActions,
+      autoGitHubWrites: raw.autoGitHubWrites,
+    };
+  } catch {}
+
+  const logs: { name: string; content: string }[] = [];
+  try {
+    const sessions = readdirSync(runtimeDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && /^(?:session|local)-/.test(d.name))
+      .map(d => {
+        const logFile = join(runtimeDir, d.name, "events.log");
+        const mtime = existsSync(logFile) ? statSync(logFile).mtimeMs : 0;
+        return { name: d.name, logFile, mtime };
+      })
+      .filter(x => x.mtime > 0)
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 5);
+    for (const s of sessions) {
+      try {
+        const raw = readFileSync(s.logFile, "utf8");
+        const tail = raw.split(/\r?\n/).slice(-300).join("\n");
+        logs.push({ name: `${s.name}.log`, content: redact(tail) });
+      } catch {}
+    }
+  } catch {}
+
+  const tunnelExe = tunnelExePath(appRoot);
+  const rgExe = ripgrepExePath(appRoot);
+  const helperExe = helperExePath(appRoot);
+  const pyExe = formatsPythonPath(appRoot);
+
+  const summary: Record<string, unknown> = {
+    generatedAt: new Date().toISOString(),
+    version: pkg.version,
+    nodeVersion: process.version,
+    platform: platform(),
+    arch: arch(),
+    osRelease: release(),
+    memoryBytes: totalmem(),
+    freeMemoryBytes: freemem(),
+    uptimeSeconds: Math.round(uptime()),
+    runtimes: {
+      expectedNodeDir: REQUIRED_NODE_DIR,
+      resolvedNode: resolveRuntimeNodeRelative(appRoot),
+      tunnelClientSha256: sha256File(tunnelExe),
+      ripgrepSha256: sha256File(rgExe),
+      helperSha256: sha256File(helperExe),
+      pythonPresent: existsSync(pyExe),
+      savedProfilePresent: existsSync(join(runtimeDir, "connection-profile.dpapi")),
+      tunnelIdConfigured: existsSync(join(runtimeDir, "tunnel.id")),
+    },
+    settings: settingsSummary,
+    includedLogs: logs.map(l => l.name),
+  };
+
+  const reportTxt = [
+    `Private Desktop Diagnostic Report (local only; nothing uploaded)`,
+    `Generated: ${summary.generatedAt}`,
+    `Version: ${pkg.version} | Node: ${process.version} | OS: ${platform()} ${release()} (${arch()})`,
+    `Settings: ${JSON.stringify(settingsSummary, null, 2)}`,
+    `Runtimes: ${JSON.stringify(summary.runtimes, null, 2)}`,
+    `Included session logs: ${logs.map(l => l.name).join(", ") || "(none)"}`,
+  ].join("\n\n") + "\n";
+
+  const pyScript = [
+    "import json, sys, zipfile",
+    "payload = json.load(sys.stdin)",
+    "with zipfile.ZipFile(payload['out'], 'w', compression=zipfile.ZIP_DEFLATED) as z:",
+    "    z.writestr('report.json', json.dumps(payload['summary'], indent=2))",
+    "    z.writestr('report.txt', payload['txt'])",
+    "    for item in payload['logs']:",
+    "        z.writestr('logs/' + item['name'], item['content'])",
+  ].join("\n");
+
+  const pythonBin = existsSync(pyExe) ? pyExe : "python";
+  const res = spawnSync(pythonBin, ["-I", "-c", pyScript], {
+    input: JSON.stringify({ out: reportPath, summary, txt: reportTxt, logs }),
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15_000,
+  });
+  if (res.status !== 0 || !existsSync(reportPath)) {
+    throw new Error("Could not generate diagnostic report archive.");
+  }
+  return { reportPath, summary };
+}

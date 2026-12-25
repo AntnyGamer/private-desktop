@@ -1,18 +1,18 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { localHeader, type startBridge } from "./bridge.ts";
+import { sha256Hex, tunnelExePath } from "./runtime-config.ts";
 import { runWithAbortableTimeout } from "./vendor/desktop-commander/timeout.ts";
 
 type Bridge = Awaited<ReturnType<typeof startBridge>>;
-const exe = fileURLToPath(new URL("../.runtime/tunnel-0.0.23/tunnel-client.exe", import.meta.url));
+const exe = tunnelExePath(fileURLToPath(new URL("../", import.meta.url)));
 const digest = "c1a06b0ee0f6f5c50eef66069d97a1936188420717f20f9461e39d5f127932a4";
 const idPattern = /^tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}$/;
 export const testId = "tunnel_0123456789abcdef0123456789abcdef";
 
 export async function checkExecutable() {
-  if (createHash("sha256").update(await readFile(exe)).digest("hex") !== digest) {
+  if (sha256Hex(await readFile(exe)) !== digest) {
     throw new Error("Unexpected tunnel client");
   }
 }

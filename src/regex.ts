@@ -1,8 +1,8 @@
 import {spawn} from "node:child_process";
 import {readFile,stat} from "node:fs/promises";
-import {createHash} from "node:crypto";
 import {join} from "node:path";
 import {base,bundledRipgrepDir,env,reject} from "./local.ts";
+import {sha256Hex} from "./runtime-config.ts";
 
 const exe=join(bundledRipgrepDir,"rg.exe");
 const expected="a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64";
@@ -12,7 +12,7 @@ export async function verifyRipgrep(){
   if(!info||!info.isFile()){verifiedStamp=undefined;reject("Native regex search unavailable: install the verified bundled ripgrep release.");}
   const stamp=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join("-");
   if(verifiedStamp===stamp)return;
-  const digest=await readFile(exe).then(b=>createHash("sha256").update(b).digest("hex")).catch(()=>null);
+  const digest=await readFile(exe).then(b=>sha256Hex(b)).catch(()=>null);
   if(digest!==expected){verifiedStamp=undefined;reject("Native regex search unavailable: install the verified bundled ripgrep release.");}
   verifiedStamp=stamp;
 }

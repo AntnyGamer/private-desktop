@@ -171,11 +171,12 @@ const withCloseTimeout=(promise:Promise<unknown>,ms=5000)=>{
   return Promise.race([promise.catch(()=>{}),new Promise<void>(resolve=>{timer=setTimeout(resolve,ms);timer.unref();})]).finally(()=>{if(timer)clearTimeout(timer);});
 };
 type Handle=ElementHandle<HTMLElement|SVGElement>;
-export type BrowserStepKind="click"|"fill"|"select"|"check"|"uncheck";
+export type BrowserStepKind="click"|"fill"|"select"|"check"|"uncheck"|"hover"|"press";
 export type SnapshotFilters={query?:string;role?:string;tag?:string;editable?:boolean;includeText?:boolean};
-export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;role?:string;context?:string;matchIndex?:number};
-export type ActionOptions={option?:string;includeSnapshot?:boolean;snapshotQuery?:string};
+export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;key?:string;role?:string;context?:string;matchIndex?:number};
+export type ActionOptions={option?:string;key?:string;includeSnapshot?:boolean;snapshotQuery?:string};
 export type BatchOptions={stopOnError?:boolean;includeSnapshot?:boolean;snapshotQuery?:string};
+const safeBrowserKeys=new Set(["Enter","Escape","Tab","Shift+Tab","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown","Backspace","Delete","Space"," "]);
 type ElementOption={value:string;label:string;selected?:boolean;disabled?:boolean};
 type Descriptor={
   tag:string;type:string;role:string;label:string;disabled:boolean;blocked:boolean;
@@ -243,7 +244,9 @@ function describe(el:HTMLElement|SVGElement,unrestricted=false):Descriptor{
   const pressed:boolean|"mixed"|undefined=ariaPressed==="true"?true:ariaPressed==="false"?false:ariaPressed==="mixed"?"mixed":undefined;
   const rawValueNow=el.getAttribute("aria-valuenow");
   const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
-  const credential=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i.test([type,name,autocomplete,label].join(" "));
+  const isCredentialTarget=isFormControl||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false");
+  const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
+  const credential=isCredentialTarget&&credentialRe.test([type,name,autocomplete,label].join(" "));
   const isPassword=tag==="input"&&type==="password";
   const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
   const editable=!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
@@ -529,9 +532,9 @@ export class BrowserSessions{
   private closingId?:string;
   // Test fixture injection is available to local tests only, never to MCP tools.
   private readonly connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>;
-  private readonly downscale:(buffer:Buffer,signal:AbortSignal,maxDimension?:number)=>ReturnType<typeof downscaleImage>;
+  private readonly downscale:(buffer:Buffer,signal:AbortSignal,maxDimension?:number,previewFormat?:"jpeg"|"png")=>ReturnType<typeof downscaleImage>;
   private readonly unrestricted:boolean;
-  constructor(privateFixture?:Fixture,connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>=connectNative,downscale:(buffer:Buffer,signal:AbortSignal,maxDimension?:number)=>ReturnType<typeof downscaleImage>=downscaleImage,unrestricted=false){this.fixture=privateFixture;this.connectExisting=connectExisting;this.downscale=downscale;this.unrestricted=unrestricted;}
+  constructor(privateFixture?:Fixture,connectExisting:(engine:NativeEngine,signal:AbortSignal)=>Promise<Browser>=connectNative,downscale:(buffer:Buffer,signal:AbortSignal,maxDimension?:number,previewFormat?:"jpeg"|"png")=>ReturnType<typeof downscaleImage>=downscaleImage,unrestricted=false){this.fixture=privateFixture;this.connectExisting=connectExisting;this.downscale=downscale;this.unrestricted=unrestricted;}
   private readonly fixture?:Fixture;
   private shownUrl(value:string){return this.unrestricted?value:displayUrl(value);}
   private touchSession(e:Entry){
@@ -920,16 +923,22 @@ export class BrowserSessions{
     const title=await e.page.title().then(v=>v.slice(0,250),()=>lastTitle);
     return {navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl,settled:false,title};
   }
-  async navigate(id:string,url:string,signal:AbortSignal){
+  async navigate(id:string,url:string,signal:AbortSignal,history?:"back"|"forward"|"reload"){
     return this.use(id,signal,async(e,recovered)=>{
-      const u=this.fixture&&safeOrigin(url)===this.fixture.origin?new URL(url):checkedUrl(url,this.unrestricted);
-      if(!this.unrestricted&&u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
       await this.clearTargets(e);
       const prevUrl=e.page.url(),prevGen=e.generation;
-      const response=await e.page.goto(u.href,{waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      let response:import("playwright-core").Response|null=null;
+      if(history==="back")response=await e.page.goBack({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="forward")response=await e.page.goForward({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="reload")response=await e.page.reload({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      else{
+        const u=this.fixture&&safeOrigin(url)===this.fixture.origin?new URL(url):checkedUrl(url,this.unrestricted);
+        if(!this.unrestricted&&u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
+        response=await e.page.goto(u.href,{waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      }
       const settled=await this.waitForPageSettle(e,prevUrl,prevGen,signal,3500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:true}));
       this.ensureScope(e);
-      return {browser:id,url:this.shownUrl(e.page.url()),title:this.unrestricted?settled.title:redact(settled.title),status:response?.status()??null,settled:settled.settled,...(recovered?{recovered:true}:{})};
+      return {browser:id,url:this.shownUrl(e.page.url()),title:this.unrestricted?settled.title:redact(settled.title),status:response?.status()??null,settled:settled.settled,...(history?{history}:{}),...(recovered?{recovered:true}:{})};
     });
   }
   private stripDescriptor(descriptor:Descriptor,origin:string):Record<string,unknown>&{tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string}{
@@ -1027,11 +1036,12 @@ export class BrowserSessions{
         const ariaLabel=el.getAttribute("aria-label")??"";
         const ariaLabelledBy=resolveIds(el,el.getAttribute("aria-labelledby"));
         const placeholder=el.getAttribute("placeholder")??"";
-        const isFormControl=tag==="input"||tag==="textarea"||tag==="select";
-        const ownText=isFormControl?"":((el as HTMLElement).innerText||el.textContent||"");
+        const isFormControl=tag==="input"||tag==="textarea"||tag==="select"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false");
+        const ownText=(tag==="input"||tag==="textarea"||tag==="select")?"":((el as HTMLElement).innerText||el.textContent||"");
         const titleAttr=el.getAttribute("title")??"";
         const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||ownText||titleAttr||name||tag).slice(0,160);
-        const credential=credentialRe.test([type,name,autocomplete,label].join(" "));
+        // Only block credential value-bearing controls, never navigation links/buttons like "Forgot password?" or "API Keys".
+        const credential=isFormControl&&credentialRe.test([type,name,autocomplete,label].join(" "));
         const isPassword=tag==="input"&&type==="password";
         const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
         if(blocked)continue;
@@ -1294,6 +1304,7 @@ export class BrowserSessions{
       }
       if(kind==="fill"&&(!descriptor.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
       if(kind==="select"&&(descriptor.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
+    if(kind==="press"&&(!value||(!this.unrestricted&&!safeBrowserKeys.has(value))))reject("Unsupported key for browser press. Use Enter, Escape, Tab, Shift+Tab, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Backspace, Delete, or Space.");
       if((kind==="check"||kind==="uncheck")&&!((descriptor.tag==="input"&&(descriptor.type==="checkbox"||descriptor.type==="radio"))||["checkbox","switch","menuitemcheckbox","menuitemradio"].includes(descriptor.role)))
         reject("Check/uncheck requires a checkbox, switch, or radio control.");
       if(kind==="uncheck"&&descriptor.tag==="input"&&descriptor.type==="radio")reject("Radio buttons cannot be unchecked directly.");
@@ -1521,6 +1532,36 @@ export class BrowserSessions{
         ...(valueMatched===false?{note:"Field value differs from requested text (e.g., site formatting or validation); check actualValue."}:{})
       };
     }
+    if(kind==="press"){
+      const keyName=value==="Space"?" ":value!;
+      const prevUrl=e.page.url(),prevGen=e.generation;
+      e.mutation=true;onMutate?.();
+      try{
+        await target.handle.press(keyName,{timeout:6500});
+      }catch(error){
+        e.mutation=false;
+        if(!signal.aborted){
+          const changed=e.generation!==prevGen||e.page.url()!==prevUrl;
+          if(changed){
+            const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:e.page.url()!==prevUrl}));
+            this.ensureScope(e);
+            return {action:"press",key:value,label:cleanVal(current.label),status:"uncertain",performed:false,operationMayHaveRun:true,navigated:true,urlChanged:settle.urlChanged,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title),note:"Key press timed out or lost context after navigation started. Inspect the page before retrying; do not repeat blindly."};
+          }
+          if(isDetachedError(error))reject("Target changed or detached before key press completed; inspect the page before retrying.");
+        }
+        throw error;
+      }finally{e.mutation=false;}
+      const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl}));
+      this.ensureScope(e);
+      return {action:"press",key:value,label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,navigated:settle.navigated,urlChanged:settle.urlChanged,settled:settle.settled,url:this.shownUrl(e.page.url()),title:cleanVal(settle.title)};
+    }
+    if(kind==="hover"){
+      e.mutation=true;onMutate?.();
+      try{
+        await target.handle.hover({timeout:6500});
+      }finally{e.mutation=false;}
+      return {action:"hover",label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,url:this.shownUrl(e.page.url())};
+    }
     // click
     const prevUrl=e.page.url(),prevGen=e.generation;
     e.mutation=true;onMutate?.();
@@ -1737,7 +1778,7 @@ export class BrowserSessions{
       return {browser:id,...position,...(recovered?{recovered:true}:{})};
     });
   }
-  async screenshot(id:string,signal:AbortSignal){
+  async screenshot(id:string,signal:AbortSignal,options:{previewFormat?:"jpeg"|"png"|"auto";maxDimension?:number;fullPage?:boolean}={}){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
       const generation=e.generation,url=e.page.url();
@@ -1754,38 +1795,49 @@ export class BrowserSessions{
       if(!Number.isFinite(size.width)||!Number.isFinite(size.height)||size.width<=0||size.height<=0)
         reject("Browser viewport is unavailable or minimized. Restore the browser window and retry.");
       if(size.width*size.height>12_000_000)reject("Viewport is too large for a bounded preview. Resize the browser locally.");
-      const capture=async(quality:number,timeout:number,animations:"allow"|"disabled")=>{
+      const wantPng=options.previewFormat==="png";
+      const wantAuto=options.previewFormat==="auto";
+      const maxDim=Math.min(2400,Math.max(256,options.maxDimension??1200));
+      const fullPage=options.fullPage===true;
+      const capture=async(type:"jpeg"|"png",quality:number,timeout:number,animations:"allow"|"disabled")=>{
         signal.throwIfAborted();
         assertUnchanged();
-        return e.page.screenshot({type:"jpeg",quality,timeout,mask:this.unrestricted?[]:[e.page.locator(sensitive)],scale:"css",animations});
+        return e.page.screenshot({type,...(type==="jpeg"?{quality}:{}),fullPage,timeout,mask:this.unrestricted?[]:[e.page.locator(sensitive)],scale:"css",animations});
       };
-      const captureWithRetry=async(quality:number)=>{
+      const captureWithRetry=async(type:"jpeg"|"png",quality:number)=>{
         try{
-          return await capture(quality,10000,e.attached?"allow":"disabled");
+          return await capture(type,quality,10000,e.attached?"allow":"disabled");
         }catch(err){
           if(signal.aborted||err instanceof Refusal||err instanceof BrowserFailure)throw err;
           assertUnchanged();
-          // Background throttling, continuous CSS animations, or pending font paints can stall the first capture.
-          return await capture(quality,12000,"disabled");
+          return await capture(type,quality,12000,"disabled");
         }
       };
       try{
-        const primary=await captureWithRetry(75);
-        assertUnchanged();
-        if(primary.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(recovered?{recovered:true}:{})},primary.toString("base64"));
-        // Downscale the sharp quality=75 capture directly instead of taking extra lower-quality CDP screenshots.
-        try{
-          const scaled=await this.downscale(primary,signal,1200);
+        if(wantPng||wantAuto){
+          const png=await captureWithRetry("png",100);
           assertUnchanged();
-          return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(recovered?{recovered:true}:{})},scaled.image);
+          if(png.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},png.toString("base64"),"image/png");
+          if(wantPng){
+            const scaled=await this.downscale(png,signal,maxDim,"png");
+            assertUnchanged();
+            return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},scaled.image,"image/png");
+          }
+        }
+        const primary=await captureWithRetry("jpeg",75);
+        assertUnchanged();
+        if(primary.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},primary.toString("base64"));
+        try{
+          const scaled=await this.downscale(primary,signal,maxDim);
+          assertUnchanged();
+          return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},scaled.image);
         }catch(downscaleError){
           if(signal.aborted||!(downscaleError instanceof Refusal))throw downscaleError;
           if(/^(?:Page changed|Page is outside|Browser session closed)/.test(downscaleError.message))throw downscaleError;
-          // If the Python image worker is unavailable, fall back to direct lower-quality CDP captures.
           for(const quality of [45,20]){
-            const fallback=await captureWithRetry(quality);
+            const fallback=await captureWithRetry("jpeg",quality);
             assertUnchanged();
-            if(fallback.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(recovered?{recovered:true}:{})},fallback.toString("base64"));
+            if(fallback.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},fallback.toString("base64"));
           }
           throw downscaleError;
         }

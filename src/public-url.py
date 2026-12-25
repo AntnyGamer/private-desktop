@@ -1,10 +1,107 @@
 """Read only explicitly requested public HTTPS text, without proxy or credentials."""
-import http.client, ipaddress, json, socket, ssl, sys
+import base64, http.client, io, ipaddress, json, socket, ssl, sys, zlib
 from urllib.parse import urlsplit, urljoin
 
 def allowed_ip(value):
     address = ipaddress.ip_address(value)
     return address.is_global and not address.is_multicast and not address.is_reserved and not address.is_unspecified and not address.is_loopback and not address.is_link_local and not getattr(address, "ipv4_mapped", None)
+
+def read_body_bounded(stream, encoding, limit, max_compressed_bytes=8*1024*1024):
+    enc = (encoding or "").lower().strip()
+    if enc in ("", "identity"):
+        data = stream.read(limit + 1)
+        return data[:limit], len(data) > limit
+    if enc not in ("gzip", "deflate"):
+        raise ValueError("Unsupported Content-Encoding.")
+    compressed_limit = min(max(limit * 4, 65536), max_compressed_bytes)
+    if enc == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw_fallback = None
+    else:
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+        raw_fallback = True
+    out = bytearray()
+    compressed_read = 0
+    seen_chunks = [] if raw_fallback else None
+    while len(out) <= limit:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        compressed_read += len(chunk)
+        if compressed_read > compressed_limit:
+            raise ValueError("Compressed response exceeded size limit.")
+        if seen_chunks is not None:
+            seen_chunks.append(chunk)
+        try:
+            piece = decompressor.decompress(chunk, limit + 1 - len(out))
+        except zlib.error:
+            if seen_chunks is not None:
+                # Some servers send raw deflate without zlib header.
+                try:
+                    alt = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = bytearray()
+                    for part in seen_chunks:
+                        out.extend(alt.decompress(part, limit + 1 - len(out)))
+                        if len(out) > limit:
+                            break
+                except zlib.error:
+                    raise ValueError("Unsupported Content-Encoding.")
+                decompressor = alt
+                seen_chunks = None
+                raw_fallback = False
+                continue
+            raise ValueError("Unsupported Content-Encoding.")
+        out.extend(piece)
+        if decompressor.unconsumed_tail and len(out) > limit:
+            break
+    if len(out) <= limit:
+        out.extend(decompressor.flush(limit + 1 - len(out)))
+    return bytes(out[:limit]), len(out) > limit
+
+def handle_response(url, response, max_bytes):
+    content_type = response.getheader("Content-Type", "").split(";")[0].lower().strip()
+    encoding = response.getheader("Content-Encoding", "").lower().strip()
+    if content_type.startswith("text/") or content_type in ("application/json", "application/xml", "application/javascript", "application/xhtml+xml") or content_type.endswith(("+json", "+xml")):
+        data, truncated = read_body_bounded(response, encoding, max_bytes)
+        return {"url": url, "status": response.status, "contentType": content_type, "truncated": truncated, "text": data.decode("utf-8", errors="replace")}
+    if content_type == "application/pdf":
+        data, truncated = read_body_bounded(response, encoding, 8 * 1024 * 1024)
+        if truncated:
+            raise ValueError("Remote PDF exceeded size limit.")
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDF refused.")
+        parts = []
+        used = 0
+        text_truncated = False
+        for page in reader.pages:
+            txt = page.extract_text() or ""
+            if used + len(txt) + 1 > max_bytes:
+                parts.append(txt[:max(0, max_bytes - used)])
+                text_truncated = True
+                break
+            parts.append(txt)
+            used += len(txt) + 1
+        return {"url": url, "status": response.status, "contentType": content_type, "totalPages": len(reader.pages), "truncated": text_truncated, "text": "\n".join(parts)}
+    if content_type.startswith("image/"):
+        data, truncated = read_body_bounded(response, encoding, 8 * 1024 * 1024)
+        if truncated:
+            raise ValueError("Remote image exceeded size limit.")
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as img:
+            orig_w, orig_h = img.size
+            rgb = img.convert("RGB")
+            rgb.thumbnail((1200, 1200))
+            pw, ph = rgb.size
+            for q in (75, 50, 30):
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                if len(b64) <= 115000:
+                    return {"url": url, "status": response.status, "contentType": content_type, "isImage": True, "mimeType": "image/jpeg", "width": orig_w, "height": orig_h, "previewWidth": pw, "previewHeight": ph, "image": b64}
+            raise ValueError("Image preview exceeds limit.")
+    raise ValueError("Only text, JSON, XML, PDF, and image responses are supported.")
 
 def read_url(url, max_bytes, unrestricted=False):
     for _ in range(10 if unrestricted else 4):
@@ -18,7 +115,7 @@ def read_url(url, max_bytes, unrestricted=False):
                   if parsed.scheme=="https" else http.client.HTTPConnection(hostname,port,timeout=15))
             try:
                 target=(parsed.path or "/")+("?" + parsed.query if parsed.query else "")
-                conn.request("GET",target,headers={"Accept":"*/*","Accept-Encoding":"identity","User-Agent":"PrivatePC/2"})
+                conn.request("GET",target,headers={"Accept":"*/*","Accept-Encoding":"gzip, deflate, identity","User-Agent":"PrivatePC/2"})
                 with conn.getresponse() as response:
                     if response.status in (301,302,303,307,308):
                         location=response.getheader("Location")
@@ -26,8 +123,11 @@ def read_url(url, max_bytes, unrestricted=False):
                         url=urljoin(url,location)
                         continue
                     content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
-                    data=response.read(max_bytes+1)
-                    return {"url":url,"status":response.status,"contentType":content_type,"truncated":len(data)>max_bytes,"text":data[:max_bytes].decode("utf-8",errors="replace")}
+                    encoding=response.getheader("Content-Encoding","").lower().strip()
+                    if content_type=="application/pdf" or content_type.startswith("image/"):
+                        return handle_response(url,response,max_bytes)
+                    data,truncated=read_body_bounded(response,encoding,max_bytes)
+                    return {"url":url,"status":response.status,"contentType":content_type,"truncated":truncated,"text":data.decode("utf-8",errors="replace")}
             finally:
                 conn.close()
         if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
@@ -67,18 +167,16 @@ def read_url(url, max_bytes, unrestricted=False):
         conn=PinnedHTTPS(hostname,443,timeout=10,context=ssl.create_default_context())
         try:
             target=(parsed.path or "/")+("?" + parsed.query if parsed.query else "")
-            conn.request("GET",target,headers={"Accept":"text/*, application/json, application/xml","Accept-Encoding":"identity","User-Agent":"PrivatePC/2"})
+            conn.request("GET",target,headers={"Accept":"text/*, application/json, application/xml, application/pdf, image/*","Accept-Encoding":"gzip, deflate, identity","User-Agent":"PrivatePC/2"})
             with conn.getresponse() as response:
                 if response.status in (301,302,303,307,308):
                     location=response.getheader("Location")
                     if not location: raise ValueError("Invalid redirect")
                     url=urljoin(url,location)
                     continue
-                content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
-                if response.status!=200 or response.getheader("Content-Encoding","identity").strip().lower()!="identity" or not (content_type.startswith("text/") or content_type in ("application/json","application/xml","application/javascript","application/xhtml+xml") or content_type.endswith(("+json","+xml"))):
-                    raise ValueError("Only successful uncompressed text responses are supported.")
-                data=response.read(max_bytes+1)
-                return {"url":url,"status":response.status,"contentType":content_type,"truncated":len(data)>max_bytes,"text":data[:max_bytes].decode("utf-8",errors="replace")}
+                if not (200 <= response.status < 300):
+                    raise ValueError(f"HTTP {response.status} response.")
+                return handle_response(url, response, max_bytes)
         finally:
             conn.close()
     raise ValueError("Redirect limit")
@@ -87,13 +185,14 @@ if __name__=="__main__":
         a=json.load(sys.stdin)
         print(json.dumps(read_url(a["url"],a["bytes"],bool(a.get("unrestricted"))),ensure_ascii=True))
     except ValueError as err:
-        allowed = {
-            "HTTP(S) URL only", "Public HTTPS URL only", "Local host refused", "Nonpublic destination refused",
-            "Invalid redirect", "Only successful uncompressed text responses are supported.",
-            "Redirect limit"
-        }
         msg = str(err).strip()
-        print(json.dumps({"error": msg if msg in allowed else "URL unavailable, nonpublic, unsupported content, or timed out."}))
+        allowed_prefixes = (
+            "HTTP(S) URL only", "Public HTTPS URL only", "Local host refused", "Nonpublic destination refused",
+            "Invalid redirect", "Redirect limit", "Unsupported Content-Encoding.", "Compressed response exceeded size limit.",
+            "Only text, JSON, XML, PDF, and image responses are supported.", "Encrypted PDF refused.",
+            "Remote PDF exceeded size limit.", "Remote image exceeded size limit.", "Image preview exceeds limit.", "HTTP "
+        )
+        print(json.dumps({"error": msg if msg.startswith(allowed_prefixes) else "URL unavailable, nonpublic, unsupported content, or timed out."}))
         sys.exit(1)
     except Exception:
         print(json.dumps({"error":"URL unavailable, nonpublic, unsupported content, or timed out."}))
