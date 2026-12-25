@@ -490,10 +490,11 @@ export async function readSqlite(path:string,options:{action?:"tables"|"schema"|
   },signal);
 }
 
+const execFileAsync=promisify(execFile);
 const pwsh=resolvePowerShell(env);
 export async function processInfo(pid:number,signal:AbortSignal) {
   try{
-    const {stdout}=await promisify(execFile)(helper,["process-info",String(pid)],{env,windowsHide:true,signal,timeout:8000});
+    const {stdout}=await execFileAsync(helper,["process-info",String(pid)],{env,windowsHide:true,signal,timeout:8000});
     return JSON.parse(stdout);
   }catch(e:any){
     signal.throwIfAborted();
@@ -509,7 +510,7 @@ export async function killReviewedProcess(pid:number,name:string,started:string,
     reject("Protected process. Use the owned-session controls.");
   const command='$ErrorActionPreference="Stop"; $p=Get-Process -Id '+pid+'; $null=$p.Handle; if($p.ProcessName -cne "'+name+'" -or $p.StartTime.ToUniversalTime().ToString("o") -cne "'+started+'"){throw "Process changed"}; $c=Get-CimInstance Win32_Process -Filter "ProcessId = '+pid+'"; $o=Invoke-CimMethod -InputObject $c -MethodName GetOwner; if($o.ReturnValue -ne 0 -or ($o.Domain+"\\"+$o.User) -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name){throw "Different owner"}; $p.Kill(); $p.WaitForExit(5000)';
   try{
-    const {stdout}=await promisify(execFile)(pwsh,["-NoProfile","-NonInteractive","-Command",command],{env,windowsHide:true,signal,timeout:10000});
+    const {stdout}=await execFileAsync(pwsh,["-NoProfile","-NonInteractive","-Command",command],{env,windowsHide:true,signal,timeout:10000});
     return {pid,exited:stdout.trim().toLowerCase()==="true"};
   }catch(e:any){
     signal.throwIfAborted();

@@ -64,10 +64,15 @@ export function cleanTerminalOutput(output:string,inputSent?:string,readAtPrompt
   }
   return lines.join("\n").trimEnd();
 }
+const execFileAsync=promisify(execFile);
+const blockedTermsLower=policy.blockedTerms.map(t=>t.toLowerCase());
 const promptQuietMs=200;
 function permitted(text:string) {
-  if (/[\0]/.test(text) || (!isUnrestricted() && (policy.blockedTerms.some(t=>text.toLowerCase().includes(t.toLowerCase()))
-      || /(?:\.ssh[\\/](?:id_|oracle_a1)|\.aws[\\/]credentials|-----BEGIN .*PRIVATE KEY|sk-(?:proj|admin)-|CONTROL_PLANE_API_KEY|PRIVATE_PC_TOKEN)/i.test(text)))) {
+  if (/[\0]/.test(text)) reject("Blocked by local command or credential policy.");
+  if (isUnrestricted()) return;
+  const lower=blockedTermsLower.length?text.toLowerCase():"";
+  if (blockedTermsLower.some(t=>lower.includes(t))
+      || /(?:\.ssh[\\/](?:id_|oracle_a1)|\.aws[\\/]credentials|-----BEGIN .*PRIVATE KEY|sk-(?:proj|admin)-|CONTROL_PLANE_API_KEY|PRIVATE_PC_TOKEN)/i.test(text)) {
     reject("Blocked by local command or credential policy.");
   }
 }
@@ -165,7 +170,9 @@ export class Sessions {
     }
     if (args.length>30000) reject("Command too long. Use a reviewed script file.");
     const directory=cwd===undefined?root:file(cwd,true);
-    if(this.closing||this.list().filter(x=>!x.done).length>=policy.maxSessions)reject("Session capacity reached.");
+    let activeCount=0;
+    for(const existing of this.entries.values())if(!existing.done)activeCount++;
+    if(this.closing||activeCount>=policy.maxSessions)reject("Session capacity reached.");
     return {native,bin,args,directory};
   }
   async start(mode:Mode, command:string|undefined, host:string|undefined, wait:number,signal:AbortSignal,waitFor:WaitFor="output",shareOutput=false,cwd?:string,terminal:"pipe"|"native"="pipe",cols=120,rows=30,options:OutputOptions={},readOnlyHardening=false) {
@@ -213,7 +220,7 @@ export class Sessions {
       if(chunk)append(chunk,"stderr");
     });
     child.stdin.on("error",()=>{});
-    if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows})+"\n");
+    if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows,bin})+"\n");
     child.on("error",()=>{record.launchFailed=true;append("[Launch failed]");});
     const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
     timer.unref();
@@ -266,7 +273,9 @@ export class Sessions {
     const candidate=()=>{
       if(s.done||s.stopReason)return undefined;
       if(requireFreshPrompt||waitFor==="prompt"){
-        const freshSlice=s.text.slice(Math.max(0,promptCursor-s.dropped));
+        const freshStart=Math.max(0,promptCursor-s.dropped);
+        if(freshStart>=s.text.length)return undefined;
+        const freshSlice=s.text.slice(Math.max(freshStart,s.text.length-2048));
         const direct=detectPrompt(freshSlice);
         if(direct)return direct;
         if(freshSlice.trim().length===0)return undefined;
@@ -322,7 +331,7 @@ export class Sessions {
     };
     let output=render();
     // Escaped control characters can make a JSON response much larger than its source text.
-    while(JSON.stringify(output).length>110000 && end>from+2){
+    while(output.length>15000 && JSON.stringify(output).length>110000 && end>from+2){
       if(tailChars!==undefined){
         from=end-Math.floor((end-from)/2);
         if(s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from++;
@@ -408,7 +417,7 @@ export class Sessions {
 
 export type ProcessSort="pid"|"memory"|"cpu"|"name";
 export async function processes(offset:number,length:number,name?:string,sort:ProcessSort="pid",signal?:AbortSignal) {
-  const {stdout}=await promisify(execFile)(helper,["processes"],{env,windowsHide:true,timeout:10000,maxBuffer:4*1024*1024,signal});
+  const {stdout}=await execFileAsync(helper,["processes"],{env,windowsHide:true,timeout:10000,maxBuffer:4*1024*1024,signal});
   const all=JSON.parse(stdout) as {Id:number;ProcessName:string;WorkingSet64:number;CPU:number|null}[];
   const needle=name?.toLowerCase();
   const rows=needle?all.filter(p=>p.ProcessName.toLowerCase().includes(needle)):all;

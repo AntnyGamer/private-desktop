@@ -114,25 +114,25 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
   const totals={requested:0,returned:0,failed:0,automaticDiagnostics:0,savedCommandRuns:0,reviews:0,chatApproved:0,automaticDeletes:0,responseBytes:0,elapsedMs:0};
   const failureCounts:Record<string,number>={};
   // Bounded, short-lived recovery cache. Never persist arguments or image/binary payloads.
-  const results=new Map<string,{text:string;expires:number}>();
+  const results=new Map<string,{text:string;bytes:number;expires:number}>();
   let resultBytes=0;
   function pruneResults() {
-    for(const [id,item] of deliveries)if(item.expires<=Date.now())deliveries.delete(id);
-    for(const [id,result] of results) if(result.expires<=Date.now()) {
-      resultBytes-=Buffer.byteLength(result.text);results.delete(id);
+    const now=Date.now();
+    for(const [id,item] of deliveries)if(item.expires<=now)deliveries.delete(id);
+    for(const [id,result] of results) if(result.expires<=now) {
+      resultBytes-=result.bytes;results.delete(id);
     }
   }
   const cleanup=setInterval(pruneResults,30000);cleanup.unref();
-  function remember(id:string,text:string) {
+  function remember(id:string,text:string,bytes=Buffer.byteLength(text)) {
     pruneResults();
-    const bytes=Buffer.byteLength(text);
     if(bytes>512000||text.length>125000)return;
     while(results.size>=80 || resultBytes+bytes>8*1024*1024) {
       const oldest=results.keys().next().value;
       if(!oldest)break;
-      resultBytes-=Buffer.byteLength(results.get(oldest)!.text);results.delete(oldest);
+      resultBytes-=results.get(oldest)!.bytes;results.delete(oldest);
     }
-    results.set(id,{text,expires:Date.now()+30*60*1000});resultBytes+=bytes;
+    results.set(id,{text,bytes,expires:Date.now()+30*60*1000});resultBytes+=bytes;
   }
   const shutdown=new AbortController();
   let shutdownTimer:ReturnType<typeof setTimeout>|undefined;
@@ -200,11 +200,12 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           const deliver=(text:string,image?:ImageResult)=>{
             entry.status="returned";entry.stage="complete";entry.elapsedMs=elapsed();
             totals.returned++;totals.elapsedMs+=entry.elapsedMs;
-            const responseBytes=Buffer.byteLength(text)+(image?.data.length??0);
+            const textBytes=Buffer.byteLength(text);
+            const responseBytes=textBytes+(image?.data.length??0);
             totals.responseBytes+=responseBytes;
             const summary=activityResult(name,text)||activityRequest(name,args);
             event("returned","response_bytes="+responseBytes+(image?" | image=true":"")+(summary?" | activity="+summary:""));
-            if(!image && !name.startsWith("browser_") && !["read_binary","get_tool_result","list_remote_tool_calls","get_config","read_url"].includes(name))remember(entry.id,text);
+            if(!image && !name.startsWith("browser_") && !["read_binary","get_tool_result","list_remote_tool_calls","get_config","read_url"].includes(name))remember(entry.id,text,textBytes);
             if(entry.reviewed&&!results.has(entry.id)){
               pruneResults();
               if(deliveries.size>=16)deliveries.delete(deliveries.keys().next().value!);
@@ -703,15 +704,25 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("get_config","Read safe session identity, approval mode, and settings. Resource changes use set_config_value (approved); access changes are local. Restart to apply.",{},true,async()=>({version:pkg.version,mode:fullAccess?"unrestricted":trusted?"trusted":routine?"routine":"review",scope:fullAccess?"unrestricted: all local paths, shells, network URLs, and actions":"locally authorized folders; shells have user account access",started:new Date(started).toISOString(),writable:fullAccess||policy.writable,shells:fullAccess?["powershell","cmd","ssh"]:policy.shells,terminalPath:policy.terminalPath,sessionMinutes:policy.sessionMinutes,maxSessions:policy.maxSessions,outputKiB:policy.outputKiB,editMiB:policy.editMiB,reviewOutput:fullAccess?false:policy.reviewOutput,autoDeleteVerifiedFiles:fullAccess||policy.autoDeleteVerifiedFiles,autoPreviewAuthorizedFiles:fullAccess||policy.autoPreviewAuthorizedFiles,autoBrowserActions:fullAccess||policy.autoBrowserActions,autoGitHubWrites:fullAccess||policy.autoGitHubWrites,folders:authorizedFolders()}));
     tool("get_usage_stats","Session totals, review requests and approvals, response bytes, cache use and recent latency. No monthly quotas.",{},true,async()=>{
       pruneResults();
-      const times=activity.flatMap(x=>x.elapsedMs===undefined?[]:[x.elapsedMs]).sort((a,b)=>a-b);
+      const times:number[]=[];
+      let returned=0,failed=0,pending=0,sumMs=0;
+      for(const x of activity){
+        if(x.elapsedMs!==undefined){times.push(x.elapsedMs);sumMs+=x.elapsedMs;}
+        if(x.status==="returned")returned++;
+        else if(x.status==="refused_or_failed")failed++;
+        else if(x.status==="requested")pending++;
+      }
+      times.sort((a,b)=>a-b);
       const percentile=(p:number)=>times[Math.ceil(times.length*p)-1]??0;
+      let activeTerminals=0,activeSearches=0;
+      for(const s of sessions.entries.values())if(!s.done)activeTerminals++;
+      for(const s of searches.list())if(!s.done)activeSearches++;
       return {
         started:new Date(started).toISOString(),counts:{...counts},
         totals:{...totals,pending:totals.requested-totals.returned-totals.failed},
         failures:{...failureCounts},cache:{results:results.size,bytes:resultBytes},
-        active:{terminals:sessions.list().filter(s=>!s.done).length,searches:searches.list().filter(s=>!s.done).length},
-        recent:{returned:activity.filter(x=>x.status==="returned").length,failed:activity.filter(x=>x.status==="refused_or_failed").length,
-          pending:activity.filter(x=>x.status==="requested").length,averageMs:Math.round(times.reduce((a,b)=>a+b,0)/Math.max(1,times.length)),
+        active:{terminals:activeTerminals,searches:activeSearches},
+        recent:{returned,failed,pending,averageMs:Math.round(sumMs/Math.max(1,times.length)),
           p50Ms:percentile(0.5),p95Ms:percentile(0.95)}
       };
     });
