@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { base, env, reject, Refusal } from "./local.ts";
+import { ImageResult } from "./extras.ts";
+import { formatsPythonPath } from "./runtime-config.ts";
 export async function publicUrl(url:string,bytes:number,signal:AbortSignal,unrestricted=false) {
-  const python=join(base,".runtime","formats-env","Scripts","python.exe");
+  const python=formatsPythonPath(base);
   const timeout=AbortSignal.timeout(30000);
   return new Promise<unknown>((resolve,fail)=>{
     const child=spawn(python,["-I",join(base,"src","public-url.py")],{cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,timeout])});
@@ -16,7 +18,10 @@ export async function publicUrl(url:string,bytes:number,signal:AbortSignal,unres
       try{
         const result=JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if(code!==0||result.error)fail(new Refusal(typeof result?.error==="string"&&result.error.length<=200?result.error:"URL refused or unavailable."));
-        else resolve(result);
+        else if(result.isImage&&typeof result.image==="string"&&result.image.length<=120000){
+          const {image,mimeType="image/jpeg",...meta}=result;
+          resolve(new ImageResult(meta,image,mimeType));
+        }else resolve(result);
       }catch(e){fail(e);}
     });
     child.stdin.end(JSON.stringify({url,bytes,unrestricted}));

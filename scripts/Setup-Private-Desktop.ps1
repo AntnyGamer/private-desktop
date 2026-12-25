@@ -288,8 +288,12 @@ try {
     if (-not $reuse) {
         & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Check network access and close running tools, then rerun setup.' }
+        Optimize-NodeModules $installRoot
         [IO.File]::WriteAllText($marker,$fingerprint)
-    } else { Write-Host 'Reusing installed Node dependencies for this lockfile.' }
+    } else {
+        Optimize-NodeModules $installRoot
+        Write-Host 'Reusing installed Node dependencies for this lockfile.'
+    }
 
     & (Join-Path $installRoot 'scripts/Install-TunnelClient.ps1') -Repair:$Repair
     & (Join-Path $installRoot 'scripts/Install-Private-Desktop-Search.ps1') -Repair:$Repair
@@ -314,6 +318,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Python installer upgrade failed.' }
         & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
         if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
+        Optimize-FormatsVenv $installRoot
         [IO.File]::WriteAllText($reqsMarker,$reqsFingerprint)
     } else { Write-Host 'Reusing installed Python dependencies for this requirements file.' }
 

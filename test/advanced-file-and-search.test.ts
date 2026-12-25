@@ -61,7 +61,7 @@ test("failed exact edits suggest a near match but do not mutate files",async t=>
   const {dir,path}=await fixture(t);
   const source="const sampleValue = 42;\n";
   await change(path("a.ts"),"create",source);
-  await assert.rejects(()=>change(path("a.ts"),"edit","const sampleValue = 43;",undefined,"const samplValue = 42;"),/Possible near match at line 1/);
+  await assert.rejects(()=>change(path("a.ts"),"edit","const sampleValue = 43;",undefined,"const samplValue = 42;"),/Closest match \(\d+% similarity.*near line 1; diff:.*sampl\{--\}\{\+e\+\}Value/);
   assert.equal(await readFile(join(dir,"a.ts"),"utf8"),source);
 });
 test("working directory and explicit prompt wait retain owned process controls",async t=>{

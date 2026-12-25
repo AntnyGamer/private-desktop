@@ -1,5 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { copyFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, resolve, join } from "node:path";
 import { z } from "zod";
 
 export const policySchema = z.strictObject({
@@ -19,9 +19,23 @@ export const policySchema = z.strictObject({
   autoGitHubWrites:z.boolean().default(false),
   reviewOutput: z.boolean()
 });
-const protectedName = /^(?:.*(?:credentials?|passwords?|secrets?|private[_-]?key)|id_(?:rsa|dsa|ed25519|ecdsa)|oracle_a1|appdata$|windows$|programdata$|system volume information$|recovery$|users$|ntuser|authorized_keys|known_hosts)|\.(?:pem|key|ppk|p12|pfx|kdbx|jks|ovpn|rdp|lnk|url|cer|crt|dpapi)$/i;
+// Match genuine credential files/stores and OS system roots while allowing ordinary
+// source files such as password-reset.ts, secret-scan.test.ts, or credentials-guide.md.
+const protectedName = /^(?:(?:credentials|secrets|passwords)\.(?:json|ya?ml|toml|ini|xml|txt|cfg|conf|env)|client_secret[^\\/]*\.json|id_(?:rsa|dsa|ed25519|ecdsa)(?:_sk)?(?:\.pub)?|oracle_a1(?:\.pub)?|authorized_keys|known_hosts|ntuser|netrc|appdata$|windows$|programdata$|system volume information$|recovery$|users$)|\.(?:pem|key|ppk|p12|pfx|kdbx|jks|ovpn|rdp|lnk|url|cer|crt|dpapi)$/i;
 
 export const blocked = new RegExp("^(?:\\.)|" + protectedName.source, protectedName.flags);
+
+/** Back up an unreadable/corrupt settings.json without widening security defaults. */
+export function backupCorruptSettings(settingsPath: string): string | null {
+  try {
+    if (!existsSync(settingsPath)) return null;
+    const backup = join(dirname(settingsPath), `${basename(settingsPath)}.corrupt.${Date.now()}.${process.pid}.bak`);
+    copyFileSync(settingsPath, backup);
+    return backup;
+  } catch {
+    return null;
+  }
+}
 
 // Shared by the local server and the desktop settings interface. No writes or launches.
 export function validateSettings(base:string, input:unknown) {

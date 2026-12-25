@@ -395,8 +395,22 @@ function Get-SshAliases {
     } catch {}
     return $aliases.ToArray()
 }
+function Get-RuntimeNodeExe {
+    $preferred = Join-Path $root '.runtime\node-v26.15.1\node.exe'
+    if ([IO.File]::Exists($preferred)) { return $preferred }
+    $rt = Join-Path $root '.runtime'
+    if ([IO.Directory]::Exists($rt)) {
+        $cand = Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'node.exe' } |
+            Where-Object { [IO.File]::Exists($_) } |
+            Select-Object -First 1
+        if ($cand) { return $cand }
+    }
+    return $preferred
+}
 function Invoke-PeerCli([hashtable]$payload) {
-    $node = Join-Path $root '.runtime\node-v26.15.1\node.exe'
+    $node = Get-RuntimeNodeExe
     $cli = Join-Path $root 'src\peer-cli.ts'
     if (-not [IO.File]::Exists($node) -or -not [IO.File]::Exists($cli)) {
         Fail 'Peer tools are unavailable in this installation. Run Setup-Private-Desktop.cmd to repair.'
@@ -419,7 +433,7 @@ function Start-PeerSharing {
         $existing = Invoke-PeerCli @{op='sharing_status'}
         if ($existing.ok -and $existing.sharing.running) { return $existing.sharing }
     }
-    $node = Join-Path $root '.runtime\node-v26.15.1\node.exe'
+    $node = Get-RuntimeNodeExe
     $hostScript = Join-Path $root 'src\peer-host.ts'
     if (-not [IO.File]::Exists($node) -or -not [IO.File]::Exists($hostScript)) {
         Fail 'Peer launcher is missing. Run Setup-Private-Desktop.cmd to repair.'
@@ -517,10 +531,30 @@ try {
         $t = $null
         $preloadedTask = $null
         $hasPreloaded = $false
-        if ($action -notin @('status','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
+        if ($action -notin @('status','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay','exportReport')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
         switch ($action) {
             'discover' {}
             'status' {}
+            'exportReport' {
+                $node = Get-RuntimeNodeExe
+                if (-not [IO.File]::Exists($node)) {
+                    $sysNode = Get-Command node -ErrorAction SilentlyContinue
+                    if ($sysNode) { $node = $sysNode.Source }
+                }
+                if (-not $node -or -not [IO.File]::Exists($node)) { Fail 'Node.js runtime unavailable for diagnostic export.' }
+                $startTs = Join-Path $root 'src\start.ts'
+                Push-Location -LiteralPath $root
+                try {
+                    $out = & $node $startTs '--report' 2>$null
+                    if ($LASTEXITCODE -ne 0) { Fail 'Could not generate diagnostic report.' }
+                    $text = ($out | Out-String).Trim()
+                    if ($text -match '([A-Za-z]:\\[^\r\n]+private-desktop-report-[^\r\n]+\.zip)') {
+                        $result = @{reportPath=$Matches[1]}
+                    } else {
+                        Fail 'Diagnostic report did not return an archive path.'
+                    }
+                } finally { Pop-Location }
+            }
             'dismissUpdateNotice' {
                 $le = Join-Path $runtime 'update-last-error.txt'
                 if ([IO.File]::Exists($le) -and -not (([IO.File]::GetAttributes($le) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -603,7 +637,7 @@ try {
                     $prevList = try { @(($raw.TrimStart([char]0xFEFF) | ConvertFrom-Json)) } catch { @() }
                     $candidate = ConvertTo-Json -InputObject @($request.devices) -Depth 6 -Compress
                     $validator = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.validator))
-                    $node = Join-Path $root '.runtime\node-v26.15.1\node.exe'
+                    $node = Get-RuntimeNodeExe
                     Push-Location -LiteralPath $root
                     try {
                         $code = $validator + [Environment]::NewLine + "import {readFileSync as readInput} from 'node:fs'; console.log(JSON.stringify(parsePeers(JSON.parse(readInput(0,'utf8')))));"
@@ -698,7 +732,7 @@ try {
                     if ([IO.File]::ReadAllText($settingsPath) -cne [string]$request.original) { Fail 'Settings changed since they were loaded. Reload before saving.' }
                     $candidate = $request.settings | ConvertTo-Json -Depth 16 -Compress
                     $validator = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.validator))
-                    $node = Join-Path $root '.runtime\node-v26.15.1\node.exe'
+                    $node = Get-RuntimeNodeExe
                     Push-Location -LiteralPath $root
                     try {
                         $candidate | & $node --input-type=module-typescript --eval ($validator + [Environment]::NewLine + "import {readFileSync as readInput} from 'node:fs'; validateSettings(process.cwd(),JSON.parse(readInput(0,'utf8')));") 2>$null | Out-Null

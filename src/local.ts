@@ -1,11 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
+import { lstat, rename } from "node:fs/promises";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { blocked, validateSettings } from "./settings-policy.ts";
+import { backupCorruptSettings, blocked, validateSettings } from "./settings-policy.ts";
 import { buildRestrictedPath, buildTerminalEnv, getBaseSystemEnv } from "./env.ts";
+import { helperExePath, ripgrepDirPath } from "./runtime-config.ts";
 
 const unrestrictedContext = new AsyncLocalStorage<boolean>();
 export function isUnrestricted(): boolean {
@@ -16,9 +18,18 @@ export function runWithUnrestricted<T>(enabled: boolean, fn: () => T): T {
 }
 
 export const base = fileURLToPath(new URL("../", import.meta.url));
-export const helper = join(base, ".runtime", "PrivatePC-v2.exe");
-export const bundledRipgrepDir = join(base, ".runtime", "ripgrep-16.0.0", "ripgrep-16.0.0-x86_64-pc-windows-msvc");
-const {policy,root,roots}=validateSettings(base,JSON.parse(readFileSync(join(base,"settings.json"),"utf8")));
+export const helper = helperExePath(base);
+export const bundledRipgrepDir = ripgrepDirPath(base);
+const settingsFilePath = join(base, "settings.json");
+let parsedSettings: unknown;
+try {
+  parsedSettings = JSON.parse(readFileSync(settingsFilePath, "utf8").replace(/^\uFEFF/, ""));
+} catch (error) {
+  const backup = backupCorruptSettings(settingsFilePath);
+  const note = backup ? ` Corrupt settings backed up to ${backup}.` : "";
+  throw new Error(`Could not parse settings.json.${note} ${error instanceof Error ? error.message : ""}`.trim());
+}
+const {policy,root,roots}=validateSettings(base,parsedSettings);
 export {policy,root};
 const app=resolve(base).toLowerCase();
 const baseEnv = getBaseSystemEnv();
@@ -46,13 +57,54 @@ export class ApprovalFailure extends Refusal {
   readonly reason:"expired"|"declined"|"cancelled";
   constructor(reason:ApprovalFailure["reason"],message:string){super(message);this.reason=reason;}
 }
+const nonSecretCodeTokens = new Set([
+  "string", "number", "boolean", "null", "undefined", "unknown", "any", "void", "never", "object",
+  "true", "false", "this", "self", "none", "optional", "required", "readonly", "const", "let", "var",
+  "await", "async", "new", "return", "typeof", "yield",
+  "redacted", "[redacted]"
+]);
+const redactTrigger = /[:=]|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza|Bearer\s|Basic\s|BEGIN /i;
 export function redact(value: string) {
-  if (isUnrestricted()) return value;
+  if (isUnrestricted() || !redactTrigger.test(value)) return value;
   return value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi,"[private key removed]")
-    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]{10,}/g,"[redacted]")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza)[A-Za-z0-9_-]{10,}/g,"[redacted]")
     .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi,"$1[redacted]")
     .replace(/(\b(?:set-)?cookie["']?\s*:\s*)[^\r\n]+/gi,"$1[redacted]")
-    .replace(/((?:authorization|api[_-]?key|token|password|passwd|secret|cookie)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi,"$1[redacted]");
+    .replace(/((?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|password|passwd|secret)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;}"'()[\]{}]+))/gi,
+      (full, prefix: string, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, source: string) => {
+        const raw = dq ?? sq ?? bare ?? "";
+        if (!raw) return full;
+        // Preserve ordinary source-code type annotations, keywords, member lookups, and calls.
+        if (bare !== undefined) {
+          const lower = bare.toLowerCase();
+          if (nonSecretCodeTokens.has(lower)) return full;
+          if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && source[offset + full.length] === "(") return full;
+          if (/^(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && !/^[A-Za-z0-9_-]{20,}$/.test(bare)) return full;
+          if (/^(?:process\.env|import\.meta|z\.|this\.|args\.|req\.|ctx\.|env\.|options\.|config\.|policy\.)/i.test(bare)) return full;
+          if (lower === "password" || lower === "token" || lower === "secret") return full;
+          if (bare.length < 6 && !/password|passwd/i.test(prefix)) return full;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(bare) && bare.length < 16 && !/\d/.test(bare) && prefix.includes(":") && !/password|passwd/i.test(prefix)) return full;
+        }
+        if ((dq !== undefined || sq !== undefined) && raw.length < 6 && !/password|passwd/i.test(prefix)) return full;
+        return prefix + "[redacted]";
+      });
+}
+const windowsTransientRenameErrors = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** Rename with bounded backoff for transient Windows AV/indexer locks; never retries dirs or read-only files. */
+export async function renameWithRetry(from: string, to: string, budgetMs = 4000): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error: any) {
+      const code = error?.code ?? "";
+      if (process.platform !== "win32" || !windowsTransientRenameErrors.has(code) || Date.now() >= deadline) throw error;
+      const blockedTarget = await lstat(to).then(st => st.isDirectory() || (st.mode & 0o200) === 0, () => false);
+      if (blockedTarget) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.min(15 * attempt, 100)));
+    }
+  }
 }
 const options = { windowsHide: true, env, cwd: resolve(base) };
 type GuardWorker = {
@@ -108,7 +160,8 @@ async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal
   const timer = setTimeout(() => { timedOut = true; cancel(); }, timeoutMs);
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    worker.child.stdin.write(line + "\n");
+    try { worker.child.stdin.write(line + "\n"); }
+    catch { destroyGuard(worker); throw new Refusal("Directory helper stopped. Check the installation and retry."); }
     const reply = await worker.lines.next();
     signal?.throwIfAborted();
     if (reply.done) {
@@ -232,7 +285,7 @@ export function authorizedFolders(){
 const ordinaryDotFiles=new Set([
   ".babelrc",".babelrc.cjs",".babelrc.js",".babelrc.json",".babelrc.mjs",".bazelrc",".bazelversion",".biome.json",".browserslistrc",".buckconfig",".cfignore",".clang-format",".clang-tidy",".clippy.toml",
   ".commitlintrc.cjs",".commitlintrc.json",".commitlintrc.mjs",".commitlintrc.yml",
-  ".coveragerc",".cspell.json",".cursorignore",".dockerfile",".dockerignore",".editorconfig",".eslintcache",
+  ".coveragerc",".cspell.json",".cursorignore",".dockerfile",".dockerignore",".editorconfig",".env.dist",".env.example",".env.sample",".env.template",".eslintcache",
   ".eslintignore",".eslintrc",".eslintrc.cjs",".eslintrc.js",".eslintrc.json",".eslintrc.mjs",".eslintrc.yaml",".eslintrc.yml",".flake8",".flowconfig",".gcloudignore",
   ".gem-version",".git-blame-ignore-revs",".gitattributes",".gitignore",".gitkeep",".gitlab-ci.yml",".gitmessage",
   ".gitmodules",".go-version",".golangci.yaml",".golangci.yml",".helmignore",".ignore",".java-version",".keep",".ktlint",".lintstagedrc",".lintstagedrc.cjs",".lintstagedrc.json",".lintstagedrc.mjs",".lintstagedrc.yml",".luacheckrc",
@@ -250,6 +303,7 @@ const ordinaryProjectDirectories=new Set([
   ".parcel-cache",".pytest_cache",".ruff_cache",".settings",".storybook",".svelte-kit",".turbo",
   ".vite",".vscode",".well-known",".woodpecker",".zed"
 ]);
+export const ordinaryDotFile=(name:string)=>ordinaryDotFiles.has(name.toLowerCase());
 export const ordinaryHiddenDirectory=(name:string)=>ordinaryProjectDirectories.has(name.toLowerCase());
 function validComponent(part:string){
   return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&

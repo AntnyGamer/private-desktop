@@ -427,8 +427,12 @@ function Invoke-ConditionalBuildAndDeps {
             Write-Host 'Updating Node dependencies (package-lock.json changed)...'
             & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
             if ($LASTEXITCODE -ne 0) { throw 'Node dependency update failed.' }
+            Optimize-NodeModules $installRoot
             [IO.File]::WriteAllText($marker, $lockHash)
-        } else { Write-Host 'Node dependencies unchanged; skipping reinstall.' }
+        } else {
+            Optimize-NodeModules $installRoot
+            Write-Host 'Node dependencies unchanged; skipping reinstall.'
+        }
 
         & (Join-Path $installRoot 'scripts\Install-TunnelClient.ps1')
         & (Join-Path $installRoot 'scripts\Install-Private-Desktop-Search.ps1')
@@ -452,6 +456,7 @@ function Invoke-ConditionalBuildAndDeps {
                 if ($LASTEXITCODE -ne 0) { throw 'Python pip upgrade failed.' }
                 & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
                 if ($LASTEXITCODE -ne 0) { throw 'Python dependency update failed.' }
+                Optimize-FormatsVenv $installRoot
                 [IO.File]::WriteAllText($reqsMarker, $reqsFingerprint)
             } else { Write-Host 'Python dependencies unchanged; skipping reinstall.' }
         }

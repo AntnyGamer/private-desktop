@@ -66,11 +66,13 @@ export interface DirectPairingStatus {
 export class DirectPeerError extends Error {
   readonly code: string;
   readonly fatal: boolean; // Do not try alternate endpoints on auth/pin/protocol errors.
+  readonly preSend: boolean; // Safe to fail over on non-status RPCs because no HTTP request bytes were sent.
   readonly status?: number;
-  constructor(code: string, message: string, fatal = false, status?: number) {
+  constructor(code: string, message: string, fatal = false, status?: number, preSend = false) {
     super(message);
     this.code = code;
     this.fatal = fatal;
+    this.preSend = preSend;
     this.status = status;
   }
 }
@@ -204,6 +206,15 @@ export function detectPeerHosts(preferLoopback = false): string[] {
         if (base >= 90) continue;
         const rank = isVpn ? Math.min(base, 2) : isVirtual ? base + 10 : base;
         candidates.push({ host: info.address, rank });
+      } else if (info.family === "IPv6" && isIPv6(info.address)) {
+        const addr = info.address.toLowerCase();
+        // Include Tailscale/ULA (fd7a:115c:a1e0:: or fc00::/7) and global unicast (2000::/3), skip link-local/loopback.
+        const isUla = addr.startsWith("fc") || addr.startsWith("fd");
+        const isGlobal = /^[23][0-9a-f]{3}:/.test(addr);
+        if (isUla || isGlobal) {
+          const rank = isVpn ? 5 : isVirtual ? 18 : isUla ? 6 : 8;
+          candidates.push({ host: info.address, rank });
+        }
       }
     }
   }
@@ -297,6 +308,7 @@ export function pinnedPost(
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let requestSent = false;
     let activeReq: ReturnType<typeof httpRequest> | undefined;
     let tlsSocket: ReturnType<typeof tlsConnect> | undefined;
     const finishErr = (err: DirectPeerError) => {
@@ -319,7 +331,9 @@ export function pinnedPost(
       finishErr(new DirectPeerError(
         isTimeout ? "timeout" : "aborted",
         isTimeout ? "Connection timed out." : "Connection cancelled.",
-        false
+        false,
+        undefined,
+        !requestSent && isTimeout
       ));
     };
     if (combined.aborted) { onAbort(); return; }
@@ -327,14 +341,15 @@ export function pinnedPost(
 
     const onSocketError = (err: NodeJS.ErrnoException) => {
       const code = err?.code ?? "";
+      const canRetry = !requestSent;
       if (code === "ECONNREFUSED") {
-        finishErr(new DirectPeerError("refused", "Connection refused at " + endpoint + ".", false));
+        finishErr(new DirectPeerError("refused", "Connection refused at " + endpoint + ".", false, undefined, canRetry));
       } else if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
-        finishErr(new DirectPeerError("dns", "Could not resolve host '" + host + "'.", false));
+        finishErr(new DirectPeerError("dns", "Could not resolve host '" + host + "'.", false, undefined, canRetry));
       } else if (code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "ETIMEDOUT") {
-        finishErr(new DirectPeerError("unreachable", "Could not reach " + endpoint + ".", false));
+        finishErr(new DirectPeerError("unreachable", "Could not reach " + endpoint + ".", false, undefined, canRetry));
       } else {
-        finishErr(new DirectPeerError("connect_error", "Could not connect to " + endpoint + (code ? " (" + code + ")" : "") + ".", false));
+        finishErr(new DirectPeerError("connect_error", "Could not connect to " + endpoint + (code ? " (" + code + ")" : "") + ".", false, undefined, canRetry));
       }
     };
 
@@ -389,6 +404,7 @@ export function pinnedPost(
       });
       activeReq = req;
       req.on("error", onSocketError);
+      requestSent = true;
       req.on("response", (res: IncomingMessage) => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -491,6 +507,7 @@ export async function pairDirectPeer(
   throw lastError ?? new DirectPeerError("unreachable", classifyDirectError(code.n, endpoints, new DirectPeerError("unreachable", "", false)), false);
 }
 
+const preferredEndpointByPin = new Map<string, string>();
 export async function exchangeDirectPeer(
   peer: { name: string; endpoints: string[]; certPin: string },
   token: string,
@@ -499,8 +516,13 @@ export async function exchangeDirectPeer(
 ): Promise<string> {
   const status = "status" in request;
   const perHostTimeout = status ? 4000 : 92_000;
+  const preferred = preferredEndpointByPin.get(peer.certPin);
+  const endpoints = preferred && peer.endpoints.includes(preferred)
+    ? [preferred, ...peer.endpoints.filter(e => e !== preferred)]
+    : peer.endpoints;
   let lastError: DirectPeerError | undefined;
-  for (const endpoint of peer.endpoints) {
+  for (let i = 0; i < endpoints.length; i++) {
+    const endpoint = endpoints[i]!;
     signal.throwIfAborted();
     try {
       const resp = await pinnedPost(
@@ -510,19 +532,22 @@ export async function exchangeDirectPeer(
         request,
         { Authorization: "Bearer " + token },
         signal,
-        perHostTimeout,
+        status ? perHostTimeout : (i < endpoints.length - 1 ? 6000 : perHostTimeout),
         PEER_MAX_RESPONSE_BYTES
       );
       if (resp.status === 401 || resp.status === 403) {
         throw new DirectPeerError("peer_auth_failed", "This PC is no longer paired with " + peer.name + ". Click New code on " + peer.name + " and pair again.", true, resp.status);
       }
       if (resp.status === 200 || (resp.status >= 400 && resp.body.trim().startsWith("{"))) {
+        preferredEndpointByPin.set(peer.certPin, endpoint);
         return resp.body;
       }
       throw new DirectPeerError("peer_http_error", peer.name + " returned HTTP " + resp.status + ".", true, resp.status);
     } catch (err) {
       if (err instanceof DirectPeerError) {
-        if (err.fatal || !status) throw err;
+        // Safe to fail over on preSend failures even for mutating RPCs because
+        // no HTTP bytes were written before TCP/TLS connect failed.
+        if (err.fatal || (!status && !err.preSend)) throw err;
         lastError = err;
         continue;
       }
@@ -592,6 +617,13 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
   const controlSecret = randomBytes(32).toString("base64url");
   const controlSecretHash = sha256Base64Url(controlSecret);
   let controllers = await options.loadControllers();
+  let controllerWrites: Promise<void> = Promise.resolve();
+  const persistControllers = () => {
+    const snapshot = controllers.map(c => ({ ...c }));
+    const next = controllerWrites.then(() => options.saveControllers(snapshot));
+    controllerWrites = next.catch(() => {});
+    return next;
+  };
   let lastTouchWrite = 0;
   let activeRequests = 0;
   let stopped = false;
@@ -675,7 +707,7 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         } else if (typeof body?.controllerId === "string") {
           controllers = controllers.filter(c => c.id !== body.controllerId);
         }
-        await options.saveControllers(controllers);
+        await persistControllers();
         sendJson(res, 200, getStatus());
         return;
       }
@@ -724,7 +756,7 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         pairedAt: new Date().toISOString()
       };
       controllers = [...controllers.slice(-31), record];
-      await options.saveControllers(controllers);
+      await persistControllers();
       sendJson(res, 200, {
         version: options.version,
         name: options.deviceName,
@@ -754,7 +786,7 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
       if (now - lastTouchWrite > 60_000) {
         lastTouchWrite = now;
         matched.lastSeenAt = new Date(now).toISOString();
-        void options.saveControllers(controllers).catch(() => {});
+        void persistControllers().catch(() => {});
       }
       const raw = await readBody(req, PEER_MAX_REQUEST_BYTES);
       let rpcReq;

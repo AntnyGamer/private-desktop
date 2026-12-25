@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { isDirectPeer, parsePeers, parseSshTarget, type Peer, type SshPeer } from "./peer-policy.ts";
 import { classifyDirectError, exchangeDirectPeer } from "./peer-direct.ts";
-import { base, env, helper, reject, redact } from "./local.ts";
+import { base, env, helper, reject, redact, renameWithRetry } from "./local.ts";
 import { resolveOpenSsh } from "./env.ts";
 import { ImageResult } from "./extras.ts";
+import { REQUIRED_NODE_DIR } from "./runtime-config.ts";
 
 export const peersPath = join(base, "peers.json");
 export const peerAuthDir = join(base, ".runtime", "peer-auth");
@@ -26,7 +27,7 @@ function CheckInstall($p){
   if(-not [IO.File]::Exists([IO.Path]::Combine($p,'package.json'))){return $null}
   $pkg=([IO.File]::ReadAllText([IO.Path]::Combine($p,'package.json'))|ConvertFrom-Json)
   if($pkg.name -ne 'private-desktop'){return $null}
-  $node=[IO.Path]::Combine($p,'.runtime\\node-v26.15.1\\node.exe')
+  $node=[IO.Path]::Combine($p,'.runtime\\${REQUIRED_NODE_DIR}\\node.exe')
   if(-not [IO.File]::Exists($node)){
     $rt=[IO.Path]::Combine($p,'.runtime')
     if([IO.Directory]::Exists($rt)){
@@ -114,13 +115,8 @@ export async function atomicWriteText(targetPath: string, content: string): Prom
     } catch (e: any) {
       if (e?.code !== "ENOENT") throw e;
     }
-    for (let attempt = 1; attempt <= 4; attempt++) {
-      try { await rename(temp, targetPath); return; }
-      catch (e: any) {
-        if (attempt === 4 || (e?.code !== "EPERM" && e?.code !== "EBUSY" && e?.code !== "EACCES")) throw e;
-        await new Promise(r => setTimeout(r, 75 * attempt));
-      }
-    }
+    await renameWithRetry(temp, targetPath);
+    return;
   } finally {
     await unlink(temp).catch(() => {});
   }
@@ -402,7 +398,7 @@ export async function probeSshPeer(
   const parsed = parseSshTarget(hostSpec);
   const cleanedInstall = installOverride?.trim().replaceAll("\\", "/").replace(/\/+$/, "") || "";
   let install = cleanedInstall;
-  let nodePath = install ? install + "/.runtime/node-v26.15.1/node.exe" : "";
+  let nodePath = install ? install + "/.runtime/" + REQUIRED_NODE_DIR + "/node.exe" : "";
   let remoteHostName: string | undefined;
   let version: string | undefined;
 
@@ -469,7 +465,7 @@ async function exchangeSsh(peer: SshPeer, request: object, signal: AbortSignal, 
   const parsed = parseSshTarget(peer.host);
   const cacheKey = parsed.displayHost.toLowerCase();
   let install = peer.install;
-  let nodePath = install ? install + "/.runtime/node-v26.15.1/node.exe" : "";
+  let nodePath = install ? install + "/.runtime/" + REQUIRED_NODE_DIR + "/node.exe" : "";
 
   if (!install) {
     const detected = await detectRemoteInstall(peer.host, signal);
@@ -580,11 +576,16 @@ export class PeerReview {
   }
 }
 
+const peerCapabilityCache = new Map<string, { fingerprint: string; tools: string[]; at: number }>();
+const PEER_CAP_CACHE_TTL_MS = 5 * 60 * 1000;
+
 export async function peerRequest(device: string, request: object, signal: AbortSignal, approved: Peer) {
+  const peerFingerprint = JSON.stringify(approved);
   if ("status" in request) {
     const started = performance.now();
     const result = await exchange(device, request, signal, approved);
     if (!Array.isArray(result.tools) || !result.tools.every((v: unknown) => typeof v === "string")) reject("Invalid device status response.");
+    peerCapabilityCache.set(device, { fingerprint: peerFingerprint, tools: result.tools, at: Date.now() });
     return {
       device,
       name: approved.name,
@@ -596,9 +597,21 @@ export async function peerRequest(device: string, request: object, signal: Abort
     };
   }
   // Do not send an action to an older host that might open a Windows dialog.
-  const inventory = await exchange(device, { status: true }, signal, approved);
-  if (!inventory.tools?.includes("review_device_call")) reject("Update the peer to support ChatGPT review before sending actions.");
-  const result = await exchange(device, request, signal, approved);
+  // Cache verified peer capabilities briefly to avoid doubling round-trips.
+  const cached = peerCapabilityCache.get(device);
+  if (!cached || cached.fingerprint !== peerFingerprint || Date.now() - cached.at > PEER_CAP_CACHE_TTL_MS) {
+    const inventory = await exchange(device, { status: true }, signal, approved);
+    if (!Array.isArray(inventory.tools) || !inventory.tools.includes("review_device_call"))
+      reject("Update the peer to support ChatGPT review before sending actions.");
+    peerCapabilityCache.set(device, { fingerprint: peerFingerprint, tools: inventory.tools, at: Date.now() });
+  }
+  let result: any;
+  try {
+    result = await exchange(device, request, signal, approved);
+  } catch (err) {
+    peerCapabilityCache.delete(device);
+    throw err;
+  }
   if (result.structuredContent?.status === "review_required") {
     const id = result.structuredContent.callId;
     const rendered = await exchange(device, { tool: "review_device_call", args: { id } }, signal, approved);

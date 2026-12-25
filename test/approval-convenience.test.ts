@@ -25,8 +25,9 @@ test("output approvals are reused only for the matching consent scope",()=>{
   assert.equal(needsOutputReview({...base,name:"read_url",publicFetchCombined:true}),false);
   assert.equal(needsOutputReview({...base,name:"read_url",reviewOutput:false}),true);
   assert.equal(needsOutputReview({...base,name:"read_binary",outputGrant:true,external:false,trusted:true}),true);
-  assert.equal(needsOutputReview({...base,name:"read_image",external:false,image:true,screenshotGrant:true}),true);
-  assert.equal(needsOutputReview({...base,name:"render_pdf_page",external:false,image:true,screenshotGrant:true}),true);
+  assert.equal(needsOutputReview({...base,name:"read_file",external:false,image:true,screenshotGrant:true}),true);
+  assert.equal(needsOutputReview({...base,name:"read_file",external:false,image:true,previewGrant:true}),false);
+  assert.equal(needsOutputReview({...base,name:"device_call",peerApproved:true}),false);
   assert.equal(needsOutputReview({...base,name:"browser_screenshot",external:false,image:true}),true);
   assert.equal(needsOutputReview({...base,name:"browser_screenshot",external:false,image:true,screenshotGrant:true}),false);
   for(const name of ["browser_open","browser_click","browser_fill","delete_file","write_binary","kill_process","set_config_value","shutdown"])

@@ -127,7 +127,8 @@ try {
   try {
     const unrestricted = process.env.PRIVATE_PC_UNATTENDED !== "1" && process.env.PRIVATE_PC_GRANT === "unrestricted";
     const trusted = !unrestricted && process.env.PRIVATE_PC_UNATTENDED !== "1" && process.env.PRIVATE_PC_GRANT === "trusted";
-    const grantMode = unrestricted ? "unrestricted" : trusted ? "trusted" : "review";
+    const routine = !unrestricted && !trusted && process.env.PRIVATE_PC_GRANT === "routine";
+    const grantMode = unrestricted ? "unrestricted" : trusted ? "trusted" : routine ? "routine" : "review";
     bridge = await startBridge(
       event => console.log(new Date().toISOString(), event),
       grantMode,

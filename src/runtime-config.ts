@@ -1,0 +1,35 @@
+// Single source of truth for pinned private runtime directories and integrity helpers.
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
+export const REQUIRED_NODE_DIR = "node-v26.15.1";
+export const REQUIRED_TUNNEL_DIR = "tunnel-0.0.23";
+export const REQUIRED_RIPGREP_DIR = "ripgrep-16.0.0";
+export const REQUIRED_HELPER_EXE = "PrivatePC-v2.exe";
+
+export const helperExePath = (baseDir: string) => join(baseDir, ".runtime", REQUIRED_HELPER_EXE);
+export const formatsPythonPath = (baseDir: string) => join(baseDir, ".runtime", "formats-env", "Scripts", "python.exe");
+export const tunnelExePath = (baseDir: string) => join(baseDir, ".runtime", REQUIRED_TUNNEL_DIR, "tunnel-client.exe");
+export const ripgrepDirPath = (baseDir: string) => join(baseDir, ".runtime", REQUIRED_RIPGREP_DIR, REQUIRED_RIPGREP_DIR + "-x86_64-pc-windows-msvc");
+export const ripgrepExePath = (baseDir: string) => join(ripgrepDirPath(baseDir), "rg.exe");
+export const sha256Hex = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+
+export function resolveRuntimeNodeRelative(baseDir: string): string | null {
+  const preferred = join(baseDir, ".runtime", REQUIRED_NODE_DIR, "node.exe");
+  if (existsSync(preferred)) return ".runtime/" + REQUIRED_NODE_DIR + "/node.exe";
+  const runtimeDir = join(baseDir, ".runtime");
+  try {
+    const candidates = readdirSync(runtimeDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && /^node-v\d+\.\d+\.\d+$/.test(d.name))
+      .map(d => d.name)
+      .sort()
+      .reverse();
+    for (const name of candidates) {
+      if (existsSync(join(runtimeDir, name, "node.exe"))) {
+        return ".runtime/" + name + "/node.exe";
+      }
+    }
+  } catch {}
+  return null;
+}

@@ -388,6 +388,20 @@ class Helper {
             return 4;
         }
     }
+    static string ResolveNodeExe() {
+        string runtimeDir = AppDomain.CurrentDomain.BaseDirectory;
+        string preferred = Path.Combine(runtimeDir, "node-v26.15.1", "node.exe");
+        if (File.Exists(preferred)) return preferred;
+        try {
+            var dirs = Directory.GetDirectories(runtimeDir, "node-v*");
+            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+            for (int i = dirs.Length - 1; i >= 0; i--) {
+                string candidate = Path.Combine(dirs[i], "node.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+        } catch {}
+        return preferred;
+    }
     static int Main(string[] args) {
         try {
             if (args.Length == 0) return 2;
@@ -398,8 +412,8 @@ class Helper {
             if (args[0] == "protect") return Protect(true);
             if (args[0] == "unprotect") return Protect(false);
             if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
-            if (args[0] == "peer") return Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "node-v26.15.1", "node.exe"), "src/peer-host.ts", args);
-            if (args[0] == "host") return Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "node-v26.15.1", "node.exe"), "src/start.ts --desktop", args);
+            if (args[0] == "peer") return Run(ResolveNodeExe(), "src/peer-host.ts", args);
+            if (args[0] == "host") return Run(ResolveNodeExe(), "src/start.ts --desktop", args);
             if (args[0] == "guarded-session" && args.Length == 4) return Run(args[1], args[2], null, args[3]);
         } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
         return 2;

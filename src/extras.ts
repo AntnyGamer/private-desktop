@@ -1,17 +1,18 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {EventEmitter,once} from "node:events";
 import { promisify } from "node:util";
-import { readFile, writeFile, rename, unlink, lstat, statfs } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
-import { join, extname } from "node:path";
+import { readFile, writeFile, rename, unlink, lstat, statfs, readdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join, extname, dirname, relative, isAbsolute } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, Refusal, isUnrestricted } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
-import { binary, putBinary, scanMatches, type ScanStats } from "./files.ts";
+import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
+import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
 
 const cap=policy.editMiB*1024*1024;
-const maxResponseBytes=Math.ceil(cap*4/3)+512000;
-const python=join(base,".runtime","formats-env","Scripts","python.exe");
+const maxResponseBytes=Math.ceil(Math.max(cap,128*1024*1024)*4/3)+512000;
+const python=formatsPythonPath(base);
 const formatWorkerScript=join(base,"src","formats.py");
 const maxIdleFormatWorkers=2;
 const formatIdleMs=300_000;
@@ -142,7 +143,8 @@ async function runFormatWorker(payload:object,signal:AbortSignal){
       if(combined.aborted){onAbort();return;}
       if(!worker.child.stdin.writable){destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Could not start the document worker.")));return;}
       worker.calls++;
-      worker.child.stdin.write(encoded+"\n");
+      try{worker.child.stdin.write(encoded+"\n");}
+      catch{destroyFormatWorker(worker);done(()=>rejectPromise(new Refusal("Could not communicate with the document worker.")));}
     });
     return value;
   }catch(e){
@@ -154,10 +156,10 @@ async function runFormatWorker(payload:object,signal:AbortSignal){
     releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted||formatPoolGen!==gen);
   }
 }
-export async function downscaleImage(buffer:Buffer,signal:AbortSignal,maxDimension=1200){
-  const result=await runFormatWorker({format:"image",op:"preview",data:buffer.toString("base64"),preview_format:"jpeg",max_dimension:maxDimension},signal);
+export async function downscaleImage(buffer:Buffer,signal:AbortSignal,maxDimension=1200,previewFormat:"jpeg"|"png"="jpeg"){
+  const result=await runFormatWorker({format:"image",op:"preview",data:buffer.toString("base64"),preview_format:previewFormat,max_dimension:maxDimension},signal);
   if(typeof result?.image!=="string"||result.image.length>120000)reject("Browser screenshot exceeds preview limit.");
-  return result as {image:string;width:number;height:number;previewWidth:number;previewHeight:number};
+  return result as {image:string;width:number;height:number;previewWidth:number;previewHeight:number;mimeType?:"image/jpeg"|"image/png"};
 }
 export class ImageResult {
   readonly metadata:object;
@@ -167,7 +169,7 @@ export class ImageResult {
 }
 export async function formatOp(path:string,format:string,op:string,args:object,signal:AbortSignal,expected?:string,outputPath?:string) {
   const ext=extname(path).toLowerCase();
-  if(format==="image"?![".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff",".ico",".avif"].includes(ext):ext!=="."+format)
+  if(format==="image"?!imageExtensions.has(ext):ext!=="."+format)
     reject("File extension does not match format.");
   if(outputPath && (format!=="pdf" || op!=="edit" || extname(outputPath).toLowerCase()!==".pdf"))
     reject("A separate output path must be a new PDF for an edit.");
@@ -177,7 +179,7 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
     const readCap=(format==="pdf"&&(op==="read"||op==="render")||format==="image")?Math.max(cap,32*1024*1024):cap;
     const {b}=await binary(path,0,readCap,true,signal);
     data=b.toString("base64");
-    sha=createHash("sha256").update(b).digest("hex");
+    sha=sha256Hex(b);
     if(expected && expected!==sha) reject("File changed.");
   }
   const result=await runFormatWorker({...args,format,op,data},signal);
@@ -195,27 +197,56 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
   return {path,sha256:sha,...result};
 }
 
+export async function formatInfo(path:string,signal:AbortSignal){
+  const ext=extname(path).toLowerCase();
+  if(documentExtensions.has(ext)){
+    const readCap=ext===".pdf"?Math.max(cap,32*1024*1024):cap;
+    const {b}=await binary(path,0,readCap,true,signal);
+    return runFormatWorker({format:ext.slice(1),op:"info",data:b.toString("base64")},signal);
+  }
+  return undefined;
+}
+async function searchOfficeBytes(name:string,data:Buffer,ext:string,queries:string[],options:{caseSensitive?:boolean;regex?:boolean},signal:AbortSignal){
+  const fmt=ext.startsWith(".")?ext.slice(1).toLowerCase():ext.toLowerCase();
+  if(!["xlsx","xlsm","xls","docx"].includes(fmt))return [];
+  const res=await runFormatWorker({format:fmt,op:"search",data:data.toString("base64"),queries,case_sensitive:!!options.caseSensitive,regex:!!options.regex,max_results:50},signal);
+  const matches=Array.isArray(res?.matches)?res.matches:[];
+  return matches.map((m:Record<string,unknown>)=>({path:name,...m,officeFormat:fmt}));
+}
 export async function pdfSource(path:string,expected:string,remaining:number,signal:AbortSignal){
   if(extname(path).toLowerCase()!==".pdf")reject("Inserted source must be a PDF.");
   if(remaining<=0)reject("Combined source PDF size exceeds the limit.");
   signal.throwIfAborted();
   const {b}=await binary(path,0,remaining,true,signal);
-  if(createHash("sha256").update(b).digest("hex")!==expected)reject("Inserted source PDF changed.");
+  if(sha256Hex(b)!==expected)reject("Inserted source PDF changed.");
   signal.throwIfAborted();
   return b;
 }
 
-type Search={id:string;resultLimit:number;controller:AbortController;rows:object[];costs:number[];size:number;done:boolean;truncated:boolean;error?:string;created:number;first?:number;finished?:number;stats:ScanStats;changed:EventEmitter};
+type Search={id:string;resultLimit:number;controller:AbortController;rows:object[];costs:number[];size:number;done:boolean;truncated:boolean;error?:string;created:number;first?:number;finished?:number;stats:ScanStats;changed:EventEmitter;pruneTimer?:ReturnType<typeof setTimeout>;notifyTimer?:ReturnType<typeof setImmediate>};
 function searchTiming(s:Search){
   return {elapsedMs:(s.finished??Date.now())-s.created,firstResultMs:s.first===undefined?null:s.first-s.created};
 }
 export class Searches {
   private entries=new Map<string,Search>();
+  private clearTimers(s:Search){
+    if(s.pruneTimer){clearTimeout(s.pruneTimer);s.pruneTimer=undefined;}
+    if(s.notifyTimer){clearImmediate(s.notifyTimer);s.notifyTimer=undefined;}
+  }
+  private scheduleNotify(s:Search){
+    if(s.rows.length===1){s.changed.emit("changed");return;}
+    if(s.notifyTimer)return;
+    s.notifyTimer=setImmediate(()=>{
+      s.notifyTimer=undefined;
+      if(!s.done)s.changed.emit("changed");
+    });
+  }
   start(path:string,query:string,contents:boolean,filters:Parameters<typeof scanMatches>[5]={},resultLimit=3000) {
     file(path,true);
     if(this.entries.size>=12){
       const oldest=Array.from(this.entries.values()).find(s=>s.done);
       if(!oldest)reject("All search slots are active. Stop a search first.");
+      this.clearTimers(oldest);
       this.entries.delete(oldest.id);
     }
     const changed=new EventEmitter();
@@ -224,19 +255,38 @@ export class Searches {
     this.entries.set(s.id,s);
     void (async()=>{
       try{
-        const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(300000)]),s.stats,{...filters,resultLimit},row=>{
+        const queries=[query,...(filters.alternatives??[])];
+        const officeSearch=filters.officeSearch??((name:string,data:Buffer,ext:string,sig:AbortSignal)=>
+          searchOfficeBytes(name,data,ext,queries,{caseSensitive:filters.caseSensitive,regex:filters.regex},sig));
+        const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(300000)]),s.stats,{...filters,officeSearch,resultLimit},row=>{
           if(s.rows.length>=s.resultLimit)return false;
           const cost=Buffer.byteLength(JSON.stringify(row))+1;
           if(s.size+cost>8*1024*1024){s.error="Result memory limit reached. Reduce context or narrow the path.";return false;}
           s.first??=Date.now();
           s.size+=cost;s.costs.push(cost);s.rows.push(row);
-          s.changed.emit("changed");
+          this.scheduleNotify(s);
           return s.resultLimit===3000||s.rows.length<s.resultLimit;
         });
         s.truncated=!complete||!!s.stats.regexTruncated;
       } catch(e) {s.truncated=true;s.error=s.controller.signal.aborted?"Cancelled":e instanceof Refusal?e.message:
         e instanceof Error&&e.name==="TimeoutError"?"Search reached five minutes. Narrow the path or exclude generated folders.":"Search stopped. Check the folder path and access permissions.";}
-      finally {s.done=true;s.finished=Date.now();s.changed.emit("changed");s.changed.emit("done");if(this.entries.get(s.id)===s){const t=setTimeout(()=>{if(this.entries.get(s.id)===s)this.entries.delete(s.id);},600000);t.unref();}}
+      finally {
+        if(s.notifyTimer){clearImmediate(s.notifyTimer);s.notifyTimer=undefined;}
+        s.done=true;s.finished=Date.now();s.changed.emit("changed");s.changed.emit("done");
+        if(this.entries.get(s.id)===s){
+          const t=setTimeout(()=>{if(this.entries.get(s.id)===s)this.entries.delete(s.id);},600000);
+          t.unref();
+          s.pruneTimer=t;
+        }
+        const finished=Array.from(this.entries.values()).filter(x=>x.done).sort((a,b)=>(a.finished??0)-(b.finished??0));
+        let cachedBytes=finished.reduce((sum,x)=>sum+x.size,0);
+        while(finished.length>1 && cachedBytes>24*1024*1024){
+          const oldest=finished.shift()!;
+          cachedBytes-=oldest.size;
+          this.clearTimers(oldest);
+          this.entries.delete(oldest.id);
+        }
+      }
     })();
     return this.page(s.id,0,50);
   }
@@ -255,61 +305,90 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     const results:object[]=[];
     let size=0;
-    for(let i=offset;i<s.rows.length&&i<offset+limit;i++){
+    const isNegative=offset<0;
+    const startIdx=isNegative?Math.max(0,s.rows.length+offset):offset;
+    const endIdx=isNegative?s.rows.length:Math.min(s.rows.length,startIdx+limit);
+    for(let i=startIdx;i<endIdx;i++){
       const cost=s.costs[i]!;
       if(size+cost>90000)break;
       size+=cost;results.push(s.rows[i]!);
     }
-    return {search:id,resultLimit:s.resultLimit,results,next:s.done && offset+results.length>=s.rows.length?null:offset+results.length,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
+    const next=isNegative?null:(s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length);
+    return {search:id,resultLimit:s.resultLimit,results,offset:startIdx,next,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
       note:s.done?(s.truncated?"Search ended at a limit or a regex output was incomplete. Narrow the search for exhaustive results.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms."};
   }
   list(){return Array.from(this.entries.values(),s=>({search:s.id,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),created:new Date(s.created).toISOString()}));}
-  stop(id:string){const s=this.entries.get(id)??reject("Unknown search.");s.controller.abort();this.entries.delete(id);return {stopped:id};}
-  close(){for(const s of this.entries.values())s.controller.abort();this.entries.clear();}
+  stop(id:string){const s=this.entries.get(id)??reject("Unknown search.");this.clearTimers(s);s.controller.abort();this.entries.delete(id);return {stopped:id};}
+  close(){for(const s of this.entries.values()){this.clearTimers(s);s.controller.abort();}this.entries.clear();}
+}
+function archiveFormat(archivePath:string):"zip"|"tar"|"targz"{
+  const lower=archivePath.toLowerCase();
+  if(lower.endsWith(".tar.gz")||lower.endsWith(".tgz"))return "targz";
+  if(lower.endsWith(".tar"))return "tar";
+  if(lower.endsWith(".zip"))return "zip";
+  reject("Supported archive formats: .zip, .tar, .tar.gz, .tgz.");
 }
 export async function archiveOp(action:"list"|"create"|"extract",archivePath:string,options:{
   target?:string;entries?:string[];offset?:number;limit?:number;sha256?:string;
 },signal:AbortSignal){
-  const {dirname:dn,join:jn,relative:rel,isAbsolute:isAbs}=await import("node:path");
-  const {lstat:ls}=await import("node:fs/promises");
-  const {makeTree}=await import("./files.ts");
-  if(extname(archivePath).toLowerCase()!==".zip")reject("Only .zip archives are supported.");
+  const fmt=archiveFormat(archivePath);
+  const archiveCap=Math.max(cap,128*1024*1024);
   if(action==="list"){
-    const {b}=await binary(archivePath,0,Math.max(cap,32*1024*1024),true,signal);
-    const sha=createHash("sha256").update(b).digest("hex");
-    const result=await runFormatWorker({format:"zip",op:"list",data:b.toString("base64"),offset:options.offset??0,limit:options.limit??100},signal);
-    return {path:archivePath,sha256:sha,...result};
+    const {b}=await binary(archivePath,0,archiveCap,true,signal);
+    const sha=sha256Hex(b);
+    const result=await runFormatWorker({format:fmt,op:"list",data:b.toString("base64"),offset:options.offset??0,limit:options.limit??100},signal);
+    return {path:archivePath,format:fmt,sha256:sha,...result};
   }
   if(action==="create"){
     if(!options.entries?.length)reject("Supply entries to archive.");
     const packed:{arcname:string;data:string}[]=[];
     let total=0;
     const seen=new Set<string>();
-    for(const item of options.entries){
+    const addFile=async(itemPath:string,arcname:string)=>{
       signal.throwIfAborted();
-      const {b}=await binary(item,0,cap,true,signal);
+      if(packed.length>=1000)reject("Archive creation supports up to 1000 files.");
+      const cleanName=arcname.replaceAll("\\","/").replace(/^(?:~\/|@[^/]+\/|[A-Za-z]:\/)+/,"").replace(/^(?:\.\/)+/,"").replace(/^\/+/,"");
+      if(!cleanName||cleanName==="."||cleanName.split("/").includes("..")||seen.has(cleanName.toLowerCase()))reject("Archive entry names must be unique and relative.");
+      const {b}=await binary(itemPath,0,cap,true,signal);
       total+=b.length;
-      if(total>cap)reject("Combined source size exceeds the editing limit.");
-      const normalized=item.replaceAll("\\","/").replace(/^(?:~\/|@[^/]+\/|[A-Za-z]:\/)+/,"").replace(/^(?:\.\/)+/,"").replace(/^\/+/,"");
-      const arcname=normalized||item.split(/[\\/]/).at(-1)!;
-      if(!arcname||arcname==="."||arcname.split("/").includes("..")||seen.has(arcname.toLowerCase()))reject("Archive entry names must be unique and relative.");
-      seen.add(arcname.toLowerCase());
-      packed.push({arcname,data:b.toString("base64")});
+      if(total>archiveCap)reject("Combined source size exceeds the archive size limit.");
+      seen.add(cleanName.toLowerCase());
+      packed.push({arcname:cleanName,data:b.toString("base64")});
+    };
+    const walkEntry=async(entryPath:string,arcPrefix?:string)=>{
+      signal.throwIfAborted();
+      const abs=file(entryPath,true);
+      const st=await lstat(abs);
+      if(st.isSymbolicLink())reject("Symlinks cannot be added to archives.");
+      if(st.isDirectory()){
+        const basePrefix=(arcPrefix??entryPath.replace(/[\\/]+$/,"").split(/[\\/]/).at(-1)??"dir");
+        const children=await readdir(abs,{withFileTypes:true});
+        for(const child of children){
+          if(child.isSymbolicLink())continue;
+          const childRel=entryPath.replace(/[\\/]+$/,"")+"/"+child.name;
+          await walkEntry(childRel,basePrefix+"/"+child.name);
+        }
+        return;
+      }
+      await addFile(entryPath,arcPrefix??entryPath);
+    };
+    for(const item of options.entries){
+      await walkEntry(item);
     }
-    const result=await runFormatWorker({format:"zip",op:"create",entries:packed},signal);
+    const result=await runFormatWorker({format:fmt,op:"create",entries:packed},signal);
     if(typeof result?.data!=="string")reject("Missing archive output.");
-    const written=await putBinary(archivePath,Buffer.from(result.data,"base64"),options.sha256,signal);
-    return {...written,entryCount:packed.length};
+    const written=await putBinary(archivePath,Buffer.from(result.data,"base64"),options.sha256,signal,archiveCap);
+    return {...written,format:fmt,entryCount:packed.length};
   }
   if(!options.target)reject("Supply target directory for extraction.");
   const targetDir=file(options.target,true);
   const trimmedTarget=options.target.replace(/[\\/]+$/,"");
   const targetPrefix=/^[A-Za-z]:$/.test(trimmedTarget)?trimmedTarget+"/":(trimmedTarget?trimmedTarget+"/":"");
   const targetNorm=trimmedTarget||".";
-  const {b}=await binary(archivePath,0,Math.max(cap,32*1024*1024),true,signal);
-  const sha=createHash("sha256").update(b).digest("hex");
+  const {b}=await binary(archivePath,0,archiveCap,true,signal);
+  const sha=sha256Hex(b);
   if(options.sha256&&options.sha256!==sha)reject("Archive changed.");
-  const result=await runFormatWorker({format:"zip",op:"extract",data:b.toString("base64")},signal);
+  const result=await runFormatWorker({format:fmt,op:"extract",data:b.toString("base64")},signal);
   if(!Array.isArray(result?.files))reject("Invalid archive extraction output.");
   // Validate every entry path and check for existing targets, case-insensitive duplicates,
   // reserved Windows device names, and file/directory overlaps before creating directories.
@@ -320,7 +399,9 @@ export async function archiveOp(action:"list"|"create"|"extract",archivePath:str
   for(const entry of result.files as {name:string;data:string}[]){
     signal.throwIfAborted();
     if(typeof entry?.name!=="string"||typeof entry?.data!=="string")reject("Invalid archive entry.");
-    const parts=entry.name.split("/").filter(Boolean);
+    const cleanedEntry=entry.name.replace(/^(?:\.\/)+/,"");
+    if(!cleanedEntry||cleanedEntry===".")continue;
+    const parts=cleanedEntry.split("/").filter(Boolean);
     if(!parts.length||parts.some(p=>p==="."||p===".."||p.includes(":")||p.includes("\\")||/[. ]$/.test(p)||reserved.test(p)||/[\x00-\x1f<>\"|?*]/.test(p)))
       reject("Refused unsafe archive entry path.");
     const relTarget=parts.join("/");
@@ -332,13 +413,13 @@ export async function archiveOp(action:"list"|"create"|"extract",archivePath:str
       seenDirs.add(dirKey);
     }
     seenFiles.add(relKey);
-    const destFull=jn(targetDir,...parts);
-    const check=rel(targetDir,destFull);
-    if(!check||check.startsWith("..")||isAbs(check))reject("Archive entry escapes target directory.");
+    const destFull=join(targetDir,...parts);
+    const check=relative(targetDir,destFull);
+    if(!check||check.startsWith("..")||isAbsolute(check))reject("Archive entry escapes target directory.");
     const destPath=targetPrefix+relTarget;
     file(destPath);
-    if(await ls(destFull).catch(()=>null))reject("Extraction refused because destination exists: "+relTarget);
-    validated.push({destPath,parent:dn(destPath),data:Buffer.from(entry.data,"base64")});
+    if(await lstat(destFull).catch(()=>null))reject("Extraction refused because destination exists: "+relTarget);
+    validated.push({destPath,parent:dirname(destPath),data:Buffer.from(entry.data,"base64")});
   }
   await makeTree(options.target,signal);
   const extracted:string[]=[];
@@ -349,7 +430,7 @@ export async function archiveOp(action:"list"|"create"|"extract",archivePath:str
       await makeTree(item.parent,signal);
       createdDirs.add(item.parent.toLowerCase());
     }
-    await putBinary(item.destPath,item.data,undefined,signal);
+    await putBinary(item.destPath,item.data,undefined,signal,archiveCap);
     extracted.push(item.destPath);
   }
   return {path:archivePath,sha256:sha,target:options.target,extractedCount:extracted.length,files:extracted.slice(0,100),truncated:extracted.length>100};
@@ -369,6 +450,45 @@ export async function localDriveInfo(){
   return {drives,note:unrestricted?"All accessible local drives.":"Locally authorized ordinary drives only."};
 }
 export function systemInfo(){return {hostname:hostname(),platform:platform(),architecture:arch(),memoryBytes:totalmem(),freeMemoryBytes:freemem(),uptimeSeconds:uptime()};}
+const sqliteExtensions=new Set([".sqlite",".sqlite3",".db",".db3"]);
+export async function readSqlite(path:string,options:{action?:"tables"|"schema"|"query";table?:string;query?:string;limit?:number;include_internal?:boolean},signal:AbortSignal){
+  const ext=extname(path).toLowerCase();
+  if(!sqliteExtensions.has(ext))reject("Supported SQLite extensions: .sqlite, .sqlite3, .db, .db3.");
+  const p=file(path);
+  return guard([dirname(p)],async()=>{
+    const st=await lstat(p);
+    if(!st.isFile()||st.isSymbolicLink())reject("Expected a regular SQLite database file.");
+    return new Promise<unknown>((resolve,fail)=>{
+      const child=spawn(python,["-I",join(base,"src","read-sqlite.py")],{
+        cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])
+      });
+      const chunks:Buffer[]=[];
+      let size=0,overflow=false;
+      child.stdout.on("data",(chunk:Buffer)=>{
+        size+=chunk.length;
+        if(size>262144){overflow=true;child.kill();fail(new Refusal("SQLite output exceeded size limit."));}
+        else chunks.push(chunk);
+      });
+      child.stderr.resume();
+      child.stdin.on("error",()=>{});
+      child.on("error",fail);
+      child.on("close",code=>{
+        if(overflow)return;
+        try{
+          const parsed=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if(code!==0||parsed?.error)fail(new Refusal(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database."));
+          else resolve({path,...parsed});
+        }catch{fail(new Refusal("Could not read SQLite database."));}
+      });
+      try{child.stdin.end(JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}));}
+      catch{child.kill();fail(new Refusal("Could not communicate with SQLite reader."));}
+    }).catch(e=>{
+      signal.throwIfAborted();
+      if(e instanceof Refusal)throw e;
+      reject("Could not read SQLite database.");
+    });
+  },signal);
+}
 
 const pwsh=resolvePowerShell(env);
 export async function processInfo(pid:number,signal:AbortSignal) {
@@ -405,7 +525,7 @@ let editingConfig=false;
 export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"sessionMinutes",value:number) {
   const max={outputKiB:65536,editMiB:64,maxSessions:64,sessionMinutes:30000}[key];
   const min={outputKiB:16,editMiB:1,maxSessions:1,sessionMinutes:1}[key];
-  if(!Number.isInteger(value)||value<min||value>max)reject("Setting outside allowed range.");
+  if(!Number.isInteger(value)||value<min||value>max)reject(`Setting "${key}" must be an integer between ${min} and ${max}.`);
   if(editingConfig)reject("Another config change is pending.");
   editingConfig=true;
   const p=join(base,"settings.json"),temp=join(base,".runtime","settings-"+randomUUID()+".tmp");

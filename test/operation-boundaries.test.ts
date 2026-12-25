@@ -31,8 +31,10 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   assert.equal(assembled,initial);
   await assert.rejects(()=>change(file,"replace","unwanted","0".repeat(64)),/File changed/);
   assert.equal((await readText(file,0,48000)).sha256,made.sha256);
-  await writeFile(join(dir,"invalid.txt"),Buffer.from([0xff,0xfe,0xff]));
+  await writeFile(join(dir,"invalid.txt"),Buffer.from([0xc3,0x28]));
   await assert.rejects(()=>readText(folder+"/invalid.txt",0,100),/Invalid UTF-8/);
+  await writeFile(join(dir,"invalid-utf16.txt"),Buffer.from([0xff,0xfe,0xff]));
+  await assert.rejects(()=>readText(folder+"/invalid-utf16.txt",0,100),/Invalid UTF-16LE/);
   const listing=await browse(folder,undefined,false,false,0,1,AbortSignal.timeout(10000));
   assert.equal(listing.complete,false);
   const end=await browse(folder,undefined,false,false,listing.next!,10,AbortSignal.timeout(10000));
