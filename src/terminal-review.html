@@ -260,9 +260,35 @@
       title=prefix+"Run "+shell+(args.command?" command":" session");
       target=args.command||(args.host?"ssh "+args.host:"");
       if(args.cwd)note="In "+args.cwd;
-    }else if(item.tool==="send_input"||item.tool==="interact_with_process"){
+    }else if(item.tool==="send_input"){
       title=prefix+"Send terminal input";
       target=typeof args.text==="string"?args.text.replace(/\r?\n$/,""):"";
+    }else if(item.tool==="write_file"){
+      const verb=args.mode==="replace"?"Replace file":args.mode==="append"?"Append to file":"Create file";
+      title=prefix+verb;
+      target=typeof args.path==="string"?args.path:"";
+    }else if(item.tool==="edit_files"){
+      const list=Array.isArray(args.files)?args.files:[];
+      title=prefix+(list.length===1?"Edit file":"Edit "+list.length+" files");
+      target=list.map(f=>typeof f?.path==="string"?f.path:"").filter(Boolean).join("\n");
+      if(args.apply)note="Applies exact edits atomically per file.";
+    }else if(item.tool==="move_file"||item.tool==="copy_file"){
+      const extra=Array.isArray(args.additional)?args.additional.length:0;
+      const verb=item.tool==="move_file"?"Move":"Copy";
+      title=prefix+(extra?verb+" "+(1+extra)+" items":verb+" file");
+      const src=typeof args.path==="string"?args.path:"";
+      const dst=typeof args.destination==="string"?args.destination:"";
+      target=src+(dst?" → "+dst:"")+(extra?" (+"+extra+" more)":"");
+    }else if(item.tool==="edit_spreadsheet"){
+      title=prefix+"Edit spreadsheet";
+      target=typeof args.path==="string"?args.path:"";
+      const rangeInfo=[typeof args.sheet==="string"?args.sheet:"",typeof args.range==="string"?args.range:""].filter(Boolean).join(" · ");
+      if(rangeInfo)note=rangeInfo;
+    }else if(item.tool==="archive_files"){
+      const action=typeof args.action==="string"?args.action:"process";
+      title=prefix+(action==="create"?"Create ZIP archive":action==="extract"?"Extract ZIP archive":"List ZIP archive");
+      target=typeof args.path==="string"?args.path+(action==="extract"&&typeof args.target==="string"?" → "+args.target:""):"";
+      if(action==="create"&&Array.isArray(args.entries))note=args.entries.length+" entr"+(args.entries.length===1?"y":"ies")+".";
     }else if(item.tool==="read_url"){
       title=prefix+"Fetch public URL";
       target=typeof args.url==="string"?args.url:"";
@@ -278,8 +304,15 @@
       title=prefix+"Resume signed-in browser";
       target=typeof args.browser==="string"?args.browser:"";
     }else if(item.tool==="browser_click"||item.tool==="browser_fill"){
-      title=prefix+(item.tool==="browser_click"?"Click browser element":"Fill browser field");
-      target=typeof args.label==="string"?args.label+(item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:""):"";
+      if(Array.isArray(args.actions)){
+        title=prefix+"Run "+args.actions.length+" browser step"+(args.actions.length===1?"":"s");
+        target=args.actions.map((s,i)=>(i+1)+". "+(s?.action??"step")+" "+(s?.label??"")+(s?.action==="fill"&&typeof s?.value==="string"?" → "+s.value:s?.action==="select"&&typeof s?.option==="string"?" → "+s.option:"")).join("\n");
+      }else{
+        const verb=item.tool==="browser_fill"?"Fill browser field":args.action==="select"?"Select dropdown option":args.action==="check"?"Check browser control":args.action==="uncheck"?"Uncheck browser control":"Click browser element";
+        title=prefix+verb;
+        const suffix=item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:args.action==="select"&&typeof args.option==="string"?" → "+args.option:"";
+        target=(typeof args.label==="string"?args.label:"")+suffix;
+      }
       note=typeof args.page_url==="string"?args.page_url:"";
     }else if(item.tool==="browser_screenshot"){
       title=prefix+"Share browser screenshot";
@@ -490,7 +523,7 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
-  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.4.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.1.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);
