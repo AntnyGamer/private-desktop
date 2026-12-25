@@ -599,7 +599,7 @@ export class BrowserSessions{
     e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;e.snapshotGeneration=undefined;
     await Promise.allSettled(handles.map(h=>h.dispose()));
   }
-  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry,recovered:boolean)=>Promise<T>,allowRecoverBeforeStart=true){
+  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry,recovered:boolean)=>Promise<T>,allowRecoverBeforeStart=true,allowDetachedResult?:()=>boolean){
     signal.throwIfAborted();
     const {entry:e,recovered}=allowRecoverBeforeStart?await this.ensureLive(id,signal):{entry:this.get(id),recovered:false};
     if(!allowRecoverBeforeStart)this.touchSession(e);
@@ -610,7 +610,10 @@ export class BrowserSessions{
     try{
       const value=await fn(e,recovered);
       signal.throwIfAborted();
-      if(this.entry!==e||e.expires<=Date.now())reject("Browser session closed or expired.");
+      if(this.entry!==e||e.expires<=Date.now()){
+        if(allowDetachedResult?.())return value;
+        reject("Browser session closed or expired.");
+      }
       this.touchSession(e);
       return value;
     }
@@ -1009,6 +1012,7 @@ export class BrowserSessions{
       const q=query?norm(query).toLowerCase():"";
       const rFilter=roleFilter?norm(roleFilter).toLowerCase():"";
       const tFilter=tagFilter?tagFilter.trim().toLowerCase():"";
+      const contextCache=new Map<Element,string>();
       const allDescriptors:{el:HTMLElement|SVGElement;desc:Descriptor}[]=[];
       for(let i=0;i<matched.length;i++){
         const el=matched[i]!;
@@ -1113,28 +1117,33 @@ export class BrowserSessions{
         let cur:Element|null=el.parentElement;
         for(let depth=0;cur&&depth<6;depth++){
           if(cur.matches(containerSel)){
-            const cTag=cur.tagName.toLowerCase();
-            const cRole=(cur.getAttribute("role")??"").toLowerCase();
-            let candidate="";
-            const cLabel=cur.getAttribute("aria-label");
-            const cLabelled=resolveIds(cur,cur.getAttribute("aria-labelledby"));
-            if(cLabel)candidate=cLabel;
-            else if(cLabelled)candidate=cLabelled;
-            else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)candidate=leg.textContent??"";}
-            else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
-              candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
-            }else{
-              const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
-              if(heading)candidate=heading.textContent??"";
+            let candidate=contextCache.get(cur);
+            if(candidate===undefined){
+              const cTag=cur.tagName.toLowerCase();
+              const cRole=(cur.getAttribute("role")??"").toLowerCase();
+              let rawCtx="";
+              const cLabel=cur.getAttribute("aria-label");
+              const cLabelled=resolveIds(cur,cur.getAttribute("aria-labelledby"));
+              if(cLabel)rawCtx=cLabel;
+              else if(cLabelled)rawCtx=cLabelled;
+              else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)rawCtx=leg.textContent??"";}
+              else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
+                rawCtx=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
+              }else{
+                const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
+                if(heading)rawCtx=heading.textContent??"";
+              }
+              candidate=norm(rawCtx).slice(0,maxCtx);
+              contextCache.set(cur,candidate);
             }
-            candidate=norm(candidate).slice(0,maxCtx);
             if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
           }
           cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
         }
 
         if(q){
-          const hay=[label,role,tag,type,placeholder,name,value??"",context,selectedOption?.label??""].join(" ").toLowerCase();
+          const multiLabels=selectedOptions?selectedOptions.map(o=>o.label).join(" "):"";
+          const hay=[label,role,tag,type,placeholder,name,value??"",context,selectedOption?.label??"",multiLabels].join(" ").toLowerCase();
           if(!hay.includes(q))continue;
         }
         const desc:Descriptor={tag,type,role,label,disabled,blocked:false,destination,fingerprint,idAttr,nameAttr:name,editable};
@@ -1231,7 +1240,7 @@ export class BrowserSessions{
       const elements=entries.map(item=>({ref:item.ref,...this.stripDescriptor(item.descriptor,currentOrigin)}));
       return {
         browser:e.id,snapshot,url:this.shownUrl(pageUrl),title:this.unrestricted?state.title:redact(state.title),
-        text:includeText?state.text:undefined as string|undefined,
+        text:includeText?(this.unrestricted?state.text:redact(state.text)):undefined as string|undefined,
         ...(includeText?{textOffset,totalCharacters:state.totalText,nextTextOffset:textOffset+state.text.length<state.totalText?textOffset+state.text.length:null}:{textOmitted:true}),
         elements,elementOffset,totalCandidates:state.totalCandidates,totalMatched:state.totalMatched,
         nextElementOffset:state.nextElementOffset,filtered:hasElementFilter,
@@ -1320,41 +1329,83 @@ export class BrowserSessions{
     ]);
     return {current,visible,connected};
   }
-  private verifySelectOption(options:ElementOption[]|undefined,allOptions:{value:string;label:string;disabled:boolean}[],option:string){
+  private verifySelectOption(allOptions:{value:string;label:string;disabled:boolean}[],option:string){
     const exactVal=allOptions.find(o=>o.value===option&&!o.disabled);
     if(exactVal)return exactVal.value;
     const normOpt=normalizeMatchText(option);
     const exactLabel=allOptions.filter(o=>normalizeMatchText(o.label)===normOpt&&!o.disabled);
     if(exactLabel.length===1)return exactLabel[0]!.value;
     if(exactLabel.length>1)reject("Multiple dropdown options match that label; specify the exact option value.");
-    if(options?.some(o=>o.value===option&&o.disabled))reject("The selected dropdown option is disabled.");
+    if(allOptions.some(o=>o.disabled&&(o.value===option||normalizeMatchText(o.label)===normOpt)))reject("The selected dropdown option is disabled.");
     reject("No enabled dropdown option matches '"+option.slice(0,80)+"'.");
   }
-  private async findRefreshedTarget(e:Entry,identity:{label:string;tag:string;role:string;context?:string;destination:string;idAttr:string;nameAttr:string;matchIndex?:number;matchCount?:number},signal:AbortSignal):Promise<Target|undefined>{
-    await this.collectSnapshot(e,0,0,0,MAX_SCAN_ELEMENTS,{includeText:false,tag:identity.tag},signal);
-    const matches=[...e.targets.values()].filter(t=>{
-      const d=t.descriptor;
-      const shownLabel=this.unrestricted?d.label:redact(d.label);
-      if(shownLabel!==identity.label||d.tag!==identity.tag||d.blocked||d.disabled)return false;
-      if(identity.destination&&d.destination!==identity.destination)return false;
-      if(identity.role&&d.role&&d.role!==identity.role)return false;
-      return true;
-    });
-    if(matches.length===1)return matches[0];
-    if(matches.length>1){
-      if(identity.idAttr){const byId=matches.filter(m=>m.descriptor.idAttr===identity.idAttr);if(byId.length===1)return byId[0];}
-      if(identity.nameAttr){const byName=matches.filter(m=>m.descriptor.nameAttr===identity.nameAttr);if(byName.length===1)return byName[0];}
-      if(identity.context){
-        const ctxNorm=this.unrestricted?identity.context:redact(identity.context);
-        const byCtx=matches.filter(m=>(this.unrestricted?m.descriptor.context:m.descriptor.context?redact(m.descriptor.context):undefined)===ctxNorm);
-        if(byCtx.length===1)return byCtx[0];
+  private async readLiveFillCheck(handle:Handle,expected:string){
+    const normalizedExpected=expected.replace(/\r\n/g,"\n");
+    return handle.evaluate((el,{expectedText,maxVal})=>{
+      const tag=el.tagName.toLowerCase();
+      const type=(el.getAttribute("type")??"").toLowerCase();
+      if(tag==="input"&&type==="password"){
+        return {protectedValue:true,hasValue:(el as HTMLInputElement).value.length>0,matched:undefined as boolean|undefined,value:undefined as string|undefined,truncated:false,length:0};
       }
-      if(identity.matchIndex!==undefined&&identity.matchCount!==undefined&&matches.length===identity.matchCount){
-        const byIdx=matches.filter(m=>m.descriptor.matchIndex===identity.matchIndex);
-        if(byIdx.length===1)return byIdx[0];
+      let raw="";
+      if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement){
+        raw=el.value.replace(/\r\n/g,"\n");
+      }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
+        raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
+      }else{
+        return undefined;
+      }
+      return {protectedValue:false,hasValue:raw.length>0,matched:raw===expectedText,value:raw.slice(0,maxVal),truncated:raw.length>maxVal,length:raw.length};
+    },{expectedText:normalizedExpected,maxVal:MAX_VALUE_CHARS});
+  }
+  private async collectSettledSnapshot(e:Entry,query:string|undefined,signal:AbortSignal){
+    for(let attempt=0;attempt<2;attempt++){
+      try{
+        return await this.collectSnapshot(e,0,query?0:2000,0,30,{query,includeText:!query},signal);
+      }catch(error){
+        if(signal.aborted||attempt===1||!isTransientNavError(error))return undefined;
+        await this.waitForPageSettle(e,e.page.url(),e.generation,signal,1500).catch(()=>{});
       }
     }
     return undefined;
+  }
+  private async findRefreshedTarget(e:Entry,identity:{label:string;tag:string;role:string;context?:string;destination:string;idAttr:string;nameAttr:string;matchIndex?:number;matchCount?:number},signal:AbortSignal):Promise<Target|undefined>{
+    await this.collectSnapshot(e,0,0,0,MAX_SCAN_ELEMENTS,{includeText:false,tag:identity.tag},signal);
+    const allTargets=[...e.targets.entries()];
+    const matches=allTargets.map(([,t])=>t).filter(t=>{
+      const d=t.descriptor;
+      const shownLabel=this.unrestricted?d.label:redact(d.label);
+      if(shownLabel!==identity.label||d.tag!==identity.tag||d.blocked||d.disabled)return false;
+      if(d.destination!==identity.destination)return false;
+      if(identity.role&&d.role&&d.role!==identity.role)return false;
+      return true;
+    });
+    let chosen:Target|undefined;
+    if(matches.length===1)chosen=matches[0];
+    else if(matches.length>1){
+      if(identity.idAttr){const byId=matches.filter(m=>m.descriptor.idAttr===identity.idAttr);if(byId.length===1)chosen=byId[0];}
+      if(!chosen&&identity.nameAttr){const byName=matches.filter(m=>m.descriptor.nameAttr===identity.nameAttr);if(byName.length===1)chosen=byName[0];}
+      if(!chosen&&identity.context){
+        const ctxNorm=this.unrestricted?identity.context:redact(identity.context);
+        const byCtx=matches.filter(m=>(this.unrestricted?m.descriptor.context:m.descriptor.context?redact(m.descriptor.context):undefined)===ctxNorm);
+        if(byCtx.length===1)chosen=byCtx[0];
+      }
+      if(!chosen&&identity.matchIndex!==undefined&&identity.matchCount!==undefined&&matches.length===identity.matchCount){
+        const byIdx=matches.filter(m=>m.descriptor.matchIndex===identity.matchIndex);
+        if(byIdx.length===1)chosen=byIdx[0];
+      }
+    }
+    // Dispose non-selected handles immediately so dense pages do not retain thousands of live CDP handles.
+    const disposeList:Handle[]=[];
+    let keptKey:string|undefined;
+    for(const [k,t] of allTargets){
+      if(chosen&&t===chosen){keptKey=k;}
+      else disposeList.push(t.handle);
+    }
+    e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;e.snapshotGeneration=undefined;
+    if(chosen&&keptKey)e.targets.set(keptKey,chosen);
+    await Promise.allSettled(disposeList.map(h=>h.dispose()));
+    return chosen;
   }
   private async executeStep(e:Entry,target:Target,kind:BrowserStepKind,value:string|undefined,option:string|undefined,signal:AbortSignal,strictFingerprint:boolean,onMutate?:()=>void):Promise<Record<string,unknown>>{
     let current:Descriptor,visible:boolean,connected:boolean;
@@ -1401,7 +1452,7 @@ export class BrowserSessions{
         const sel=el as HTMLSelectElement;
         return Array.from(sel.options).map(o=>({value:o.value,label:(o.label||o.textContent||"").replace(/\s+/g," ").trim(),disabled:o.disabled}));
       });
-      const chosenValue=this.verifySelectOption(current.options,allOptions,option!);
+      const chosenValue=this.verifySelectOption(allOptions,option!);
       e.mutation=true;onMutate?.();
       try{
         await target.handle.selectOption({value:chosenValue},{timeout:6500});
@@ -1429,22 +1480,28 @@ export class BrowserSessions{
         await target.handle.fill(value!,{timeout:6500});
       }catch(error){
         if(!signal.aborted&&!isSessionLostError(error)){
-          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-          if(live&&live.current.value===value){
-            return {action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,valueMatched:true,actualValue:cleanVal(live.current.value),hasValue:live.current.hasValue,recoveredFromTransientError:true,operationMayHaveRun:true};
+          const live=await this.readLiveFillCheck(target.handle,value!).catch(()=>undefined);
+          if(live&&live.matched===true){
+            return {
+              action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,valueMatched:true,
+              ...(live.value!==undefined?{actualValue:cleanVal(live.value)}:{}),
+              ...(live.truncated?{valueTruncated:true,valueLength:live.length}:{}),
+              hasValue:live.hasValue,recoveredFromTransientError:true,operationMayHaveRun:true
+            };
           }
           if(isDetachedError(error))reject("Field changed or detached during fill; inspect current state before retrying.");
         }
         throw error;
       }finally{e.mutation=false;}
-      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-      const actual=after?.current.protectedValue?undefined:after?.current.value;
-      const valueMatched=after?.current.protectedValue?undefined:actual===value;
+      const after=await this.readLiveFillCheck(target.handle,value!).catch(()=>undefined);
+      const actual=after?.protectedValue?undefined:after?.value;
+      const valueMatched=after?.protectedValue?undefined:after?.matched;
       return {
         action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:valueMatched??false,operationMayHaveRun:true,
         ...(valueMatched!==undefined?{valueMatched}:{}),
         ...(actual!==undefined?{actualValue:cleanVal(actual)}:{}),
-        ...(after?.current.hasValue!==undefined?{hasValue:after.current.hasValue}:{}),
+        ...(after?.truncated?{valueTruncated:true,valueLength:after.length}:{}),
+        ...(after?.hasValue!==undefined?{hasValue:after.hasValue}:{}),
         ...(valueMatched===false?{note:"Field value differs from requested text (e.g., site formatting or validation); check actualValue."}:{})
       };
     }
@@ -1496,7 +1553,7 @@ export class BrowserSessions{
         const result=await this.executeStep(e,target,kind,value,options.option,signal,true,()=>{mutated=true;});
         const out:Record<string,unknown>={browser:id,url:this.shownUrl(e.page.url()),...result};
         if(options.includeSnapshot){
-          const snap=await this.collectSnapshot(e,0,options.snapshotQuery?0:2000,0,30,{query:options.snapshotQuery,includeText:!options.snapshotQuery},signal).catch(()=>undefined);
+          const snap=await this.collectSettledSnapshot(e,options.snapshotQuery,signal);
           if(snap){out.snapshot=snap;freshSnapshot=true;}
         }else if(!result.navigated&&result.status==="succeeded"&&kind==="click"){
           out.note="Inspect the page if you need updated element references.";
@@ -1520,6 +1577,7 @@ export class BrowserSessions{
         "Browser session reconnected to the same authenticated tab, and stale element references were cleared. Call browser_snapshot before executing the batch.");
     }
     const stopOnError=options.stopOnError??true;
+    let sessionLost=false;
     return this.use(id,signal,async e=>{
       if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
       // Pre-validate every step against the approved snapshot before mutating anything.
@@ -1552,6 +1610,15 @@ export class BrowserSessions{
       let lastGen=e.generation;
       let freshSnapshot=false;
       let mutated=false;
+      const recordStepError=(i:number,step:BatchStep,err:unknown)=>{
+        const errMsg=err instanceof Error?err.message:"";
+        const lost=isSessionLostError(err)||this.entry!==e||!e.browser.isConnected()||e.page.isClosed();
+        if(lost)sessionLost=true;
+        anyFailed=true;failedIndex??=i;
+        const mayHaveRun=err instanceof BrowserFailure||/during (?:fill|select|check|uncheck)|before click completed/.test(errMsg)||lost;
+        if(mayHaveRun)uncertain=true;
+        results.push({index:i,action:step.action,label:step.label,status:mayHaveRun?"uncertain":"failed",performed:false,operationMayHaveRun:mayHaveRun,error:err instanceof Refusal||err instanceof BrowserFailure?err.message:lost?"Browser session disconnected during this step.":"Step failed."});
+      };
       try{
         for(let i=0;i<prepared.length;i++){
           signal.throwIfAborted();
@@ -1560,7 +1627,14 @@ export class BrowserSessions{
           let refreshed=false;
           if(needsRefresh||e.generation!==lastGen||e.page.url()!==lastUrl){
             needsRefresh=true;
-            target=await this.findRefreshedTarget(e,item.identity,signal).catch(()=>undefined);
+            try{
+              target=await this.findRefreshedTarget(e,item.identity,signal);
+            }catch(err){
+              signal.throwIfAborted();
+              recordStepError(i,item.step,err);
+              if(stopOnError||sessionLost)break;
+              continue;
+            }
             refreshed=Boolean(target);
             if(!target){
               anyFailed=true;failedIndex??=i;
@@ -1584,37 +1658,50 @@ export class BrowserSessions{
             const errMsg=err instanceof Error?err.message:"";
             if(!refreshed&&/Target changed or detached/.test(errMsg)&&!/during (?:fill|select|check|uncheck)/.test(errMsg)&&!/before click completed/.test(errMsg)){
               needsRefresh=true;
-              const retryTarget=await this.findRefreshedTarget(e,item.identity,signal).catch(()=>undefined);
-              if(retryTarget){
-                const retryResult=await this.executeStep(e,retryTarget,item.step.action,item.step.value,item.step.option,signal,false,()=>{mutated=true;});
-                lastUrl=e.page.url();lastGen=e.generation;
-                if(retryResult.navigated)needsRefresh=true;
-                if(retryResult.status==="succeeded")completedCount++;
-                else if(retryResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
-                else{anyFailed=true;failedIndex??=i;}
-                results.push({index:i,refreshed:true,...retryResult});
-                if(retryResult.status!=="succeeded"&&stopOnError)break;
+              let retryTarget:Target|undefined;
+              try{
+                retryTarget=await this.findRefreshedTarget(e,item.identity,signal);
+              }catch(refreshErr){
+                signal.throwIfAborted();
+                recordStepError(i,item.step,refreshErr);
+                if(stopOnError||sessionLost)break;
                 continue;
               }
+              if(retryTarget){
+                try{
+                  const retryResult=await this.executeStep(e,retryTarget,item.step.action,item.step.value,item.step.option,signal,false,()=>{mutated=true;});
+                  lastUrl=e.page.url();lastGen=e.generation;
+                  if(retryResult.navigated)needsRefresh=true;
+                  if(retryResult.status==="succeeded")completedCount++;
+                  else if(retryResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
+                  else{anyFailed=true;failedIndex??=i;}
+                  results.push({index:i,refreshed:true,...retryResult});
+                  if(retryResult.status!=="succeeded"&&stopOnError)break;
+                  continue;
+                }catch(retryErr){
+                  signal.throwIfAborted();
+                  recordStepError(i,item.step,retryErr);
+                  if(stopOnError||sessionLost)break;
+                  continue;
+                }
+              }
             }
-            anyFailed=true;failedIndex??=i;
-            const mayHaveRun=err instanceof BrowserFailure||/during (?:fill|select|check|uncheck)|before click completed/.test(errMsg)||isSessionLostError(err);
-            if(mayHaveRun)uncertain=true;
-            results.push({index:i,action:item.step.action,label:item.step.label,status:mayHaveRun?"uncertain":"failed",performed:false,operationMayHaveRun:mayHaveRun,error:err instanceof Refusal||err instanceof BrowserFailure?err.message:"Step failed."});
-            if(stopOnError)break;
+            recordStepError(i,item.step,err);
+            if(stopOnError||sessionLost)break;
           }
         }
         const status=uncertain?"uncertain":!anyFailed?"succeeded":completedCount>0?"partial":"failed";
         const unattemptedCount=Math.max(0,prepared.length-results.length);
-        const title=await e.page.title().then(v=>this.unrestricted?v.slice(0,250):redact(v.slice(0,250)),()=>"");
+        const title=sessionLost?"":await e.page.title().then(v=>this.unrestricted?v.slice(0,250):redact(v.slice(0,250)),()=>"");
         const out:Record<string,unknown>={
           browser:id,url:this.shownUrl(e.page.url()),title,status,completedCount,totalSteps:prepared.length,unattemptedCount,
           ...(failedIndex!==undefined?{failedIndex}:{}),
+          ...(sessionLost?{sessionDisconnected:true}:{}),
           operationMayHaveRun:results.some(r=>r.operationMayHaveRun===true),
           results
         };
-        if(options.includeSnapshot){
-          const snap=await this.collectSnapshot(e,0,options.snapshotQuery?0:2000,0,30,{query:options.snapshotQuery,includeText:!options.snapshotQuery},signal).catch(()=>undefined);
+        if(options.includeSnapshot&&!sessionLost){
+          const snap=await this.collectSettledSnapshot(e,options.snapshotQuery,signal);
           if(snap){out.snapshot=snap;freshSnapshot=true;}
         }
         if(status==="partial"||status==="uncertain"){
@@ -1624,7 +1711,7 @@ export class BrowserSessions{
       }finally{
         if((mutated||needsRefresh)&&!freshSnapshot)await this.clearTargets(e);
       }
-    },false);
+    },false,()=>sessionLost);
   }
   async scroll(id:string,dy:number,signal:AbortSignal){
     return this.use(id,signal,async(e,recovered)=>{
