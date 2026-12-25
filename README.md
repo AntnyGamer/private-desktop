@@ -4,10 +4,11 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, archives, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome/Brave tabs.
 
-## Version 1.0.0
+## Version 1.1.0
 
-- More compact device pairing controls.
-- Faster and less timing-sensitive regression tests.
+- **Browser automation:** Single-pass light + open Shadow DOM snapshots with `query`/`role`/`tag`/`editable` filters, live control values/states (passwords always masked), surrounding row/section context, duplicate-label disambiguation, and redacted body text outside Unrestricted mode.
+- **Batching & recovery:** Ordered 1–20 step `browser_click` `actions` batches (`click`/`fill`/`select`/`check`/`uncheck`) with one approval card, exact-destination auto ref refresh, handle cleanup, full-length `fill`/`select` verification, optional `include_snapshot`, adaptive SPA navigation settling, sliding 20-minute idle / 4-hour max lifetime, and attached-tab auto-recovery without mutating replay.
+- **Review & safety:** Updated review card previews (including batch browser steps, file writes/edits/moves, spreadsheets, and archives), `.pyc`/`.pyd`/`.pyz`/`.class` executable binary exclusions, and accurate Unrestricted `get_config.shells` reporting.
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for previous releases.
 

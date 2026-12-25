@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 1.1.0
+
+- **Browser discovery & live values:** Replaced sequential locator inspection with a single-pass CSP-safe light + open Shadow DOM collector with `query` (including `<select multiple>` selected labels), `role`, `tag`, `editable`, and `include_text` filters, cached section/row `context`, duplicate-label `matchIndex`/`matchCount`, and live DOM values/states (passwords masked even in Unrestricted mode; body text redacted outside Unrestricted mode).
+- **Batch browser operations & clearer results:** Extended `browser_click` with single `select`/`check`/`uncheck` actions and ordered 1–20 step `actions` batches covered by a single approval card, pre-validation, strict-destination auto ref refresh with immediate unused-handle disposal, full-length live `fill`/`select` verification, disabled-option checks across all options, `succeeded`/`failed`/`partial`/`uncertain` reporting, preserved partial results on retry failures or mid-batch disconnects, and optional settled `include_snapshot`.
+- **Session recovery & adaptive settling:** Switched to a sliding 20-minute idle / 4-hour max lifetime, added attached-tab auto-recovery (clearing stale refs and refusing mutating replay), added bounded adaptive `waitForPageSettle()` without `networkidle`, and retried transient snapshot navigation errors. Preserves unrestricted cross-origin navigation, HTTP tab listing, and query-string attach.
+- **Review UI & minor fixes:** Added review card previews for single/batch `browser_click`, `write_file`, `edit_files`, `move_file`/`copy_file`, `edit_spreadsheet`, and `archive_files` (removed dead `interact_with_process` branch); added `.pyc`/`.pyd`/`.pyz`/`.class` to `executableBinaryExt`; and reported `["powershell","cmd","ssh"]` from `get_config.shells` in Unrestricted mode.
+
 ## Version 1.0.0
 
 - **Devices:** Smaller Pair button and simplified SSH toggle label.

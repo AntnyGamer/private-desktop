@@ -523,7 +523,7 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
-  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.4.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.1.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);

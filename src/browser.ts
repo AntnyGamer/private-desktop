@@ -1339,6 +1339,19 @@ export class BrowserSessions{
     if(allOptions.some(o=>o.disabled&&(o.value===option||normalizeMatchText(o.label)===normOpt)))reject("The selected dropdown option is disabled.");
     reject("No enabled dropdown option matches '"+option.slice(0,80)+"'.");
   }
+  private async readLiveSelectCheck(handle:Handle,chosenValue:string){
+    return handle.evaluate((el,expected)=>{
+      if(!(el instanceof HTMLSelectElement))return undefined;
+      const chosen=Array.from(el.options).filter(o=>o.selected);
+      const matched=el.multiple?chosen.some(o=>o.value===expected):el.value===expected;
+      const first=chosen[0];
+      return {
+        matched,
+        value:el.value.slice(0,300),
+        selectedOption:first?{value:first.value.slice(0,120),label:(first.label||first.textContent||"").replace(/\s+/g," ").trim().slice(0,120)}:undefined
+      };
+    },chosenValue);
+  }
   private async readLiveFillCheck(handle:Handle,expected:string){
     const normalizedExpected=expected.replace(/\r\n/g,"\n");
     return handle.evaluate((el,{expectedText,maxVal})=>{
@@ -1425,6 +1438,9 @@ export class BrowserSessions{
     }
     if(kind==="fill"&&(!current.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
     if(kind==="select"&&(current.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
+    if((kind==="check"||kind==="uncheck")&&!((current.tag==="input"&&(current.type==="checkbox"||current.type==="radio"))||["checkbox","switch","menuitemcheckbox","menuitemradio"].includes(current.role)))
+      reject("Check/uncheck requires a checkbox, switch, or radio control.");
+    if(kind==="uncheck"&&current.tag==="input"&&current.type==="radio")reject("Radio buttons cannot be unchecked directly.");
     const cleanVal=(v?:string)=>v===undefined?undefined:this.unrestricted?v:redact(v);
     signal.throwIfAborted();
     if(kind==="check"||kind==="uncheck"){
@@ -1458,20 +1474,20 @@ export class BrowserSessions{
         await target.handle.selectOption({value:chosenValue},{timeout:6500});
       }catch(error){
         if(!signal.aborted&&isDetachedError(error)){
-          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-          if(live?.current.value===chosenValue||live?.current.selectedOptions?.some(o=>o.value===chosenValue)){
-            return {action:"select",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,actualValue:cleanVal(chosenValue),recoveredFromTransientError:true,operationMayHaveRun:true};
+          const live=await this.readLiveSelectCheck(target.handle,chosenValue).catch(()=>undefined);
+          if(live?.matched){
+            return {action:"select",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,actualValue:cleanVal(live.value),recoveredFromTransientError:true,operationMayHaveRun:true};
           }
           reject("Dropdown changed or detached during selection; inspect current state before retrying.");
         }
         throw error;
       }finally{e.mutation=false;}
-      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-      const matched=after?.current.value===chosenValue||Boolean(after?.current.selectedOptions?.some(o=>o.value===chosenValue));
+      const after=await this.readLiveSelectCheck(target.handle,chosenValue).catch(()=>undefined);
+      const matched=after?.matched===true;
       return {
         action:"select",label:cleanVal(current.label),status:matched?"succeeded":"failed",performed:true,verified:matched,operationMayHaveRun:true,
-        actualValue:cleanVal(after?.current.value),
-        ...(after?.current.selectedOption?{selectedOption:{value:cleanVal(after.current.selectedOption.value),label:cleanVal(after.current.selectedOption.label)}}:{})
+        actualValue:cleanVal(after?.value),
+        ...(after?.selectedOption?{selectedOption:{value:cleanVal(after.selectedOption.value),label:cleanVal(after.selectedOption.label)}}:{})
       };
     }
     if(kind==="fill"){
