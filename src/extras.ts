@@ -9,6 +9,7 @@ import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
+import { PipeError, runPipe } from "./process.ts";
 
 const cap=policy.editMiB*1024*1024;
 const maxResponseBytes=Math.ceil(Math.max(cap,128*1024*1024)*4/3)+512000;
@@ -460,35 +461,27 @@ export async function readSqlite(path:string,options:{action?:"tables"|"schema"|
   return guard([dirname(p)],async()=>{
     const st=await lstat(p);
     if(!st.isFile()||st.isSymbolicLink())reject("Expected a regular SQLite database file.");
-    return new Promise<unknown>((resolve,fail)=>{
-      const child=spawn(python,["-I",join(base,"src","read-sqlite.py")],{
-        cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])
-      });
-      const chunks:Buffer[]=[];
-      let size=0,overflow=false;
-      child.stdout.on("data",(chunk:Buffer)=>{
-        size+=chunk.length;
-        if(size>262144){overflow=true;child.kill();fail(new Refusal("SQLite output exceeded size limit."));}
-        else chunks.push(chunk);
-      });
-      child.stderr.resume();
-      child.stdin.on("error",()=>{});
-      child.on("error",fail);
-      child.on("close",code=>{
-        if(overflow)return;
-        try{
-          const parsed=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          if(code!==0||parsed?.error)fail(new Refusal(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database."));
-          else resolve({path,...parsed});
-        }catch{fail(new Refusal("Could not read SQLite database."));}
-      });
-      try{child.stdin.end(JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}));}
-      catch{child.kill();fail(new Refusal("Could not communicate with SQLite reader."));}
-    }).catch(e=>{
+    const timeout=AbortSignal.timeout(10000);
+    let output:string;
+    try {
+      output=await runPipe(python,["-I",join(base,"src","read-sqlite.py")],
+        JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}),
+        AbortSignal.any([signal,timeout]),262144);
+    } catch(error) {
       signal.throwIfAborted();
-      if(e instanceof Refusal)throw e;
+      if(error instanceof PipeError&&error.message==="Response too large")reject("SQLite output exceeded size limit.");
+      if(error instanceof PipeError&&error.message.trim().startsWith("{")) {
+        let parsedError;
+        try { parsedError=JSON.parse(error.message)?.error; } catch {}
+        if(typeof parsedError==="string")reject(parsedError);
+      }
       reject("Could not read SQLite database.");
-    });
+    }
+    let parsed;
+    try { parsed=JSON.parse(output); }
+    catch { reject("Could not read SQLite database."); }
+    if(parsed?.error)reject(typeof parsed.error==="string"?parsed.error:"Could not read SQLite database.");
+    return {path,...parsed};
   },signal);
 }
 

@@ -4,7 +4,7 @@ import {join,extname} from "node:path";
 import {base,env,policy,reject} from "./local.ts";
 import {resolvePowerShell} from "./env.ts";
 import {binary,putBinary} from "./files.ts";
-import {runPipe} from "./peer.ts";
+import {runPipe} from "./process.ts";
 import {formatsPythonPath,sha256Hex} from "./runtime-config.ts";
 export async function editLegacyXls(path:string,sheet:string|undefined,range:string,rows:unknown[][],expected:string,signal:AbortSignal,allowFormulas=false) {
   if(extname(path).toLowerCase()!==".xls")reject("Expected legacy XLS.");
