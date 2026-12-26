@@ -167,7 +167,7 @@ test("local status round-trips a listed ID and uses neither SSH nor an approval"
   assert.deepEqual(batch.devices,[status]);
   for(const args of [{devices:[device,device]},{device,devices:[device]},{devices:[device,"missing-device"]}])
     assert.ok((await call("device_status",args)).isError);
-  assert.ok((await call("device_call",{device,tool:"system_info",args:{}})).isError);
+  assert.ok((await call("device_call",{device,tool:"list_devices",args:{local_only:true}})).isError);
 });
 
 test("permanent deletion is automatic only when locally enabled and hash-verified in Routine",async t=>{

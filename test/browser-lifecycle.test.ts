@@ -35,12 +35,12 @@ test("isolated browser opens automatically in routine while click review remains
   assert.equal(approvals(),0);
   assert.ok((shot.content as {type:string}[]).some(x=>x.type==="image"));
   const button=snap.elements.find((x:any)=>x.label==="Test button");
-  const stale=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
+  const stale=await client.callTool({name:"browser_action",arguments:{action:"click",browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
   assert.ok(stale.isError);
   assert.equal(body(stale).operationMayHaveRun,false);
   assert.equal(approvals(),0);
   const expectedAfterClick=policy.autoBrowserActions?0:1;
-  const clicked=await reviewedCall(client,()=>"allow")("browser_click",{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
+  const clicked=await reviewedCall(client,()=>"allow")("browser_action",{action:"click",browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
   assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals(),expectedAfterClick);
   assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
   const duplicate=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});

@@ -81,7 +81,7 @@ test("routine batch editing and safe process diagnostics need no local dialog",a
   assert.equal(hidden.isError,true);
   assert.equal((await call("list_directory",{path:dir})).results.some((v:any)=>v.path.endsWith(".gitignore")),true);
   assert.ok((await call("list_processes",{limit:2})).total>0);
-  assert.equal((await call("process_info",{pid:process.pid})).pid,process.pid);
+  assert.equal((await call("list_processes",{pid:process.pid})).pid,process.pid);
   const refused=await client.callTool({name:"start_process",arguments:{shell:"ssh",host:"example.invalid",share_text_output:true}});
   assert.equal(refused.isError,true);
   assert.match((refused.content as {text:string}[])[0]!.text,/local shells and commands/);

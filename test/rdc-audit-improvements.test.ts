@@ -351,11 +351,11 @@ print("ok")
   t.after(async () => { await client.close(); await bridge.stop(); });
   await client.connect(new StreamableHTTPClientTransport(bridge.url, { requestInit: { headers: { [localHeader]: bridge.secret } } }));
   const before = new Date(Date.now() - 1000).toISOString();
-  await client.callTool({ name: "system_info", arguments: {} });
-  const res = await client.callTool({ name: "list_remote_tool_calls", arguments: { tool: "system_info", status: "returned", since: before } });
+  await client.callTool({ name: "list_devices", arguments: {local_only:true} });
+  const res = await client.callTool({ name: "list_remote_tool_calls", arguments: { tool: "list_devices", status: "returned", since: before } });
   const payload = JSON.parse((res.content as { text: string }[])[0]!.text);
   assert.equal(payload.calls.length, 1);
-  assert.equal(payload.calls[0].tool, "system_info");
+  assert.equal(payload.calls[0].tool, "list_devices");
   // Confirm read_file on >20-row xlsx with row_offset=-2 reads real rows 24-25 via MCP default range
   const bigName = "pd-audit-tail-" + randomUUID();
   const bigDir = join(root, bigName);
@@ -490,11 +490,11 @@ sys.stdout.buffer.write(buf.getvalue())
   const goodEndpoint = "127.0.0.1:" + server.port;
   const peer = { name: "TestPC", endpoints: [deadEndpoint, goodEndpoint], certPin: identity.certPin };
   const t0 = performance.now();
-  const res1 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "system_info", args: {} }, AbortSignal.timeout(10000)));
+  const res1 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "list_devices", args: {local_only:true} }, AbortSignal.timeout(10000)));
   assert.equal(res1.code, "peer_not_running");
   // Second call should jump straight to the cached goodEndpoint instead of waiting on deadEndpoint
   const t1 = performance.now();
-  const res2 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "system_info", args: {} }, AbortSignal.timeout(10000)));
+  const res2 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "list_devices", args: {local_only:true} }, AbortSignal.timeout(10000)));
   assert.equal(res2.code, "peer_not_running");
   const secondMs = performance.now() - t1;
   assert.ok(secondMs < 3000 && t1 - t0 >= 0 && hitCount === 0, `expected cached failover fast path, got ${secondMs}ms`);

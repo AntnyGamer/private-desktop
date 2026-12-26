@@ -4,14 +4,27 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, archives, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome/Brave tabs.
 
-## Version 1.2.4
+## Version 1.3.0
 
+- Refresh the plugin after updating. Four consolidations and a new read-only `browser_wait` bring the model-visible catalog from 62 to 59 tools. Existing callers need to migrate to the new names and arguments.
 - Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout.
 - Unused references survive same-page edits. Snapshots prioritize dialogs and menus, and dropdown selection checks the full option list.
 - Native attachment detects a refreshed debugging endpoint during startup and distinguishes inactive endpoints from permission failures.
 - Review cards distinguish permanent deletion from the Recycle Bin, list deletion and transfer targets and verify pending approvals before showing decision buttons.
 - File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`.
 - Terminal waits distinguish old tail text from new output. Recent tool history skips its own lookups and pages backward with `offset`.
+
+### Migrating to 1.3.0
+
+Refresh **Plugins → Private Desktop → Tools** in ChatGPT and update any saved calls. The previous names have been removed.
+
+| Previous call | Current call |
+| --- | --- |
+| `browser_click` | `browser_action` with an explicit `action` such as `click`, or an `actions` array for a batch |
+| `browser_fill` | `browser_action` with `action=fill` and `value`. An empty value clears the field. |
+| `system_info` | `list_devices` with `local_only=true`. Read `devices[0]`. Remote calls require this flag to prevent peer enumeration. |
+| `process_info` | `list_processes` with `pid` alone. The result includes the identity and start time required by `kill_process`. |
+| `get_capabilities` | `get_config` with `include_capabilities=true`. Read `capabilities` for supported features. Version, mode, folders and edit limits are on the main response. |
 
 ## Version 1.2.3
 
@@ -112,7 +125,7 @@ Existing registered devices in `peers.json` remain compatible without modificati
 
 The server supports eight simultaneous reviews. Tunnel interruptions preserve pending requests; commands are never replayed.
 
-After updating, refresh the tools in ChatGPT if they still show an older schema. Verify the running version with `get_capabilities`.
+After updating, refresh the tools in ChatGPT if they still show an older schema. Verify the running version with `get_config`.
 
 ## Windows app
 
@@ -122,7 +135,7 @@ If Windows cannot load the connection status at startup, choose **Try again**. T
 
 The **Connection** tab groups connection and startup controls on one row when space permits. **Auto-connect** saves immediately and connects on app launch; hold **Shift** to skip it once. Disconnecting does not trigger another automatic connection. **Enable startup** / **Disable startup** controls future Windows sign-ins without stopping the current session. Disconnect before changing connection access settings.
 
-To rotate a key, create a restricted replacement in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. This stops active work, updates the DPAPI-encrypted profile and reconnects. Never paste the key into chat. The manager checks the active local tunnel's readiness endpoint. To verify end-to-end connectivity, use a tool such as `get_capabilities` in ChatGPT. TRUST always requires a separate manual, time-limited grant.
+To rotate a key, create a restricted replacement in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. This stops active work, updates the DPAPI-encrypted profile and reconnects. Never paste the key into chat. The manager checks the active local tunnel's readiness endpoint. To verify end-to-end connectivity, use a tool such as `get_config` in ChatGPT. TRUST always requires a separate manual, time-limited grant.
 
 For an existing source installation, run [scripts/Build-Private-Desktop-App.ps1](scripts/Build-Private-Desktop-App.ps1) in PowerShell 7 with `-CreateShortcuts`. The app is one executable with embedded controller/validator; backend dependencies remain in the installation directory. A copy of the executable can discover an existing managed installation via its startup task, or you can select its folder. It is not a standalone replacement for the Node/Python server.
 
@@ -154,8 +167,8 @@ The local `settings.json` (created from [settings.example.json](docs/examples/se
 
 | Mode | Behavior |
 | --- | --- |
-| ROUTINE | Authorized file reads and edits (including `read_binary`, non-executable `write_binary`, and hash-checked XLSX/XLS/XLSM edits), image/PDF previews, diagnostics, search, owned-session controls, unauthenticated public HTTPS `read_url` fetches, registered peer `device_status` checks, isolated `browser_open` sessions, `browser_attach` with `list_tabs=true`, expanded read-only Git/GitHub/system diagnostics, and owner-saved exact workspace commands run without prompts. Dangerous, destructive, authenticated-session, and arbitrary shell operations (`delete_file` unless opted in, `kill_process`, `set_config_value`, `shutdown`, executable binary writes, arbitrary `start_process`/`send_input`/`ssh`, `device_call`, attaching to signed-in tabs, `browser_resume`, and `browser_click`/`browser_fill` unless opted in) still require review. |
-| REVIEW | Requests require approval, with separate output review where applicable. Pure system metadata (`system_info`, `list_local_drives`) and safe owned-session teardown controls (`browser_close`, `stop_search`, `stop_process`, `resize_terminal`) run without prompts. |
+| ROUTINE | Authorized file reads and edits (including `read_binary`, non-executable `write_binary`, and hash-checked XLSX/XLS/XLSM edits), image/PDF previews, diagnostics, search, owned-session controls, unauthenticated public HTTPS `read_url` fetches, registered peer `device_status` checks, isolated `browser_open` sessions, `browser_attach` with `list_tabs=true`, expanded read-only Git/GitHub/system diagnostics, and owner-saved exact workspace commands run without prompts. Dangerous, destructive, authenticated-session, and arbitrary shell operations (`delete_file` unless opted in, `kill_process`, `set_config_value`, `shutdown`, executable binary writes, arbitrary `start_process`/`send_input`/`ssh`, `device_call`, attaching to signed-in tabs, `browser_resume`, and `browser_action` unless opted in) still require review. |
+| REVIEW | Requests require approval, with separate output review where applicable. Pure system metadata (`list_devices`, `list_local_drives`) and safe owned-session teardown controls (`browser_close`, `stop_search`, `stop_process`, `resize_terminal`) run without prompts. |
 | TRUST | Manually granted for one time-limited session; many operations including shell commands can run without review, but mandatory sensitive-operation reviews remain. Not recommended for a shared tunnel. |
 | UNRESTRICTED | Selectable in the Windows app **Approval mode** dropdown (shows a one-time warning and hides all approval/restriction checkboxes on Settings) or launched manually via `scripts/launchers/Start-Private-PC-Unrestricted.cmd`. Disables all approval prompts, output reviews, file path/hidden/protected/symlink/hardlink blocks, `writable` gate, `blockedTerms`, output redaction, shell/SSH allowlists, process name blocklist, and browser/URL origin/IP/download/credential-field restrictions. Loopback bridge authentication and DPAPI profile encryption stay active. |
 
@@ -182,9 +195,11 @@ Use Edge, Chrome, or Brave 144+ with native remote debugging enabled locally at 
 
 Use `browser_snapshot` with `query`, `role`, `tag` or `editable` for a smaller response. Filters omit page text by default. A snapshot gives you the browser ID, snapshot ID, page URL and each control’s reference and label. **Unused references stay valid on the same page** until navigation, reconnection or a new snapshot. Private Desktop checks each target again before input. A replacement must match the original control unambiguously, including its label, context and destination.
 
-Use `browser_click` with `action=check` or `uncheck` to request a specific state. For native dropdowns use `action=select` with an exact value or unique label. For a custom menu, open it with `include_snapshot=true` and choose an option from the returned references. Use `actions` for up to 20 ordered steps from one snapshot, including repeated input on the same control. A dispatched reference cannot be used in another call. Navigation or uncertainty always stops the batch. Set `stop_on_error=false` to continue after a definite failure.
+Use `browser_action` with `action=check` or `uncheck` to request a specific state. For native dropdowns use `action=select` with an exact value or unique label. For a custom menu, open it with `include_snapshot=true` and choose an option from the returned references. Use `actions` for up to 20 ordered steps from one snapshot, including repeated input on the same control. A dispatched reference cannot authorize another input call. Navigation or uncertainty always stops the batch. Set `stop_on_error=false` to continue after a definite failure.
 
 Check `status`, `verified` and the returned control state. A verified UI change such as a closed dialog does not prove that a server saved the change. A key press can complete without a visible change. If a result is `uncertain`, inspect the current state before taking further action. Never replay a completed or uncertain batch. A requested follow-up snapshot can be unavailable even when the action completed.
+
+For a delayed result, call `browser_wait` with the browser ID and one condition. Use `text` with `state=visible` (the default) or `hidden` for a case-insensitive phrase in rendered page text. For a control use its current `ref` with `enabled`, `disabled`, `checked`, `unchecked`, `expanded`, `collapsed`, `selected` or `unselected`. A used ref is still readable on the same snapshot. The wait preserves unused refs and never sends input. It waits up to 3 seconds by default (`wait_ms` from 100 to 15000). Only `matched` confirms the condition. A timeout or unavailable observation leaves it unconfirmed.
 
 ### Isolated browser
 

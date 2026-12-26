@@ -933,7 +933,7 @@ export function savedWorkspaceCommand(args:{
     !!args.command&&commands.includes(args.shell+" "+args.command);
 }
 
-const uri="ui://private-desktop/device-review-v7.html";
+const uri="ui://private-desktop/device-review-v8.html";
 export const reviewUI={ui:{resourceUri:uri},"openai/outputTemplate":uri};
 const mimeType="text/html;profile=mcp-app";
 const html=readFileSync(new URL("./terminal-review.html",import.meta.url),"utf8");

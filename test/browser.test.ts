@@ -52,11 +52,11 @@ test("browser tools are discoverable and require local consent for session creat
   t.after(async()=>{await client.close();await bridge.stop();});
   await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
   const names=(await client.listTools()).tools.map(x=>x.name);
-  for(const name of ["browser_open","browser_attach","browser_resume","browser_list","browser_navigate","browser_snapshot","browser_click","browser_fill","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
+  for(const name of ["browser_open","browser_attach","browser_resume","browser_list","browser_navigate","browser_snapshot","browser_action","browser_wait","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
   assert.equal(needsReview("browser_open",false,true,true,false),true);
   assert.equal(needsReview("browser_resume",false,true,true,false),true);
-  assert.equal(needsReview("browser_click",false,true,true,false),true);
-  assert.equal(needsReview("browser_fill",false,true,true,false),true);
+  assert.equal(needsReview("browser_action",false,true,true,false),true);
+  assert.equal(needsReview("browser_wait",false,true,false,false),false);
   assert.equal(needsReview("browser_snapshot",false,true,false,false),false);
   const result=await client.callTool({name:"browser_list",arguments:{}});
   assert.ok(!result.isError);

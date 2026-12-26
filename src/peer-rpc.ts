@@ -1,13 +1,17 @@
 import { z } from "zod";
 
-export const blockedPeerTools = new Set(["device_call", "device_status", "list_devices"]);
+// A peer may read this PC's system information, never enumerate or contact other peers.
+export function allowedPeerTool(tool:string,args:Record<string,unknown>){
+  if(tool==="list_devices")return args.local_only===true && Object.keys(args).length===1;
+  return tool!=="device_call" && tool!=="device_status";
+}
 
 export const peerRpcSchema = z.union([
   z.strictObject({ status: z.literal(true) }),
   z.strictObject({
-    tool: z.string().regex(/^[a-z][a-z0-9_]{0,70}$/).refine(n => !blockedPeerTools.has(n)),
+    tool: z.string().regex(/^[a-z][a-z0-9_]{0,70}$/),
     args: z.record(z.string(), z.unknown())
-  })
+  }).refine(({tool,args})=>allowedPeerTool(tool,args))
 ]);
 
 export type PeerRpcRequest = z.infer<typeof peerRpcSchema>;

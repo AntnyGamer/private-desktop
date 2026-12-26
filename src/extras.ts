@@ -518,7 +518,7 @@ export async function killReviewedProcess(pid:number,name:string,started:string,
     signal.throwIfAborted();
     const err=String(e?.stderr??e?.message??"");
     if(/cannot find a process/i.test(err))reject("Process not found or already exited.");
-    if(/Process changed/i.test(err))reject("Process identity changed since inspection. Run process_info again.");
+    if(/Process changed/i.test(err))reject("Process identity changed since inspection. Run list_processes with the exact pid again.");
     if(/Different owner/i.test(err))reject("Process belongs to a different Windows user.");
     if(/access is denied/i.test(err))reject("Windows denied termination of this process.");
     throw e;

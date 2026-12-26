@@ -37,7 +37,7 @@ if($Action -eq 'Status'){
         TaskState=if($task){[string]$task.State}else{'Not registered'}
         LastRun=if($task){(Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\').LastRunTime}else{$null}
     }
-    Write-Host 'Task state does not prove tunnel connectivity. Check get_capabilities from ChatGPT.'
+    Write-Host 'Task state does not prove tunnel connectivity. Check get_config from ChatGPT.'
     return
 }
 if(-not $task){throw 'No automatic startup task is registered. Use EnableStartup with an existing saved profile.'}

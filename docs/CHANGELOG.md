@@ -1,7 +1,8 @@
 # Changelog
 
-## Version 1.2.4
+## Version 1.3.0
 
+- Refresh the plugin after updating. Four consolidations and a new read-only `browser_wait` bring the model-visible catalog from 62 to 59 tools. Existing callers need to migrate to the new names and arguments.
 - Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout.
 - Unused references survive same-page edits. Snapshots prioritize dialogs and menus, and dropdown selection checks the full option list.
 - Native attachment detects a refreshed debugging endpoint during startup and distinguishes inactive endpoints from permission failures.

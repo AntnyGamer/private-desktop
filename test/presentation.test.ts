@@ -15,10 +15,12 @@ test("all desktop tools advertise readable titles and bounded invocation status 
   const info=client.getServerVersion();
   assert.equal(info?.title,"Private Desktop");
   assert.equal(info?.version,pkg.version);
-  for(const name of ["get_config","get_capabilities"]){
-    const reply=await client.callTool({name,arguments:{}});
+  for(const include_capabilities of [false,true]){
+    const reply=await client.callTool({name:"get_config",arguments:{include_capabilities}});
     assert.ok(!reply.isError);
-    assert.equal(JSON.parse((reply.content as {text:string}[])[0]!.text).version,pkg.version);
+    const config=JSON.parse((reply.content as {text:string}[])[0]!.text);
+    assert.equal(config.version,pkg.version);
+    assert.equal(!!config.capabilities,include_capabilities);
   }
   assert.deepEqual(info?.icons,[serverIcon]);
   const png=Buffer.from(serverIcon.src.split(",")[1]!,"base64");

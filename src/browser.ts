@@ -170,6 +170,8 @@ const withCloseTimeout=(promise:Promise<unknown>,ms=5000)=>{
 type Handle=ElementHandle<HTMLElement|SVGElement>;
 export type BrowserStepKind="click"|"fill"|"select"|"check"|"uncheck"|"hover"|"press";
 export type {SnapshotFilters};
+export const browserWaitStates=["visible","hidden","enabled","disabled","checked","unchecked","expanded","collapsed","selected","unselected"] as const;
+type BrowserWait={text?:string;ref?:string;state:typeof browserWaitStates[number];wait_ms:number};
 export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;key?:string;role?:string;context?:string;matchIndex?:number};
 export type ActionOptions={option?:string;key?:string;includeSnapshot?:boolean;snapshotQuery?:string;onDispatch?:()=>void};
 export type BatchOptions=ActionOptions&{stopOnError?:boolean};
@@ -813,6 +815,63 @@ export class BrowserSessions{
         }
       }
       throw lastError;
+    });
+  }
+  async wait(id:string,{text,ref,state,wait_ms}:BrowserWait,signal:AbortSignal){
+    const textState=state==="visible"||state==="hidden";
+    if(textState?(!text||ref!==undefined):(!ref||text!==undefined))
+      reject("Use text with visible or hidden, or a current ref with a control state.");
+    if(text&&!this.unrestricted&&redact(text)!==text)reject("Do not wait for credentials or secrets.");
+    return this.use(id,signal,async e=>{
+      const started=performance.now(),deadline=started+wait_ms;
+      const target=ref?e.targets.get(ref):undefined;
+      if(ref&&!target)reject("Unknown or expired reference. Inspect the page again.");
+      const result=(status:"matched"|"timed_out"|"unavailable")=>({
+        browser:id,status,matched:status==="matched",state,waitedMs:Math.round(performance.now()-started)
+      });
+      const needle=text?.replace(/\s+/g," ").toLowerCase();
+      const probe=async()=>{
+        if(needle!==undefined){
+          // Compare only rendered, redacted content. Never confirm absence from a partial page.
+          const page=await e.page.evaluate(({origin,unrestricted})=>{
+            if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");
+            if(!document.body||document.readyState==="loading"||!document.body.getClientRects().length)return null;
+            const body=document.body.innerText;
+            return {text:body.slice(0,120000),truncated:body.length>120000};
+          },{origin:e.origin,unrestricted:this.unrestricted});
+          if(!page)return null;
+          const rendered=this.unrestricted?page.text:redact(page.text);
+          const present=rendered.replace(/\s+/g," ").toLowerCase().includes(needle);
+          if(!present&&page.truncated)return null;
+          return present===(state==="visible");
+        }
+        if(!target||!e.inspection||e.generation!==e.snapshotGeneration||e.page.url()!==e.snapshotUrl)return null;
+        const current=await e.inspection.evaluate((dom,i)=>dom.observe(i),target.index);
+        if(!current)return null;
+        switch(state){
+          case "enabled":case "disabled":return current.disabled===(state==="disabled");
+          case "checked":case "unchecked":return current.checked===undefined?null:!current.indeterminate&&current.checked===(state==="checked");
+          case "expanded":case "collapsed":return current.expanded===undefined?null:current.expanded===(state==="expanded");
+          case "selected":case "unselected":return current.selected===undefined?null:current.selected===(state==="selected");
+          default:return null;
+        }
+      };
+      let last:boolean|null=null;
+      for(let pause=50;performance.now()<deadline;pause=Math.min(300,pause*2)){
+        signal.throwIfAborted();
+        this.ensureScope(e);
+        const generation=e.generation;
+        const observed=await bounded(probe(),deadline-performance.now());
+        signal.throwIfAborted();
+        this.ensureScope(e);
+        if(ref&&e.generation!==e.snapshotGeneration)return result("unavailable");
+        last=generation===e.generation?observed??null:null;
+        if(last===true)return result("matched");
+        const remaining=deadline-performance.now();
+        if(remaining<20)break;
+        await delay(Math.min(pause,remaining-15),undefined,{signal});
+      }
+      return result(last===null?"unavailable":"timed_out");
     });
   }
   private targetFor(e:Entry,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option:string|undefined){

@@ -375,5 +375,14 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       current.type!==original.type||current.role!==original.role)return {panel};
     return {panel,current,matched:data.matched,hovered:el.matches(":hover"),focusChanged:!focused&&el.matches(":focus")};
   }
-  return {state,resolve,before,after};
+  // Read-only checks can observe a used ref without rearming it or taking a snapshot.
+  function observe(index:number){
+    const el=resolve(index);
+    if(!el||!isVisible(el))return;
+    const current=describe(el);
+    if(current.blocked||identity(current)!==identity(state.descriptors[index]!))return;
+    const {disabled,checked,indeterminate,expanded,selected}=current;
+    return {disabled,checked,indeterminate,expanded,selected};
+  }
+  return {state,resolve,before,after,observe};
 }

@@ -23,9 +23,9 @@ test("DPAPI and peer relay: live loopback discovery, read and recursive routing 
   const status=JSON.parse(await proxy({status:true}));
   assert.ok(status.tools.includes("device_call"));
   assert.ok(status.tools.includes("edit_spreadsheet"));
-  const result=JSON.parse(await proxy({tool:"get_capabilities",args:{}}));
+  const result=JSON.parse(await proxy({tool:"get_config",args:{include_capabilities:true}}));
   assert.equal(result.result.isError,undefined);
-  assert.ok(JSON.parse(result.result.content[0].text).formats.includes("xls"));
+  assert.ok(JSON.parse(result.result.content[0].text).capabilities.formats.includes("xls"));
   await assert.rejects(()=>proxy({tool:"device_call",args:{}}));
 });
 
@@ -178,8 +178,8 @@ test("direct pairing: TLS 1.3 pin verification, single-use code, lockout, RPC, a
   // Status and tool calls succeed over pinned TLS 1.3; recursive device_call refused.
   const status=JSON.parse(await exchangeDirectPeer(paired,paired.token,{status:true},signal));
   assert.equal(status.version,"2.6.0");
-  assert.ok(status.tools.includes("get_capabilities"));
-  const caps=JSON.parse(await exchangeDirectPeer(paired,paired.token,{tool:"get_capabilities",args:{}},signal));
+  assert.ok(status.tools.includes("get_config"));
+  const caps=JSON.parse(await exchangeDirectPeer(paired,paired.token,{tool:"get_config",args:{include_capabilities:true}},signal));
   assert.equal(caps.result.isError,undefined);
   const recursive=JSON.parse(await exchangeDirectPeer(paired,paired.token,{tool:"device_call",args:{}},signal));
   assert.equal(recursive.code,"invalid_request");
