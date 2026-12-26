@@ -4,6 +4,11 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, archives, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome/Brave tabs.
 
+## Version 1.2.2
+
+- **Compact Windows UI:** Content-sized cards and header, tighter navigation and resource limits, and notification footer hidden when empty.
+- **Tab rendering:** Composite native child painting, defer repaint until layout completes, and restore redraw even if layout fails.
+
 ## Version 1.2.1
 
 - **Faster startup & instant tab switching (Windows app):** Deferred layout across `PrivateDesktopManager` construction (holding `CardPanel`/`BufferedTable`/`BufferedTabPage`, updating wrap widths and mode visibility before releasing layout, and keeping inactive tabs `Settings`/`Advanced`/`Devices` suspended until first visit), cached GDI `Font` objects (`FontKey` cache), pre-clamped initial window height before `Show()`, overlapped `pwsh.exe` controller warmup during `OnLoad` on visible launches, and guarded `PillLabel.SetStyle` / `UpdateWrapWidths` against no-op work. Warm constructor + `Show` dropped from **3,432 ms → 781 ms** (**4.4× faster**; constructor alone **2,649 ms → 210 ms**, **12.6× faster**).

@@ -1,5 +1,10 @@
 # Changelog
 
+## Version 1.2.2
+
+- **Compact Windows UI:** Content-sized cards and header, tighter navigation and resource limits, and notification footer hidden when empty.
+- **Tab rendering:** Composite native child painting, defer repaint until layout completes, and restore redraw even if layout fails.
+
 ## Version 1.2.1
 
 - **Windows app startup performance (4.4× faster warm `ctor + Show`):** Suspended layout across `CardPanel`, `BufferedTable`, `BufferedTabPage`, `header`, `noticeBar`, `tabs`, and the `Form` during construction; moved `UpdateWrapWidths()` and `UpdateModeVisibility()` ahead of layout release (eliminating a 1.23 s `MaximumSize` cascade and 221 ms visibility cascade); kept inactive tabs (`Settings`, `Advanced`, `Devices`) suspended until first visit; pre-clamped initial `ClientSize` height before `Show()`; cached GDI `Font` instances by `(family, size, style)` (removing per-paint `Font` allocation/disposal in `BufferedTabs.OnPaint`); skipped no-op updates in `PillLabel.SetStyle()` and `UpdateWrapWidths()`; and added `PrewarmController()` in `OnLoad` on visible launches to boot the embedded `pwsh.exe` controller in parallel with `Show()`. Warm constructor dropped **2,649 ms → 210 ms** (12.6× faster), `Show()` dropped **783 ms → 571 ms**, and combined `ctor + Show` dropped **3,432 ms → 781 ms**.
