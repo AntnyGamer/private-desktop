@@ -191,7 +191,7 @@ function Sync-NodeDependencies([string]$installRoot, [string]$nodeExe, [string]$
 function Test-PackageFieldTargetsPrefix($value, [string]$prefix) {
     if ($null -eq $value) { return $false }
     if ($value -is [string]) {
-        $norm = $value.Replace('\', '/').TrimStart('./')
+        $norm = $value.Replace('\', '/') -replace '^\./', ''
         return $norm.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
     }
     if ($value -is [System.Collections.IDictionary]) {
@@ -208,6 +208,44 @@ function Test-PackageFieldTargetsPrefix($value, [string]$prefix) {
         }
     }
     return $false
+}
+function Collect-ExportConditionTargets($node, [string]$condition, [Collections.Generic.List[string]]$out) {
+    if ($null -eq $node) { return }
+    if ($node -is [string]) { $out.Add($node); return }
+    if ($node -is [System.Collections.IDictionary]) {
+        if ($node.ContainsKey($condition)) {
+            Collect-ExportConditionTargets $node[$condition] $condition $out
+        } elseif ($node.ContainsKey('default')) {
+            Collect-ExportConditionTargets $node['default'] $condition $out
+        }
+        return
+    }
+    if ($node -is [System.Collections.IEnumerable]) {
+        foreach ($item in $node) { Collect-ExportConditionTargets $item $condition $out }
+    }
+}
+function Get-PackageImportTargets([hashtable]$pkg) {
+    $targets = [Collections.Generic.List[string]]::new()
+    if (-not $pkg.ContainsKey('exports')) { return $targets }
+    $exp = $pkg['exports']
+    if ($exp -is [System.Collections.IDictionary]) {
+        $hasSubpaths = $false
+        foreach ($k in $exp.Keys) {
+            $ks = [string]$k
+            if ($ks -eq '.' -or $ks.StartsWith('./')) { $hasSubpaths = $true; break }
+        }
+        if ($hasSubpaths) {
+            foreach ($k in $exp.Keys) {
+                if (([string]$k) -ceq './package.json') { continue }
+                Collect-ExportConditionTargets $exp[$k] 'import' $targets
+            }
+        } else {
+            Collect-ExportConditionTargets $exp 'import' $targets
+        }
+    } else {
+        Collect-ExportConditionTargets $exp 'import' $targets
+    }
+    return $targets
 }
 function Test-PackageJsonReferencesPrefix([hashtable]$pkg, [string]$prefix) {
     foreach ($field in @('main','module','bin','browser')) {
@@ -414,17 +452,21 @@ function Optimize-NodeModules([string]$installRoot, [switch]$OmitTypes) {
                 Remove-Item -LiteralPath $exDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
-        # On ESM runtime-only installs, remove redundant dist/cjs when exports provide ESM import targets outside dist/cjs
-        # and dist/esm (or top-level ESM entry) exists.
+        # On ESM runtime-only installs, remove redundant dist/cjs when exports resolve ESM imports outside dist/cjs
+        # and at least one concrete ESM target exists on disk.
         if ($OmitTypes -and $rootIsEsm -and $pkg.ContainsKey('exports')) {
             $cjsDir = Join-Path $dir 'dist\cjs'
-            $esmDir = Join-Path $dir 'dist\esm'
-            $hasNonCjsImport = (Test-PackageFieldTargetsPrefix $pkg['exports'] 'dist/esm/') -or
-                (($pkg['type'] -ceq 'module') -and -not (Test-PackageFieldTargetsPrefix $pkg['exports'] 'dist/cjs/'))
-            $hasEsmAlt = (Test-Path -LiteralPath $esmDir -PathType Container) -or
-                (($pkg['type'] -ceq 'module') -and [IO.File]::Exists((Join-Path $dir 'dist\index.js')))
-            if ($hasNonCjsImport -and $hasEsmAlt -and (Test-Path -LiteralPath $cjsDir -PathType Container) -and -not (Test-ReparsePath $cjsDir)) {
-                Remove-Item -LiteralPath $cjsDir -Recurse -Force -ErrorAction SilentlyContinue
+            if ((Test-Path -LiteralPath $cjsDir -PathType Container) -and -not (Test-ReparsePath $cjsDir)) {
+                $importTargets = @(Get-PackageImportTargets $pkg | ForEach-Object { $_.Replace('\', '/') -replace '^\./', '' })
+                $noneInCjs = $importTargets.Count -gt 0 -and -not ($importTargets | Where-Object { $_.StartsWith('dist/cjs/', [StringComparison]::OrdinalIgnoreCase) })
+                $hasConcreteTarget = $false
+                foreach ($t in $importTargets) {
+                    if ($t.Contains('*')) { continue }
+                    if ([IO.File]::Exists((Join-Path $dir ($t.Replace('/', '\'))))) { $hasConcreteTarget = $true; break }
+                }
+                if ($noneInCjs -and $hasConcreteTarget) {
+                    Remove-Item -LiteralPath $cjsDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
             $typesDir = Join-Path $dir 'dist\types'
             if ((Test-Path -LiteralPath $typesDir -PathType Container) -and -not (Test-ReparsePath $typesDir)) {
@@ -604,7 +646,9 @@ function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip) {
         $scanFiles = @(Get-ChildItem -LiteralPath $srcDir -File -Filter '*.py' -ErrorAction SilentlyContinue) +
             @(Get-ChildItem -LiteralPath $sitePackages -Recurse -File -Filter '*.py' -ErrorAction SilentlyContinue |
                 Where-Object { -not $_.FullName.StartsWith($lxmlDir + '\', [StringComparison]::OrdinalIgnoreCase) })
-        $lxmlRefs = Select-String -LiteralPath $scanFiles.FullName -Pattern 'lxml\.(html|objectify|isoschematron)|from\s+lxml\s+import\s+.*\b(html|objectify|isoschematron)\b' -ErrorAction SilentlyContinue
+        $lxmlRefs = if ($scanFiles.Count -gt 0) {
+            Select-String -LiteralPath $scanFiles.FullName -Pattern 'lxml\.(html|objectify|isoschematron)|from\s+lxml\s+import\s+.*\b(html|objectify|isoschematron)\b' -ErrorAction SilentlyContinue
+        } else { @() }
         $usedSubpkgs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($hit in $lxmlRefs) {
             foreach ($name in @('html','objectify','isoschematron')) {

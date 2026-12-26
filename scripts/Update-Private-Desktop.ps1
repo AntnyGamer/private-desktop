@@ -417,7 +417,6 @@ function Invoke-ConditionalBuildAndDeps {
     Push-Location -LiteralPath $installRoot
     try {
         $marker = Join-Path $installRoot 'node_modules\.private-desktop-lock'
-        $lockHash = (Get-FileHash -LiteralPath (Join-Path $installRoot 'package-lock.json') -Algorithm SHA256).Hash
         $existingMarker = if ([IO.File]::Exists($marker) -and -not (Test-ReparsePath $marker)) { [IO.File]::ReadAllText($marker).Trim() } else { '' }
         # Preserve explicit -IncludeDev installations; upgrade legacy bare-hash or runtime-only installs to omit devDeps.
         $preserveDev = $existingMarker.EndsWith('|dev=1', [StringComparison]::Ordinal)
