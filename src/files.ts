@@ -149,6 +149,11 @@ async function readAt(h:FileHandle,b:Buffer,pos:number,length:number){
     count+=part.bytesRead;
   }
 }
+async function readAtByte(h: FileHandle, position: number): Promise<number> {
+  const byte = Buffer.alloc(1);
+  await readAt(h, byte, position, 1);
+  return byte[0]!;
+}
 // Reverse 8 KiB chunk scan for tail reads on huge UTF-8 files (O(tail bytes), no full decode/hash).
 async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: number, signal?: AbortSignal): Promise<{ startByte: number; matched: number }> {
   if (lineCount <= 0 || size <= 0) return { startByte: size, matched: 0 };
@@ -160,11 +165,14 @@ async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: n
     const take = Math.min(chunk.length, pos);
     pos -= take;
     await readAt(h, chunk, pos, take);
+    let nextByte = pos + take < size ? (await readAtByte(h, pos + take)) : -1;
     for (let i = take - 1; i >= 0; i--) {
-      // Like the decoded path, split on LF and do not count a trailing empty line.
-      if (chunk[i]===10 && pos+i<size-1 && ++breaks===lineCount) {
-        return { startByte: pos+i+1, matched: breaks };
+      const byte = chunk[i]!;
+      // LF ends both LF and CRLF lines; a CR not followed by LF ends a CR line.
+      if (pos + i < size - 1 && (byte === 10 || (byte === 13 && nextByte !== 10)) && ++breaks === lineCount) {
+        return { startByte: pos + i + 1, matched: breaks };
       }
+      nextByte = byte;
     }
   }
   return { startByte: 0, matched: breaks+1 };
@@ -177,12 +185,15 @@ async function findLineStartBytes(h: FileHandle, size: number, targetLine: numbe
   let breaks = 0;
   while (pos < size) {
     signal?.throwIfAborted();
-    const take = Math.min(chunk.length, size - pos);
-    await readAt(h, chunk, pos, take);
-    const part = chunk.subarray(0, take);
-    if (part.includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
-    for (let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)) {
-      if (++breaks===targetLine) return pos+i+1;
+    const take = Math.min(chunk.length - 1, size - pos);
+    await readAt(h, chunk, pos, Math.min(take + 1, size - pos));
+    const part = chunk.subarray(0, Math.min(take + 1, size - pos));
+    if (part.subarray(0, take).includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
+    for (let i = 0; i < take; i++) {
+      const byte = part[i]!;
+      if (byte === 10 || (byte === 13 && part[i + 1] !== 10)) {
+        if (++breaks === targetLine) return pos + i + 1;
+      }
     }
     pos += take;
   }
@@ -213,24 +224,28 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
     }else if(fastSeek){
       startByte=await findLineStartBytes(h,n,start,signal);
     }else{
-      const chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
+      const chunk=Buffer.alloc(1024*1024+1),hash=createHash("sha256");
       const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
       let total=0,last=-1,found=offset===0?0:undefined;
       for(let pos=0;pos<n;){
         signal?.throwIfAborted();
-        const size=Math.min(chunk.length,n-pos);
-        await readAt(h,chunk,pos,size);
+        const size=Math.min(chunk.length-1,n-pos);
+        await readAt(h,chunk,pos,Math.min(size+1,n-pos));
         const part=chunk.subarray(0,size);
         if(part.includes(0))reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
         try{decoder.decode(part,{stream:true});}catch{reject("Invalid UTF-8 text.");}
         hash.update(part);last=part[size-1]!;
-        for(let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)){
-          if(++total===offset)found=pos+i+1;
+        for(let i=0;i<size;i++){
+          const byte=part[i]!;
+          const next= i+1<size ? part[i+1] : pos+size<n ? chunk[size] : -1;
+          if(byte===10 || (byte===13 && next!==10)){
+            if(++total===offset)found=pos+i+1;
+          }
         }
         pos+=size;
       }
       try{decoder.decode();}catch{reject("Invalid UTF-8 text.");}
-      totalLines=total+(n>0 && last!==10?1:0);
+      totalLines=total+(n>0 && last!==10 && last!==13?1:0);
       sha256=hash.digest("hex");
       start=offset<0?Math.max(0,totalLines+offset):Math.min(offset,totalLines);
       startByte=start===totalLines?n:(found??await findLineStartBytes(h,n,start,signal));
@@ -240,9 +255,11 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
     let end=start,used=0,pos=0;
     const parts:string[]=[];
     while(end-start<limit&&pos<selected.length){
-      const nl=selected.indexOf(10,pos);
+      const lf=selected.indexOf(10,pos),cr=selected.indexOf(13,pos);
+      const nl=lf<0?cr:cr<0?lf:Math.min(lf,cr);
       if(nl<0&&startByte+selected.length<n)break;
-      const after=nl<0?selected.length:nl+1;
+      if(nl===selected.length-1&&selected[nl]===13&&startByte+selected.length<n)break;
+      const after=nl<0?selected.length:nl+(selected[nl]===13&&selected[nl+1]===10?2:1);
       const text=decode(selected.subarray(pos,after),"utf-8");
       const cost=Math.max(JSON.stringify(text).length,after-pos);
       if(used+cost>budget)break;
@@ -278,16 +295,21 @@ async function readLinesGuarded(p:string,path:string,offset:number,limit:number,
     const {b,n,stamp}=await bytes(p,0,maxEdit,true,stat,signal);
     const encoding=detectBomEncoding(b);
     const text=decode(b,encoding);
-    // Count lines without building an array of every line in a large file.
+    // Treat CRLF as one separator and also support standalone CR and LF.
+    const lineEnd=(from:number)=>{
+      const lf=text.indexOf("\n",from),cr=text.indexOf("\r",from);
+      const at=lf<0?cr:cr<0?lf:Math.min(lf,cr);
+      return at<0?text.length:at+(text[at]==="\r"&&text[at+1]==="\n"?2:1);
+    };
     let totalLines=0;
-    for(let i=0;i<text.length;){const nl=text.indexOf("\n",i);totalLines++;if(nl<0)break;i=nl+1;}
+    for(let i=0;i<text.length;){totalLines++;const after=lineEnd(i);if(after===text.length)break;i=after;}
     const start=offset<0?Math.max(0,totalLines+offset):Math.min(offset,totalLines);
     let pos=0;
-    for(let i=0;i<start;i++){const nl=text.indexOf("\n",pos);pos=nl<0?text.length:nl+1;}
+    for(let i=0;i<start;i++)pos=lineEnd(pos);
     const first=pos;
     let end=start,used=0;
     while(end<totalLines && end-start<limit){
-      const nl=text.indexOf("\n",pos),after=nl<0?text.length:nl+1;
+      const after=lineEnd(pos);
       const size=lineJsonBudgetCost(text,pos,after);
       if(used+size>budget)break;
       used+=size;end++;pos=after;
