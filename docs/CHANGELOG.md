@@ -5,6 +5,9 @@
 - Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout.
 - Unused references survive same-page edits. Snapshots prioritize dialogs and menus, and dropdown selection checks the full option list.
 - Native attachment detects a refreshed debugging endpoint during startup and distinguishes inactive endpoints from permission failures.
+- Review cards distinguish permanent deletion from the Recycle Bin, list deletion and transfer targets and verify pending approvals before showing decision buttons.
+- File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`.
+- Terminal waits distinguish old tail text from new output. Recent tool history skips its own lookups and pages backward with `offset`.
 
 ## Version 1.2.3
 

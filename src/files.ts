@@ -23,14 +23,6 @@ async function bytes(p: string, offset: number, size: number, whole = false, pri
   const s = prior??await checked(p);
   if (!s.isFile() || (whole && s.size > BigInt(size))) reject("Expected a regular file within the editing limit.");
   const h = await open(p,"r");
-  const detect = async (buf: Buffer, readLen: number, readStart: number, fileSize: number): Promise<TextEncoding | undefined> => {
-    if (!detectEncoding) return undefined;
-    if (fileSize < 2) return "utf-8";
-    if (readStart === 0 && readLen >= 2) return detectBomEncoding(buf.subarray(0, 2));
-    const bom = Buffer.alloc(2);
-    const { bytesRead: bomRead } = await h.read(bom, 0, 2, 0);
-    return detectBomEncoding(bom.subarray(0, bomRead));
-  };
   try {
     const now = await h.stat({ bigint: true });
     if (s.ino !== now.ino || s.dev !== now.dev || (!isUnrestricted() && now.nlink !== 1n) || !now.isFile() || s.size!==now.size || s.mtimeNs!==now.mtimeNs || s.ctimeNs!==now.ctimeNs || (whole && now.size>BigInt(size))) reject("File changed or linked.");
@@ -51,12 +43,30 @@ async function bytes(p: string, offset: number, size: number, whole = false, pri
       if(!part.bytesRead)break;
       bytesRead+=part.bytesRead;
     }
-    const encoding = await detect(b, bytesRead, start, n);
+    let encoding:TextEncoding|undefined,textStart=0;
+    if(detectEncoding){
+      let bom=b;
+      if(start>0 && n>=2){
+        bom=Buffer.alloc(2);
+        await readAt(h,bom,0,2);
+      }
+      encoding=detectBomEncoding(bom);
+      if(encoding!=="utf-8" && start>0){
+        textStart=Math.min(start%2,b.length);
+        // Skip a partial pair only for an arbitrary offset inside a valid character.
+        // A stray low surrogate at a page boundary must still fail decoding.
+        if(textStart+2<=b.length && (utf16Unit(b,textStart,encoding)&0xfc00)===0xdc00){
+          const priorUnit=Buffer.alloc(2);
+          await readAt(h,priorUnit,start+textStart-2,2);
+          if((utf16Unit(priorUnit,0,encoding)&0xfc00)===0xd800)textStart+=2;
+        }
+      }
+    }
     const after=await h.stat({bigint:true});
     if(after.size!==now.size || after.mtimeNs!==now.mtimeNs || after.ctimeNs!==now.ctimeNs ||
         (!isUnrestricted() && after.nlink!==1n) || bytesRead!==b.length || (whole && (bytesRead!==n || n>size)))
       reject("File changed during read.");
-    return { b: b.subarray(0,bytesRead), start, n, stamp: [now.dev,now.ino,now.size,now.mtimeNs,now.ctimeNs].join("-"), encoding };
+    return { b: b.subarray(0,bytesRead), start, n, stamp: [now.dev,now.ino,now.size,now.mtimeNs,now.ctimeNs].join("-"), encoding, textStart };
   } finally { await h.close(); }
 }
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -68,15 +78,15 @@ function detectBomEncoding(buf: Buffer): TextEncoding {
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return "utf-16be";
   return "utf-8";
 }
-function decode(b: Buffer, encoding?: TextEncoding) {
-  const enc = encoding ?? detectBomEncoding(b);
-  if (enc === "utf-16le") {
-    try { return utf16leDecoder.decode(b.length >= 2 && b[0] === 0xff && b[1] === 0xfe ? b.subarray(2) : b); }
-    catch { reject("Invalid UTF-16LE text. Use the binary tools."); }
-  }
-  if (enc === "utf-16be") {
-    try { return utf16beDecoder.decode(b.length >= 2 && b[0] === 0xfe && b[1] === 0xff ? b.subarray(2) : b); }
-    catch { reject("Invalid UTF-16BE text. Use the binary tools."); }
+function utf16Unit(b:Buffer,i:number,encoding:TextEncoding){
+  return encoding==="utf-16le"?b.readUInt16LE(i):b.readUInt16BE(i);
+}
+function decode(b: Buffer, encoding=detectBomEncoding(b), atStart=true) {
+  if (encoding !== "utf-8") {
+    const decoder=encoding==="utf-16le"?utf16leDecoder:utf16beDecoder;
+    const start=atStart && detectBomEncoding(b)===encoding?2:0;
+    try { return decoder.decode(b.subarray(start)); }
+    catch { reject("Invalid "+encoding.toUpperCase()+" text. Use the binary tools."); }
   }
   if (b.includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
   try{return utf8FatalDecoder.decode(b);}catch{reject("Invalid UTF-8 text. Use a supported encoding or the binary tools.");}
@@ -99,34 +109,30 @@ export async function readText(path: string, offset: number, length: number, kno
 async function readGuarded(p:string,path:string,offset:number,length:number,known?:string,signal?:AbortSignal){
     const prior=known?await checked(p):undefined;
     if(prior?.isFile() && stampOf(prior)===known)return {path,unchanged:true,stamp:known,size:undefined as number|undefined,next:undefined as number|null|undefined,text:undefined as string|undefined,encoding:undefined as TextEncoding|undefined,sha256:undefined as string|undefined};
-    const { b, start, n, stamp, encoding="utf-8" } = await bytes(p, offset, length, false, prior, signal, false, true);
+    const { b, start, n, stamp, encoding="utf-8", textStart } = await bytes(p, offset, length, false, prior, signal, false, true);
     const isUtf16=encoding!=="utf-8";
-    let a = 0, end = b.length;
-    if (isUtf16) {
-      if (start === 0 && end >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) a = 2;
-      else if (start > 0 && (start + a) % 2 !== 0) a++;
-      if (start + end < n && (end - a) % 2 !== 0) end--;
-    } else {
-      if (start > 0) while (a < end && (b[a]! & 192) === 128) a++;
-      if (start + end < n && end) {
-        let i = end - 1;
-        while (i > a && (b[i]! & 192) === 128) i--;
-        const c = b[i]!;
-        if (end-i < (c>=240 ? 4 : c>=224 ? 3 : c>=192 ? 2 : 1)) end=i;
+    let a=textStart,end=b.length;
+    if(!isUtf16 && start>0)while(a<end && (b[a]!&192)===128)a++;
+    function boundary(stop:number){
+      if(isUtf16){
+        stop-=(stop-a)%2;
+        if(stop>=a+2 && (utf16Unit(b,stop-2,encoding)&0xfc00)===0xd800)stop-=2;
+      }else if(stop>a){
+        let i=stop-1;
+        while(i>a && (b[i]!&192)===128)i--;
+        const c=b[i]!;
+        if(stop-i<(c>=240?4:c>=224?3:c>=192?2:1))stop=i;
       }
+      return stop;
     }
-    let text=decode(b.subarray(a,end), encoding);
-    // Control characters can expand sixfold when serialized. Keep byte cursors
-    // aligned with the actual returned character prefix.
+    // Never discard an incomplete character at EOF. The fatal decoder must reject it.
+    if(start+end<n)end=boundary(end);
+    let text=decode(b.subarray(a,end),encoding,start===0);
     const budget=Math.min(90000,length*2);
-    while(JSON.stringify(text).length>budget && end-a>(isUtf16?4:4)){
-      end=a+Math.floor((end-a)/2);
-      if (isUtf16) {
-        if ((end - a) % 2 !== 0) end--;
-      } else {
-        while(end>a && (b[end]! & 192)===128)end--;
-      }
-      text=decode(b.subarray(a,end), encoding);
+    while(JSON.stringify(text).length>budget && end-a>4){
+      // Four bytes always fit the first complete Unicode scalar.
+      end=boundary(a+Math.max(4,Math.floor((end-a)/2)));
+      text=decode(b.subarray(a,end),encoding,start===0);
     }
     const atStart = start === 0;
     return { path, unchanged: undefined as boolean | undefined, stamp, size:n, next: start+end<n ? start+end : null, text,
@@ -149,21 +155,19 @@ async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: n
   const chunk = Buffer.alloc(8192);
   let pos = size;
   let breaks = 0;
-  let after = -1;
   while (pos > 0) {
     signal?.throwIfAborted();
     const take = Math.min(chunk.length, pos);
     pos -= take;
     await readAt(h, chunk, pos, take);
     for (let i = take - 1; i >= 0; i--) {
-      const b = chunk[i]!;
-      if (after !== -1 && (b === 10 || (b === 13 && after !== 10)) && ++breaks === lineCount) {
-        return { startByte: pos + i + 1, matched: breaks };
+      // Like the decoded path, split on LF and do not count a trailing empty line.
+      if (chunk[i]===10 && pos+i<size-1 && ++breaks===lineCount) {
+        return { startByte: pos+i+1, matched: breaks };
       }
-      after = b;
     }
   }
-  return { startByte: 0, matched: breaks + (size > 0 && after !== 10 ? 1 : 0) };
+  return { startByte: 0, matched: breaks+1 };
 }
 // Raw-byte forward newline scan for deep offsets on huge UTF-8 files (skips UTF-8 decode & SHA-256).
 async function findLineStartBytes(h: FileHandle, size: number, targetLine: number, signal?: AbortSignal): Promise<number> {
@@ -171,27 +175,14 @@ async function findLineStartBytes(h: FileHandle, size: number, targetLine: numbe
   const chunk = Buffer.alloc(262144);
   let pos = 0;
   let breaks = 0;
-  let prev = -1;
   while (pos < size) {
     signal?.throwIfAborted();
     const take = Math.min(chunk.length, size - pos);
     await readAt(h, chunk, pos, take);
     const part = chunk.subarray(0, take);
     if (part.includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
-    if (prev !== 10 && prev !== 13 && part.indexOf(13) === -1) {
-      // Fast SIMD path for LF-only chunks when no line break carries over from the prior chunk.
-      for (let i = part.indexOf(10); i !== -1; i = part.indexOf(10, i + 1)) {
-        if (++breaks === targetLine) return pos + i + 1;
-      }
-      prev = -1;
-    } else {
-      for (let i = 0; i < take; i++) {
-        const b = part[i]!;
-        if ((prev === 10 || (prev === 13 && b !== 10)) && ++breaks === targetLine) {
-          return pos + i;
-        }
-        prev = b;
-      }
+    for (let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)) {
+      if (++breaks===targetLine) return pos+i+1;
     }
     pos += take;
   }
@@ -210,79 +201,45 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
     const bom=Buffer.alloc(Math.min(2,n));
     if(bom.length>0)await readAt(h,bom,0,bom.length);
     const encoding=detectBomEncoding(bom);
-    // Fast path for huge UTF-8 files when full hash & exact totalLines aren't requested.
-    if(encoding==="utf-8" && !includeSha256 && (offset < 0 && Math.abs(offset) <= 2000 || offset >= 0)){
-      const startByte = offset < 0
-        ? (await findLastLinesStartBytes(h, n, Math.abs(offset), signal)).startByte
-        : await findLineStartBytes(h, n, offset, signal);
-      const selected=Buffer.alloc(Math.min(n-startByte,budget+1));
-      if(selected.length>0)await readAt(h,selected,startByte,selected.length);
-      let pos=0,used=0,linesRead=0;
-      const parts:string[]=[];
-      const maxLines=offset<0?Math.abs(offset):limit;
-      while(linesRead<maxLines && pos<selected.length){
-        const nl=selected.indexOf(10,pos);
-        if(nl<0 && startByte+selected.length<n)break;
-        const after=nl<0?selected.length:nl+1;
-        const text=decode(selected.subarray(pos,after),"utf-8");
-        const cost=Math.max(JSON.stringify(text).length,after-pos);
-        if(used+cost>budget)break;
-        used+=cost;parts.push(text);linesRead++;pos=after;
-      }
-      if(startByte<n && linesRead===0)reject("A line exceeds the response budget. Use byte pagination.");
-      signal?.throwIfAborted();
-      const after=await h.stat({bigint:true});
-      if(stampOf(after)!==stampOf(now)||(!isUnrestricted() && after.nlink!==1n))reject("File changed during line scan.");
-      const endByte=startByte+pos;
-      return {path,stamp:stampOf(now),size:n,startLine:offset<0?undefined:offset+1,lineCount:linesRead,
-        nextLine:offset<0?null:(endByte<n?offset+linesRead:null),text:parts.join(""),
-        fastSeek:true,sha256:undefined as string|undefined};
-    }
-    const chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
-    const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
-    let total=0,last=-1,startByte=offset===0?0:undefined as number|undefined;
-    if(encoding!=="utf-8"){
-      // Bounded UTF-16 large-file fallback: reject > maxEdit for full-scan mode.
-      reject("Large UTF-16 file exceeds the in-memory line limit; use byte pagination.");
-    }
-    for(let pos=0;pos<n;){
-      signal?.throwIfAborted();
-      const size=Math.min(chunk.length,n-pos);
-      await readAt(h,chunk,pos,size);
-      const part=chunk.subarray(0,size);
-      if(part.includes(0))reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
-      try{decoder.decode(part,{stream:true});}catch{reject("Invalid UTF-8 text.");}
-      hash.update(part);last=part[size-1]!;
-      for(let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)){
-        total++;
-        if(total===offset)startByte=pos+i+1;
-      }
-      pos+=size;
-    }
-    try{decoder.decode();}catch{reject("Invalid UTF-8 text.");}
-    if(n&&last!==10)total++;
-    const start=offset<0?Math.max(0,total+offset):Math.min(offset,total);
-    if(start===total)startByte=n;
-    if(start===0)startByte=0;
-    if(startByte===undefined){
-      let line=0;
-      for(let pos=0;pos<n&&startByte===undefined;){
+    if(encoding!=="utf-8")reject("Large UTF-16 file exceeds the in-memory line limit; use byte pagination.");
+    const fastSeek=!includeSha256 && offset>=-2000;
+    let totalLines:number|undefined,sha256:string|undefined;
+    let start=offset,startByte:number;
+    if(fastSeek && offset<0){
+      const tail=await findLastLinesStartBytes(h,n,-offset,signal);
+      startByte=tail.startByte;
+      // A negative continuation is relative to EOF. At byte zero we know the absolute line.
+      start=startByte===0?0:-tail.matched;
+    }else if(fastSeek){
+      startByte=await findLineStartBytes(h,n,start,signal);
+    }else{
+      const chunk=Buffer.alloc(1024*1024),hash=createHash("sha256");
+      const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+      let total=0,last=-1,found=offset===0?0:undefined;
+      for(let pos=0;pos<n;){
         signal?.throwIfAborted();
         const size=Math.min(chunk.length,n-pos);
         await readAt(h,chunk,pos,size);
         const part=chunk.subarray(0,size);
+        if(part.includes(0))reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
+        try{decoder.decode(part,{stream:true});}catch{reject("Invalid UTF-8 text.");}
+        hash.update(part);last=part[size-1]!;
         for(let i=part.indexOf(10);i!==-1;i=part.indexOf(10,i+1)){
-          if(++line===start){startByte=pos+i+1;break;}
+          if(++total===offset)found=pos+i+1;
         }
         pos+=size;
       }
+      try{decoder.decode();}catch{reject("Invalid UTF-8 text.");}
+      totalLines=total+(n>0 && last!==10?1:0);
+      sha256=hash.digest("hex");
+      start=offset<0?Math.max(0,totalLines+offset):Math.min(offset,totalLines);
+      startByte=start===totalLines?n:(found??await findLineStartBytes(h,n,start,signal));
     }
-    if(startByte===undefined)reject("File changed during line scan.");
     const selected=Buffer.alloc(Math.min(n-startByte,budget+1));
     await readAt(h,selected,startByte,selected.length);
     let end=start,used=0,pos=0;
     const parts:string[]=[];
-    while(end<total&&end-start<limit&&pos<selected.length){
+    while(end-start<limit&&pos<selected.length){
       const nl=selected.indexOf(10,pos);
       if(nl<0&&startByte+selected.length<n)break;
       const after=nl<0?selected.length:nl+1;
@@ -291,11 +248,12 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
       if(used+cost>budget)break;
       used+=cost;parts.push(text);end++;pos=after;
     }
-    if(start<total&&end===start)reject("A line exceeds the response budget. Use byte pagination.");
+    if(startByte<n&&end===start)reject("A line exceeds the response budget. Use byte pagination.");
     signal?.throwIfAborted();
     const after=await h.stat({bigint:true});
     if(stampOf(after)!==stampOf(now)||(!isUnrestricted() && after.nlink!==1n))reject("File changed during line scan.");
-    return {path,stamp:stampOf(now),size:n,totalLines:total,startLine:start+1,lineCount:end-start,nextLine:end<total?end:null,text:parts.join(""),sha256:hash.digest("hex")};
+    return {path,stamp:stampOf(now),size:n,totalLines,startLine:start<0?undefined:start+1,lineCount:end-start,
+      nextLine:startByte+pos<n?end:null,text:parts.join(""),sha256,...(fastSeek?{fastSeek:true}:{})};
   }finally{await h.close();}
 }
 function lineJsonBudgetCost(text:string,start:number,end:number):number{
@@ -343,7 +301,7 @@ export async function readLines(path:string,offset:number,limit:number,budget=90
   return guard([dirname(p)],()=>readLinesGuarded(p,path,offset,limit,budget,signal,includeSha256),signal);
 }
 // Reuse one directory guard across sections in the same folder while preserving request order.
-export async function readLinesBatch(sections:{path:string;line_offset:number;line_limit:number}[],signal:AbortSignal,totalBudget=90000){
+export async function readLinesBatch(sections:{path:string;line_offset:number;line_limit:number}[],signal:AbortSignal,totalBudget=90000,includeSha256=false){
   const budget=Math.floor(totalBudget/sections.length);
   const results:object[]=new Array(sections.length);
   const groups=new Map<string,{p:string;section:{path:string;line_offset:number;line_limit:number};index:number}[]>();
@@ -370,7 +328,7 @@ export async function readLinesBatch(sections:{path:string;line_offset:number;li
           for(let i=0;i<list.length;i+=4){
             signal.throwIfAborted();
             const slice=list.slice(i,i+4);
-            const batch=await Promise.allSettled(slice.map(item=>readLinesGuarded(item.p,item.section.path,item.section.line_offset,item.section.line_limit,budget,signal)));
+            const batch=await Promise.allSettled(slice.map(item=>readLinesGuarded(item.p,item.section.path,item.section.line_offset,item.section.line_limit,budget,signal,includeSha256)));
             for(const [j,res] of batch.entries()){
               const item=slice[j]!;
               if(res.status==="fulfilled")results[item.index]=res.value;
@@ -981,7 +939,7 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
   },signal);
 }
 async function sendToRecycleBin(absPaths:string[],isDirectory:boolean,signal?:AbortSignal){
-  const script='$ErrorActionPreference="Stop"; Add-Type -AssemblyName Microsoft.VisualBasic; $data=[Console]::In.ReadToEnd()|ConvertFrom-Json; foreach($p in @($data.paths)){ if($data.dir){ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } }; "ok"';
+  const script='$ErrorActionPreference="Stop"; Add-Type -AssemblyName Microsoft.VisualBasic; $data=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8).ReadToEnd()|ConvertFrom-Json; foreach($p in @($data.paths)){ if($data.dir){ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } }; "ok"';
   await new Promise<void>((resolve,fail)=>{
     const child=spawn(resolvePowerShell(env),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],{
       env,windowsHide:true,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(20000)]):AbortSignal.timeout(20000)
@@ -1016,6 +974,7 @@ export async function removeRegular(path:string,expected:string,signal?:AbortSig
   },signal);
 }
 export async function removeBatch(items:{path:string;sha256:string}[],signal:AbortSignal,mode:"permanent"|"recycle"="permanent"){
+  if(JSON.stringify(items.map(item=>item.path)).length>95000)reject("Paths exceed the deletion receipt budget. Split this request into smaller batches.");
   const seen=new Set<string>();
   for(const item of items){
     const key=file(item.path).toLowerCase();

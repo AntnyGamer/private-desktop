@@ -269,11 +269,11 @@ export class Sessions {
     // Require new prompt text, not merely new ANSI bytes after the previous prompt.
     // Inspect both merged tail and same-turn per-stream tails so a stderr warning
     // arriving in the same event-loop turn never masks a stdout prompt.
-    const promptCursor=cursor;
+    const requestedCursor=cursor;
     const candidate=()=>{
       if(s.done||s.stopReason)return undefined;
       if(requireFreshPrompt||waitFor==="prompt"){
-        const freshStart=Math.max(0,promptCursor-s.dropped);
+        const freshStart=Math.max(0,requestedCursor-s.dropped);
         if(freshStart>=s.text.length)return undefined;
         const freshSlice=s.text.slice(Math.max(freshStart,s.text.length-2048));
         const direct=detectPrompt(freshSlice);
@@ -300,7 +300,7 @@ export class Sessions {
       return undefined;
     };
     const readyPrompt=()=>!!candidate()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
-    const fresh=()=>cursor<s.dropped+s.text.length;
+    const fresh=()=>requestedCursor<s.dropped+s.text.length;
     const idle=()=>fresh()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=quietMs;
     const satisfied=()=>s.done|| (waitFor==="prompt"?readyPrompt():waitFor==="idle"?idle():waitFor==="output"&&fresh());
     while(!satisfied()&&!signal.aborted){

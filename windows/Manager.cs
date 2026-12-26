@@ -1081,7 +1081,7 @@ internal sealed class PrivateDesktopManager : Form
         var routineCard = CardOf("Routine mode approvals");
         Check(autoDelete, "Allow verified file deletions without asking");
         Add(routineCard, Row(autoDelete));
-        Add(routineCard, LabelOf("Permanently deletes one SHA-256-verified file; no Recycle Bin. Folders and protected paths remain blocked.", false, wrappingLabels));
+        Add(routineCard, LabelOf("Allows up to 32 SHA-256-verified files per call. Deletion is permanent by default. Recycle Bin mode is optional.", false, wrappingLabels));
         Check(autoPreview, "Auto-allow image/PDF previews");
         Check(autoBrowser, "Auto-allow browser clicks/fills");
         Add(routineCard, Row(autoPreview, autoBrowser));
@@ -2394,7 +2394,7 @@ internal sealed class PrivateDesktopManager : Form
         string warning = "";
         if (mode.SelectedIndex != 2) {
             if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
-                warning += "Anyone with access to this connection can permanently delete individual writable files without review in Routine mode. Hash matching checks file contents, not intent.\n\n";
+                warning += "Anyone with access to this connection can permanently delete up to 32 writable files per call without review in Routine mode. Hash matching only checks file contents.\n\n";
             bool wasAutoPreview = !settings.ContainsKey("autoPreviewAuthorizedFiles") || Flag(settings,"autoPreviewAuthorizedFiles");
             if (autoPreview.Checked && !wasAutoPreview)
                 warning += "Image and PDF page previews from authorized ordinary folders will be shared with ChatGPT without asking in Routine mode.\n\n";

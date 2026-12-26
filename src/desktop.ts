@@ -270,7 +270,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               if(name==="browser_click"||name==="browser_fill"){
                 if(name==="browser_click"&&args.actions){
                   if(args.ref!==undefined||args.label!==undefined||args.action!==undefined||args.option!==undefined||args.key!==undefined)reject("Do not combine top-level ref/label/action/option/key with actions.");
-                  browserSessions.validateBatch(args.browser,args.snapshot,args.page_url,args.actions.map((step:any)=>({action:step.action,ref:step.ref,label:step.label,value:step.action==="press"?step.key:step.value,option:step.option,key:step.key,role:step.role,context:step.context,matchIndex:step.match_index})));
+                  browserSessions.validateBatch(args.browser,args.snapshot,args.page_url,args.actions.map(browserActionStep));
                 }else{
                   if(name==="browser_click"&&(!args.ref||!args.label))reject("Provide ref and label, or supply actions for a batch.");
                   const stepKind=name==="browser_click"?(args.action??"click"):"fill";
@@ -354,8 +354,11 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                   ...(previewCombined?{consent:"Authorize this exact read-only preview request AND sharing its resulting content with ChatGPT. The contents are not known in advance and may contain private information. Deny if you do not want the requested preview shared."}:{}),
                   ...(publicFetchCombined?{consent:"Approve this exact unauthenticated public HTTPS fetch, including validated public redirects, AND sharing the resulting text with ChatGPT. The response is not known in advance. Deny if the URL or content may be private."}:{}),
                   ...(combined?{consent:"Approving starts the exact local shell or command, or sends the exact input, AND shares its subsequent text output, including later pages, without a second review. Any new input revokes the previous sharing permission; newly approved input may authorize subsequent output. Future output is unknown and redaction is best-effort. Deny if it may reveal sensitive data."}:{})};
-                const preview={action,...details,
-                  ...(name==="delete_file"?{warning:"Permanently deletes "+(1+(args.additional?.length??0))+" file(s). No Recycle Bin."}:{})};
+                const removal=name==="delete_file"?(1+(args.additional?.length??0))+" file(s)"
+                  :name==="remove_directory"?(args.recursive?"the directory and its contents":"the empty directory"):undefined;
+                const preview={action,...details,...(removal?{warning:args.mode==="recycle"
+                  ?"Moves "+removal+" to the Windows Recycle Bin."
+                  :"Permanently deletes "+removal+". No Recycle Bin."}:{})};
                 requestSignal.throwIfAborted();
                 if(!decision){
                   if(combinedInput)expectedInput=sessions.inputState(args.session);
@@ -604,7 +607,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       sections:z.array(z.strictObject({path,line_offset:z.int().default(0),line_limit:z.int().min(1).max(2000).default(100)})).min(1).max(8).optional()
     },true,(a,s)=>{
       if((a.path===undefined)===(a.sections===undefined))reject("Provide either path or sections, not both.");
-      if(a.sections)return readLinesBatch(a.sections,s);
+      if(a.sections)return readLinesBatch(a.sections,s,90000,a.include_sha256);
       return readLines(a.path!,a.line_offset,a.line_limit,90000,s,a.include_sha256);
     });
     tool("copy_file","Copy up to 32 files, each up to 1 GiB, with streaming, SHA-256 and no overwrite.",transferFields,false,
@@ -674,7 +677,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       const result=searches.start(a.path,a.query,a.in_content,{extensions:a.extensions,excludeDirectories:a.exclude_directories,caseSensitive:a.case_sensitive,alternatives:a.alternatives,regex:a.regex,globs:a.globs,excludeGlobs:a.exclude_globs,nameOnly:a.name_only,depth:a.depth,contextLines:a.context_lines,maxFileMiB:a.max_file_mib,includeHidden:a.include_hidden,earlyTermination:a.early_termination,includeOffice:a.include_office},a.result_limit);
       return searches.waitPage(result.search,0,a.limit,a.wait_ms,s,a.wait_for);
     });
-    tool("get_more_search_results","Retrieve a page from a search without rescanning (negative offset reads last N results). Wait for new results or completion when none are available yet.",{search,offset:z.int().default(0),limit,wait_ms:z.int().min(0).max(60000).default(1500),wait_for:z.enum(["first","page","done"]).default("first")},true,
+    tool("get_more_search_results","Retrieve a page from a search without rescanning (negative offset starts N results from the end). Wait for new results or completion when none are available yet.",{search,offset:z.int().default(0),limit,wait_ms:z.int().min(0).max(60000).default(1500),wait_for:z.enum(["first","page","done"]).default("first")},true,
       (a,s)=>searches.waitPage(a.search,a.offset,a.limit,a.wait_ms,s,a.wait_for));
     tool("list_searches","List owned searches and status.",{},true,async()=>searches.list());
     tool("stop_search","Cancel and release an owned search.",{search},false,async a=>searches.stop(a.search));
@@ -729,13 +732,18 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           p50Ms:percentile(0.5),p95Ms:percentile(0.95)}
       };
     });
-    tool("list_remote_tool_calls","Page recent session tool-call metadata (excluding arguments and outputs; up to 1000 entries). Filter by tool, status, or ISO since timestamp; set recent=true for newest calls.",{offset,limit,recent:z.boolean().default(false),tool:z.string().max(80).optional(),status:z.enum(["requested","returned","refused_or_failed"]).optional(),since:z.string().max(64).optional()},true,
+    tool("list_remote_tool_calls","Page session call metadata without arguments or outputs. History lookups are hidden unless filtered by that tool. With recent=true, offset counts back from newest.",{offset,limit,recent:z.boolean().default(false),tool:z.string().max(80).optional(),status:z.enum(["requested","returned","refused_or_failed"]).optional(),since:z.string().max(64).optional()},true,
       async a=>{
-        let list=activity;
-        if(a.tool)list=list.filter(x=>x.tool===a.tool);
-        if(a.status)list=list.filter(x=>x.status===a.status);
-        if(a.since){const ts=Date.parse(a.since);if(!Number.isNaN(ts))list=list.filter(x=>Date.parse(x.time)>=ts);}
-        return {calls:a.recent?list.slice(-a.limit):list.slice(a.offset,a.offset+a.limit),total:list.length};
+        const since=a.since===undefined?undefined:Date.parse(a.since);
+        if(Number.isNaN(since))reject("Invalid since timestamp. Use an ISO date or timestamp.");
+        // Reading the history must not push the previous page back by one entry.
+        const list=activity.filter(x=>(a.tool?x.tool===a.tool:x.tool!=="list_remote_tool_calls") &&
+          !(x.tool==="list_remote_tool_calls" && x.status==="requested") &&
+          (!a.status||x.status===a.status) && (since===undefined||Date.parse(x.time)>=since));
+        const end=a.recent?Math.max(0,list.length-a.offset):a.offset+a.limit;
+        const calls=list.slice(Math.max(0,end-a.limit),end);
+        const next=a.offset+calls.length;
+        return {calls,total:list.length,next:next<list.length?next:null};
       });
     tool("get_tool_result","Recover a call by original id without replaying it. If review_device_call is unavailable, use this tool with the original callId as id to show Run once, Share once or Deny in ChatGPT. Do not poll an unanswered review. Approved results are available without another prompt. Sensitive deliveries expire in five minutes, ordinary results in thirty minutes, or earlier at capacity. Set include_result=false for status only.",{id:uuid,include_result:z.boolean().default(true)},true,async a=>{
       const entry=activity.find(x=>x.id===a.id)??reject("Unknown or expired call.");
@@ -758,6 +766,9 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       context:z.string().max(120).optional(),
       match_index:z.int().min(0).max(999).optional()
     });
+    function browserActionStep({match_index,...step}:z.output<typeof browserStep>){
+      return {...step,value:step.action==="press"?step.key:step.value,matchIndex:match_index};
+    }
     const browserReturnSnap={
       include_snapshot:z.boolean().default(false).describe("Return fresh refs and a compact snapshot after the action."),
       snapshot_query:z.string().max(160).optional().describe("Filter elements in returned snapshot.")
@@ -771,7 +782,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       return browserSessions.navigate(a.browser,a.url??"",s,a.history);
     });
     tool("browser_snapshot","Inspect visible text, live control values/states, context hints, and interactive element refs (works across light DOM and open Shadow DOM; sensitive/password values protected). Filter by query/role/tag/editable to jump straight to controls and skip body text (include_text defaults false when filtering). Auto-recovers attached tabs and retries transient navigations.",{browser,text_offset:offset,text_limit:z.int().min(100).max(12000).default(8000),element_offset:offset,element_limit:z.int().min(1).max(60).default(30),include_diagnostics:z.boolean().default(false),query:z.string().max(160).optional().describe("Case-insensitive filter across label/role/tag/value/context."),role:z.string().max(64).optional().describe("Filter by explicit or implicit ARIA role."),tag:z.string().max(32).optional().describe("Filter by lowercase HTML tag."),editable:z.boolean().optional().describe("Filter by editable state."),include_text:z.boolean().optional().describe("Include page body text (default true unfiltered, false when filtering).")},true,(a,s)=>browserSessions.snapshot(a.browser,a.text_offset,a.text_limit,a.element_offset,a.element_limit,s,a.include_diagnostics,{query:a.query,role:a.role,tag:a.tag,editable:a.editable,includeText:a.include_text}));
-    tool("browser_click","Click, hover, press a safe key, select a native option, check/uncheck or batch 1–20 steps including fills. Prefer check/uncheck to toggling. Unused refs survive until navigation or a new snapshot. Check verified for UI effects. Never replay uncertain steps. One approval unless Unrestricted or Routine with autoBrowserActions.",{browser,snapshot:uuid,page_url:browserUrl,ref:uuid.optional(),label:z.string().max(160).optional(),action:z.enum(["click","select","check","uncheck","hover","press"]).optional().describe("Single-target action (default click)."),option:z.string().max(256).optional().describe("Exact value or unique label for a native select. For ARIA menus click the option ref."),key:z.string().max(32).optional().describe("Key name for action=press (e.g. Enter, Escape, Tab, ArrowDown)."),actions:z.array(browserStep).min(1).max(20).optional().describe("Ordered batch of browser steps (replaces ref/label/action/option/key)."),stop_on_error:z.boolean().default(true).describe("Stop on failure. Uncertainty or navigation always stops the batch."),...browserReturnSnap},false,(a,s,_peers,_hardening,onDispatch)=>a.actions?browserSessions.batch(a.browser,a.snapshot,a.page_url,a.actions.map(step=>({action:step.action,ref:step.ref,label:step.label,value:step.action==="press"?step.key:step.value,option:step.option,key:step.key,role:step.role,context:step.context,matchIndex:step.match_index})),s,{stopOnError:a.stop_on_error,includeSnapshot:a.include_snapshot,snapshotQuery:a.snapshot_query,onDispatch}):browserSessions.action(a.browser,a.snapshot,a.ref!,a.page_url,a.label!,a.action??"click",a.action==="press"?a.key:undefined,s,{option:a.option,key:a.key,includeSnapshot:a.include_snapshot,snapshotQuery:a.snapshot_query,onDispatch}),false,true);
+    tool("browser_click","Click, hover, press a safe key, select a native option, check/uncheck or batch 1–20 steps including fills. Prefer check/uncheck to toggling. Unused refs survive until navigation or a new snapshot. Check verified for UI effects. Never replay uncertain steps. One approval unless Unrestricted or Routine with autoBrowserActions.",{browser,snapshot:uuid,page_url:browserUrl,ref:uuid.optional(),label:z.string().max(160).optional(),action:z.enum(["click","select","check","uncheck","hover","press"]).optional().describe("Single-target action (default click)."),option:z.string().max(256).optional().describe("Exact value or unique label for a native select. For ARIA menus click the option ref."),key:z.string().max(32).optional().describe("Key name for action=press (e.g. Enter, Escape, Tab, ArrowDown)."),actions:z.array(browserStep).min(1).max(20).optional().describe("Ordered batch of browser steps (replaces ref/label/action/option/key)."),stop_on_error:z.boolean().default(true).describe("Stop on failure. Uncertainty or navigation always stops the batch."),...browserReturnSnap},false,(a,s,_peers,_hardening,onDispatch)=>a.actions?browserSessions.batch(a.browser,a.snapshot,a.page_url,a.actions.map(browserActionStep),s,{stopOnError:a.stop_on_error,includeSnapshot:a.include_snapshot,snapshotQuery:a.snapshot_query,onDispatch}):browserSessions.action(a.browser,a.snapshot,a.ref!,a.page_url,a.label!,a.action??"click",a.action==="press"?a.key:undefined,s,{option:a.option,key:a.key,includeSnapshot:a.include_snapshot,snapshotQuery:a.snapshot_query,onDispatch}),false,true);
     tool("browser_fill","Fill an ordinary visible text field from a current snapshot and verify the live read-back value (optional compact snapshot). Automatic in Unrestricted mode, and in Routine mode when autoBrowserActions is enabled (check get_config); otherwise requires ChatGPT approval. Never submit passwords, OTPs, payment details or secrets outside Unrestricted mode.",{...browserTarget,value:z.string().max(4000),...browserReturnSnap},false,(a,s,_peers,_hardening,onDispatch)=>browserSessions.action(a.browser,a.snapshot,a.ref,a.page_url,a.label,"fill",a.value,s,{includeSnapshot:a.include_snapshot,snapshotQuery:a.snapshot_query,onDispatch}),false,true);
     tool("browser_scroll","Scroll the authorized page by a bounded vertical distance.",{browser,pixels:z.int().min(-3000).max(3000)},false,(a,s)=>browserSessions.scroll(a.browser,a.pixels,s));
     tool("browser_screenshot","Capture the authorized browser viewport (or full_page=true; JPEG, lossless PNG, or auto), masking recognized sensitive input fields outside Unrestricted mode. Automatic in Unrestricted mode and when share_screenshots was enabled at session creation in Routine mode; otherwise requires ChatGPT approval.",{browser,preview_format:z.enum(["jpeg","png","auto"]).default("jpeg"),max_dimension:z.int().min(256).max(2400).default(1200),full_page:z.boolean().default(false)},true,(a,s)=>browserSessions.screenshot(a.browser,s,{previewFormat:a.preview_format,maxDimension:a.max_dimension,fullPage:a.full_page}),false,true);

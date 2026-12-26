@@ -261,6 +261,7 @@ export class Searches {
         const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(300000)]),s.stats,{...filters,officeSearch,resultLimit},row=>{
           if(s.rows.length>=s.resultLimit)return false;
           const cost=Buffer.byteLength(JSON.stringify(row))+1;
+          if(cost>90000){s.error="A result exceeds the page budget. Reduce the search context.";return false;}
           if(s.size+cost>8*1024*1024){s.error="Result memory limit reached. Reduce context or narrow the path.";return false;}
           s.first??=Date.now();
           s.size+=cost;s.costs.push(cost);s.rows.push(row);
@@ -294,7 +295,9 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     if(wait>0){
       const waiting=AbortSignal.any([signal,AbortSignal.timeout(wait)]);
-      while(!s.done && !waiting.aborted && (until==="done" || (until==="page"?offset+limit>s.rows.length:offset>=s.rows.length))){
+      const wanted=until==="page"?limit:1;
+      const minimum=offset<0?Math.min(-offset,wanted):offset+wanted;
+      while(!s.done && !waiting.aborted && (until==="done" || s.rows.length<minimum)){
         await once(s.changed,until==="done"?"done":"changed",{signal:waiting}).catch(()=>{});
       }
     }
@@ -305,15 +308,14 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     const results:object[]=[];
     let size=0;
-    const isNegative=offset<0;
-    const startIdx=isNegative?Math.max(0,s.rows.length+offset):offset;
-    const endIdx=isNegative?s.rows.length:Math.min(s.rows.length,startIdx+limit);
+    const startIdx=offset<0?Math.max(0,s.rows.length+offset):offset;
+    const endIdx=Math.min(s.rows.length,startIdx+limit);
     for(let i=startIdx;i<endIdx;i++){
       const cost=s.costs[i]!;
       if(size+cost>90000)break;
       size+=cost;results.push(s.rows[i]!);
     }
-    const next=isNegative?null:(s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length);
+    const next=s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length;
     return {search:id,resultLimit:s.resultLimit,results,offset:startIdx,next,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
       note:s.done?(s.truncated?"Search ended at a limit or a regex output was incomplete. Narrow the search for exhaustive results.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms."};
   }

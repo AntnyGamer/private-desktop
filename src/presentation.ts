@@ -67,7 +67,7 @@ const presentation:Record<string,[string,string]>={
 // Highlight only the start of actions that merit extra attention. Keep the
 // tool list and completed-call history readable even in long conversations.
 const invocationMarker:Record<string,string>={
-  delete_file:"⚠️ ", kill_process:"⚠️ ", browser_resume:"🔐 ", shutdown:"🔌 "
+  delete_file:"⚠️ ", remove_directory:"⚠️ ", kill_process:"⚠️ ", browser_resume:"🔐 ", shutdown:"🔌 "
 };
 export function toolPresentation(name:string){
   const item=presentation[name];
@@ -137,7 +137,8 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
     case "list_directory":return (a.format==="tree"?"directory tree":"directory listing")+(a.recursive===true?"; recursive":"");
     case "diff_files":return "compare file"+fileKinds([a.path,a.other_path]);
     case "archive_files":return (a.action==="create"?"create archive":a.action==="extract"?"extract archive":"list archive")+fileKinds([a.path]);
-    case "copy_file":case "move_file":case "delete_file":return quantity(1+countOf(a.additional),"item");
+    case "delete_file":return quantity(1+countOf(a.additional),"file")+(a.mode==="recycle"?" (recycle)":" (permanent)");
+    case "copy_file":case "move_file":return quantity(1+countOf(a.additional),"item");
     case "start_search":return (a.in_content===true?"file content":"file name")+"; "+(a.regex===true?"regex":"literal")+" search"+(countOf(a.exclude_directories)?"; "+quantity(countOf(a.exclude_directories),"directory exclusion"):"");
     case "get_more_search_results":return "next page of existing search";
     case "stop_search":return "cancel an owned search";
