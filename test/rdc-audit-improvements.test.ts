@@ -317,8 +317,7 @@ test("prompt detection tightened, cleanTerminalOutput strips noise, public-url d
 
   // cleanTerminalOutput strips ANSI, echoed command, and trailing prompt
   const cleaned = cleanTerminalOutput("\x1b[32mecho hi\x1b[0m\nhi\nPS C:\\> ", "echo hi\n");
-  assert.ok(cleaned.includes("hi"));
-  assert.ok(!cleaned.includes("\x1b["));
+  assert.equal(cleaned, "hi");
 
   // public-url.py gzip/deflate helper check
   const py = join(base, ".runtime", "formats-env", "Scripts", "python.exe");

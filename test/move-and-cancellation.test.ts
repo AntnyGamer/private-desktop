@@ -35,11 +35,11 @@ test("already cancelled operations cannot commit file changes",async t=>{
   const path=folder+"/test.txt";
   const made=await change(path,"create","original");
   const signal=AbortSignal.abort();
-  await assert.rejects(()=>change(path,"replace","changed",made.sha256,undefined,1,signal));
-  await assert.rejects(()=>putBinary(path,Buffer.from("changed"),made.sha256,signal));
-  await assert.rejects(()=>removeRegular(path,made.sha256,signal));
-  await assert.rejects(()=>organize(path,folder+"/moved.txt",signal));
-  await assert.rejects(()=>digest(path,signal));
+  await assert.rejects(()=>change(path,"replace","changed",made.sha256,undefined,1,signal),{name:"AbortError"});
+  await assert.rejects(()=>putBinary(path,Buffer.from("changed"),made.sha256,signal),{name:"AbortError"});
+  await assert.rejects(()=>removeRegular(path,made.sha256,signal),{name:"AbortError"});
+  await assert.rejects(()=>organize(path,folder+"/moved.txt",signal),{name:"AbortError"});
+  await assert.rejects(()=>digest(path,signal),{name:"AbortError"});
   assert.equal(await readFile(join(dir,"test.txt"),"utf8"),"original");
   await assert.rejects(()=>stat(join(dir,"moved.txt")),{code:"ENOENT"});
 });
