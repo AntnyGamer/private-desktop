@@ -13,43 +13,36 @@ export class PipeError extends Error {
   }
 }
 
-export function runPipe(
-  program: string,
-  args: string[],
-  input: string,
-  signal: AbortSignal,
-  max = 1024 * 1024
-): Promise<string> {
-  return new Promise((resolve, fail) => {
-    const child = spawn(program, args, { cwd: base, env, windowsHide: true, signal });
-    let size = 0;
-    let errSize = 0;
-    const chunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    let overflow = false;
-    child.stdout.on("data", (b: Buffer) => {
-      size += b.length;
-      if (size > max) { overflow = true; child.kill(); fail(new PipeError("Response too large", null, "")); }
-      else chunks.push(b);
+export async function runPipeResult(program:string,args:string[],input:string|Buffer,signal:AbortSignal,max=1024*1024) {
+  return new Promise<{code:number|null;stdout:string;stderr:string;overflow:boolean;spawnError?:NodeJS.ErrnoException}>(resolve=>{
+    const child=spawn(program,args,{cwd:base,env,windowsHide:true,signal});
+    const chunks:Buffer[]=[],errChunks:Buffer[]=[];
+    let size=0,errSize=0,overflow=false,spawnError:NodeJS.ErrnoException|undefined;
+    child.stdout.on("data",(chunk:Buffer)=>{
+      size+=chunk.length;
+      if(size>max){overflow=true;child.kill();}
+      else if(!overflow)chunks.push(chunk);
     });
-    child.stderr.on("data", (b: Buffer) => {
-      if (errSize < 4096) {
-        const take = b.subarray(0, 4096 - errSize);
-        errChunks.push(take);
-        errSize += take.length;
-      }
+    child.stderr.on("data",(chunk:Buffer)=>{
+      if(errSize<4096){const take=chunk.subarray(0,4096-errSize);errChunks.push(take);errSize+=take.length;}
     });
-    child.stdin.on("error", () => {});
-    child.on("error", (err: NodeJS.ErrnoException) => {
-      fail(new PipeError(err.message || "Process unavailable", null, "", err.code));
-    });
-    child.on("close", code => {
-      if (overflow) return;
-      const out = Buffer.concat(chunks).toString("utf8");
-      const stderr = Buffer.concat(errChunks).toString("utf8");
-      if (code === 0) resolve(out);
-      else fail(new PipeError(out.trim().startsWith("{") ? out : "Peer or local helper unavailable", code, stderr));
-    });
+    child.stdin.on("error",()=>{});
+    child.once("error",error=>{spawnError=error;});
+    child.once("close",code=>resolve({
+      code,
+      stdout:Buffer.concat(chunks).toString("utf8"),
+      stderr:Buffer.concat(errChunks).toString("utf8"),
+      overflow,
+      ...(spawnError?{spawnError}:{})
+    }));
     child.stdin.end(input);
   });
+}
+
+export async function runPipe(program:string,args:string[],input:string,signal:AbortSignal,max=1024*1024):Promise<string> {
+  const result=await runPipeResult(program,args,input,signal,max);
+  if(result.overflow)throw new PipeError("Response too large",result.code,result.stderr);
+  if(result.spawnError)throw new PipeError(result.spawnError.message||"Process unavailable",result.code,result.stderr,result.spawnError.code);
+  if(result.code!==0)throw new PipeError(result.stdout.trim().startsWith("{")?result.stdout:"Peer or local helper unavailable",result.code,result.stderr);
+  return result.stdout;
 }

@@ -9,7 +9,7 @@ import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
-import { PipeError, runPipe } from "./process.ts";
+import { runPipeResult } from "./process.ts";
 
 const cap=policy.editMiB*1024*1024;
 const maxResponseBytes=Math.ceil(Math.max(cap,128*1024*1024)*4/3)+512000;
@@ -462,25 +462,15 @@ export async function readSqlite(path:string,options:{action?:"tables"|"schema"|
     const st=await lstat(p);
     if(!st.isFile()||st.isSymbolicLink())reject("Expected a regular SQLite database file.");
     const timeout=AbortSignal.timeout(10000);
-    let output:string;
-    try {
-      output=await runPipe(python,["-I",join(base,"src","read-sqlite.py")],
-        JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}),
-        AbortSignal.any([signal,timeout]),262144);
-    } catch(error) {
-      signal.throwIfAborted();
-      if(error instanceof PipeError&&error.message==="Response too large")reject("SQLite output exceeded size limit.");
-      if(error instanceof PipeError&&error.message.trim().startsWith("{")) {
-        let parsedError;
-        try { parsedError=JSON.parse(error.message)?.error; } catch {}
-        if(typeof parsedError==="string")reject(parsedError);
-      }
-      reject("Could not read SQLite database.");
-    }
+    const response=await runPipeResult(python,["-I",join(base,"src","read-sqlite.py")],
+      JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}),
+      AbortSignal.any([signal,timeout]),262144);
+    signal.throwIfAborted();
+    if(response.overflow)reject("SQLite output exceeded size limit.");
     let parsed;
-    try { parsed=JSON.parse(output); }
+    try { parsed=JSON.parse(response.stdout); }
     catch { reject("Could not read SQLite database."); }
-    if(parsed?.error)reject(typeof parsed.error==="string"?parsed.error:"Could not read SQLite database.");
+    if(response.code!==0||parsed?.error)reject(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database.");
     return {path,...parsed};
   },signal);
 }
