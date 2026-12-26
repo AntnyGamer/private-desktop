@@ -4,27 +4,6 @@
 export type LineEndingStyle = '\r\n' | '\n' | '\r';
 
 /**
- * Detect the line ending style used in a file - Optimized version
- * This algorithm uses early termination for maximum performance
- */
-export function detectLineEnding(content: string): LineEndingStyle {
-    for (let i = 0; i < content.length; i++) {
-        if (content[i] === '\r') {
-            if (i + 1 < content.length && content[i + 1] === '\n') {
-                return '\r\n';
-            }
-            return '\r';
-        }
-        if (content[i] === '\n') {
-            return '\n';
-        }
-    }
-
-    // Default to system line ending if no line endings found
-    return process.platform === 'win32' ? '\r\n' : '\n';
-}
-
-/**
  * Normalize line endings to match the target style
  */
 export function normalizeLineEndings(text: string, targetLineEnding: LineEndingStyle): string {
