@@ -315,7 +315,7 @@ export class Sessions {
     signal.throwIfAborted();
     if(tailChars!==undefined)cursor=s.dropped+Math.max(0,s.text.length-Math.min(tailChars,maxChars));
     let from=Math.min(s.text.length,Math.max(0,cursor-s.dropped));
-    if(tailChars!==undefined && from>0 && s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from--;
+    if(tailChars!==undefined && from>0 && s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from += s.text.length-from < maxChars ? -1 : 1;
     if(from>0 && from<s.text.length && s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)
       reject("Output cursor splits a Unicode character. Use the returned next cursor.");
     let end=Math.min(s.text.length,from+maxChars);
