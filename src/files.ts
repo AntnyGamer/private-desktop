@@ -1065,36 +1065,40 @@ export type ReplaceInFilesOptions={
   include_hidden?:boolean;max_file_mib?:number;max_files?:number;apply?:boolean;
   expected_files?:{path:string;sha256:string}[];
 };
-function applyTextReplacement(text:string,query:string,replacement:string,useRegex:boolean,caseSensitive:boolean){
+const escapeRegex=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+function applyTextReplacement(text:string,query:string,replacement:string,useRegex:boolean,rx?:RegExp){
   let count=0;
   if(!useRegex){
-    if(caseSensitive){
+    if(!rx){
       const parts=text.split(query);
       count=parts.length-1;
       return {count,next:count?parts.join(replacement):text};
     }
-    const escaped=query.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
-    const rx=new RegExp(escaped,"gi");
+    rx.lastIndex=0;
     const next=text.replace(rx,()=>{count++;return replacement;});
     return {count,next};
   }
-  const countRx=new RegExp(query,caseSensitive?"g":"gi");
+  rx!.lastIndex=0;
   let m:RegExpExecArray|null;
-  while((m=countRx.exec(text))!==null){
+  while((m=rx!.exec(text))!==null){
     if(m[0].length===0)reject("Zero-length regex matches are refused for replacement.");
     count++;
   }
   if(count===0)return {count:0,next:text};
-  return {count,next:text.replace(new RegExp(query,caseSensitive?"g":"gi"),replacement)};
+  rx!.lastIndex=0;
+  return {count,next:text.replace(rx!,replacement)};
 }
 export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSignal){
   const maxFileBytes=Math.min(maxEdit,(opts.max_file_mib??2)*1024*1024);
   const maxFiles=Math.min(50,Math.max(1,opts.max_files??25));
   const useRegex=opts.regex===true;
   const caseSensitive=opts.case_sensitive===true;
+  let replaceRx:RegExp|undefined;
   if(useRegex){
-    try{new RegExp(opts.query,caseSensitive?"g":"gi");}
+    try{replaceRx=new RegExp(opts.query,caseSensitive?"g":"gi");}
     catch{reject("Invalid regular expression.");}
+  }else if(!caseSensitive){
+    replaceRx=new RegExp(escapeRegex(opts.query),"gi");
   }
   const apply=opts.apply===true;
   if(apply){
@@ -1119,7 +1123,7 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
         if(sha(b)!==t.sha256)reject("File changed since preview: "+t.path+". No files were modified.");
         const encoding=detectBomEncoding(b);
         const text=decode(b,encoding);
-        const {count,next}=applyTextReplacement(text,opts.query,opts.replacement,useRegex,caseSensitive);
+        const {count,next}=applyTextReplacement(text,opts.query,opts.replacement,useRegex,replaceRx);
         if(count===0)continue;
         const data=encodeText(next,encoding);
         if(data.length>maxEdit)reject("Replaced file exceeds editing limit: "+t.path+". No files were modified.");
@@ -1177,7 +1181,7 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
       return {b,encoding,text:decode(b,encoding)};
     },signal).catch(()=>undefined);
     if(!loaded)continue;
-    const {count,next}=applyTextReplacement(loaded.text,opts.query,opts.replacement,useRegex,caseSensitive);
+    const {count,next}=applyTextReplacement(loaded.text,opts.query,opts.replacement,useRegex,replaceRx);
     if(count===0)continue;
     const hash=sha(loaded.b);
     const diffBudgetHere=Math.max(0,Math.min(8000,diffBudget));
@@ -1439,7 +1443,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   };
   const allAscii=!filters.caseSensitive&&needles.every(n=>/^[\x00-\x7f]*$/.test(n));
   const lowerNeedles=allAscii?needles.map(n=>n.toLowerCase()):[];
-  const patterns=filters.caseSensitive||allAscii?[]:needles.map(needle=>new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"iu"));
+  const patterns=filters.caseSensitive||allAscii?[]:needles.map(needle=>new RegExp(escapeRegex(needle),"iu"));
   let literalRegexes:RegExp[]|undefined;
   const hasLineBreakNeedle=needles.some(n=>/[\r\n]/.test(n));
   const matchAt=(value:string)=>{
@@ -1542,7 +1546,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     const lowered=allAscii?text.toLowerCase():"";
     const useLowerFast=allAscii&&lowered.length===text.length;
     const source=useLowerFast?lowered:text;
-    const regexes=filters.caseSensitive||useLowerFast?[]:(literalRegexes??=needles.map(n=>new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"giu")));
+    const regexes=filters.caseSensitive||useLowerFast?[]:(literalRegexes??=needles.map(n=>new RegExp(escapeRegex(n),"giu")));
     let pos=0,lineNumber=1,yieldAt=4096;
     while(pos<text.length){
       let hit=-1;
