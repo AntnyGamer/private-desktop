@@ -180,6 +180,9 @@ const safeBrowserKeys=new Set(["Enter","Escape","Tab","Shift+Tab","ArrowUp","Arr
 type Inspector=ReturnType<typeof inspectDocument>;
 type Target={descriptor:Descriptor;index:number;used?:boolean};
 type PendingDialog={type:string;message:string};
+type BrowserDiagnosticsSnapshot={browser:string;url:string;diagnostics:{console:ConsoleDiagnostic[];network:NetworkDiagnostic[]};pendingDialog?:PendingDialog;recovered?:boolean;note:string};
+type BrowserSnapshotElement=Record<string,unknown>&{ref:string;tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string};
+type BrowserSnapshot={browser:string;snapshot:string;url:string;title:string;text:string|undefined;textOffset?:number;totalCharacters?:number;nextTextOffset?:number|null;textOmitted?:boolean;elements:BrowserSnapshotElement[];elementOffset:number;totalCandidates:number;totalMatched:number;iframeCount?:number;nextElementOffset:number|null;filtered:boolean;recovered?:boolean;retriedAfterNavigation?:number;diagnostics?:{console:ConsoleDiagnostic[];network:NetworkDiagnostic[]};note:string};
 type ConsoleDiagnostic={level:"error"|"warning";text:string};
 type NetworkDiagnostic={status:number;method:string;url:string;resourceType:string};
 type LastAttach={id:string;engine:NativeEngine;url:string;match:"address"|"origin";origin:string;shareScreenshots:boolean;maxExpires:number};
@@ -807,7 +810,10 @@ export class BrowserSessions{
       throw error;
     }
   }
-  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}){
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics:boolean|undefined,filters:SnapshotFilters&{diagnosticsOnly:true}):Promise<BrowserDiagnosticsSnapshot>;
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics?:boolean,filters?:SnapshotFilters&{diagnosticsOnly?:false}):Promise<BrowserSnapshot>;
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics?:boolean,filters?:SnapshotFilters):Promise<BrowserSnapshot|BrowserDiagnosticsSnapshot>;
+  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}):Promise<BrowserSnapshot|BrowserDiagnosticsSnapshot>{
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
       if(filters.diagnosticsOnly){

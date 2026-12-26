@@ -748,7 +748,7 @@ internal sealed class PrivateDesktopManager : Form
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
         var page = new BufferedTabPage(title) { BackColor = Background, UseVisualStyleBackColor = false, Padding = new Padding(18, 10, 18, 10), AutoScroll = true };
-        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, Padding = new Padding(0, 0, 0, 18), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
     private static void Add(TableLayoutPanel table, Control control)
@@ -1097,7 +1097,9 @@ internal sealed class PrivateDesktopManager : Form
 
         Add(general, LabelOf("Access changes apply on the next connection.", false, wrappingLabels));
         saveSettings = ButtonOf("Save settings", async () => await SaveSettings(), true);
-        Add(general, Row(saveSettings, ButtonOf("Reload", async () => await ReloadSettings())));
+        var saveRow = Row(saveSettings, ButtonOf("Reload", async () => await ReloadSettings()));
+        saveRow.Margin = new Padding(0, 2, 0, 4);
+        Add(general, saveRow);
 
         var advanced = Page(tabs, "Advanced");
         var limitsCard = CardOf("Resource limits");
