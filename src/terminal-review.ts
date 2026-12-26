@@ -417,16 +417,17 @@ function gitBlobRef(value:string):boolean{
     validGitArg(value)&&validNoTraversal(value.slice(value.indexOf(":")+1));
 }
 
+const gitGrepFlags=new Set(["-n","--line-number","-i","--ignore-case","-E","--extended-regexp","-F","--fixed-strings","-G","--basic-regexp","-w","--word-regexp","-v","--invert-match","-l","--name-only","-c","--count","-I","--cached","--full-name","--no-color","--no-textconv"]);
+const githubRepoFields=new Set(["name","description","homepage","private","visibility","has_issues","has_projects","has_wiki","has_discussions","default_branch","allow_squash_merge","allow_merge_commit","allow_rebase_merge","allow_auto_merge","delete_branch_on_merge","archived","is_template","auto_init","gitignore_template","license_template"]);
 function isSafeGitGrep(args:ShellToken[]):boolean{
   let pattern=false,paths=false;
-  const flags=new Set(["-n","--line-number","-i","--ignore-case","-E","--extended-regexp","-F","--fixed-strings","-G","--basic-regexp","-w","--word-regexp","-v","--invert-match","-l","--name-only","-c","--count","-I","--cached","--full-name","--no-color","--no-textconv"]);
   for(let i=0;i<args.length;i++){
     const t=args[i]!;
     if(!paths&&t.value==="--"&&!t.quoted){if(!pattern)return false;paths=true;continue;}
     if(!paths&&t.value.startsWith("-")){
       if(t.quoted||pattern)return false;
       if(t.value==="-e"){const p=args[++i];if(!p||!validGitArg(p.value)||/["']/.test(p.value)||p.value.endsWith("\\"))return false;pattern=true;}
-      else if(!flags.has(t.value))return false;
+      else if(!gitGrepFlags.has(t.value))return false;
     }else{
       if(!validGitArg(t.value)||/["']/.test(t.value)||t.value.endsWith("\\"))return false;
       pattern=true;
@@ -880,8 +881,7 @@ function isGitHubApiWrite(tokens:ShellToken[]):boolean{
   if(!endpoint||!method)return false;
   const parts=endpoint.replace(/^\//,"").split("/");
   if((parts[0]==="repos"&&parts.length===3)||parts[0]==="user"||parts[0]==="orgs"){
-    const repoFields=new Set(["name","description","homepage","private","visibility","has_issues","has_projects","has_wiki","has_discussions","default_branch","allow_squash_merge","allow_merge_commit","allow_rebase_merge","allow_auto_merge","delete_branch_on_merge","archived","is_template","auto_init","gitignore_template","license_template"]);
-    if(fields.some(field=>!repoFields.has(field)))return false;
+    if(fields.some(field=>!githubRepoFields.has(field)))return false;
   }
   return true;
 }

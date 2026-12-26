@@ -28,6 +28,14 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
   checkOrigin();
   const norm=(s:string)=>s.replace(/\s+/g," ").trim();
   const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=combobox],[role=switch],[role=textbox],[role=searchbox],[role=spinbutton],[role=slider],[contenteditable]:not([contenteditable=false])";
+  const containerSelector='tr,[role="row"],fieldset,form,dialog,[role="dialog"],[role="alertdialog"],[role="listbox"],[role="menu"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
+  const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
+  const buttonTypes=new Set(["button","submit","reset"]);
+  const buttonOrImageTypes=new Set(["button","submit","reset","image"]);
+  const textboxTypes=new Set(["","text","email","url","tel"]);
+  const blockedInputTypes=new Set(["password","file","hidden"]);
+  const nonEditableInputTypes=new Set(["hidden","checkbox","radio","button","submit","reset","image","file"]);
+  const editableInputTypes=new Set(["","text","search","email","url","tel","number"]);
   const isVisible=(el:HTMLElement|SVGElement)=>{
     const style=getComputedStyle(el);
     if(style.display==="none"||style.visibility==="hidden"||style.visibility==="collapse")return false;
@@ -65,13 +73,13 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     const isFormControl=tag==="input"||tag==="textarea"||tag==="select";
     const ownText=isFormControl?"":((el as HTMLElement).innerText||el.textContent||"");
     const title=el.getAttribute("title")??"";
-    const buttonText=el instanceof HTMLInputElement&&["button","submit","reset"].includes(type)?el.value:"";
+    const buttonText=el instanceof HTMLInputElement&&buttonTypes.has(type)?el.value:"";
     const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||buttonText||ownText||title||name||tag).slice(0,160)||tag;
     const implicitRole=tag==="a"?"link":tag==="button"||tag==="summary"?"button":tag==="textarea"?"textbox":
       tag==="select"?((el as HTMLSelectElement).multiple||(el as HTMLSelectElement).size>1?"listbox":"combobox"):
-      tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":["button","submit","reset","image"].includes(type)?"button":
+      tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":buttonOrImageTypes.has(type)?"button":
         type==="number"?"spinbutton":type==="range"?"slider":type==="search"?"searchbox":
-        ["","text","email","url","tel"].includes(type)?"textbox":""):
+        textboxTypes.has(type)?"textbox":""):
       el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable?"textbox":"";
     const role=explicitRole||implicitRole;
     const disabled=el.matches(":disabled")||!!el.closest('[inert],[aria-disabled="true" i]');
@@ -95,11 +103,10 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     const rawValueNow=el.getAttribute("aria-valuenow");
     const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
     const isCredentialTarget=isFormControl||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false");
-    const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
     const credential=isCredentialTarget&&credentialRe.test([type,name,autocomplete,label].join(" "));
     const isPassword=tag==="input"&&type==="password";
-    const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
-    const editable=!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
+    const blocked=unrestricted?type==="hidden":credential||blockedInputTypes.has(type);
+    const editable=!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!nonEditableInputTypes.has(type):editableInputTypes.has(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
     // Keep target identity private so a same-label link/form cannot silently change destination.
     // Exclude live checked/selected/expanded state from fingerprint so earlier batch steps do not
     // falsely invalidate unrelated controls while still binding navigation targets strictly.
@@ -114,7 +121,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       hasValue=(el as HTMLInputElement).value.length>0;
       protectedValue=true;
     }else if(!blocked){
-      if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!["checkbox","radio","button","submit","reset","image","file","hidden"].includes(type))){
+      if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!nonEditableInputTypes.has(type))){
         const raw=el.value;
         hasValue=raw.length>0;
         value=raw.slice(0,300);
@@ -165,7 +172,6 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     }
 
     let context="";
-    const containerSelector='tr,[role="row"],fieldset,form,dialog,[role="dialog"],[role="alertdialog"],[role="listbox"],[role="menu"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
     let cur:Element|null=el.parentElement??(root instanceof ShadowRoot?root.host:null);
     for(let depth=0;cur&&depth<12;depth++){
       if(cur.matches(containerSelector)){
@@ -186,7 +192,8 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
         candidate=norm(candidate).slice(0,120);
         if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
       }
-      cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
+      const curRoot=cur.getRootNode();
+      cur=cur.parentElement??(curRoot instanceof ShadowRoot?curRoot.host:null);
     }
 
     const out:Descriptor={tag,type,role,label,disabled,blocked,destination,fingerprint,idAttr,nameAttr:name,editable};

@@ -1,11 +1,11 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {EventEmitter,once} from "node:events";
 import { promisify } from "node:util";
-import { readFile, writeFile, rename, unlink, lstat, statfs, readdir } from "node:fs/promises";
+import { readFile, writeFile, unlink, lstat, statfs, readdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, extname, dirname, relative, isAbsolute } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
@@ -523,7 +523,7 @@ export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"ses
     await writeFile(temp,JSON.stringify(config,null,2)+"\n",{flag:"wx"});
     const now=await lstat(p);
     if(now.ino!==st.ino||now.mtimeMs!==st.mtimeMs||now.size!==st.size)reject("Settings changed concurrently.");
-    await rename(temp,p);
+    await renameWithRetry(temp,p);
     return {key,value,applies:"next connection"};
   }finally{editingConfig=false;await unlink(temp).catch(()=>{});}
 }
