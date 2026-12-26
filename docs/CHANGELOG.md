@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 1.2.4
+
+- Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout.
+- Unused references survive same-page edits. Snapshots prioritize dialogs and menus, and dropdown selection checks the full option list.
+- Native attachment detects a refreshed debugging endpoint during startup and distinguishes inactive endpoints from permission failures.
+
 ## Version 1.2.3
 
 - **Windows UI:** Correct wrapped button-row measurement to eliminate excess card whitespace across all four tabs; rename the update button to Check for updates.
