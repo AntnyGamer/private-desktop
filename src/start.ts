@@ -117,6 +117,21 @@ async function main() {
       const entries = await readdir(runtime, { withFileTypes: true });
       const sessions: { full: string; mtime: number; bytes: number }[] = [];
       const unusedRuntimeCandidates: { full: string; mtime: number }[] = [];
+      let protectedStage = "";
+      try {
+        const manifestPath = join(runtime, "update-staged.json");
+        const mSt = await safeContained(runtimeReal, manifestPath);
+        if (mSt && mSt.isFile()) {
+          const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { stageDir?: string; stagedUtc?: string };
+          const stagedMs = manifest.stagedUtc ? Date.parse(manifest.stagedUtc) : NaN;
+          if (manifest.stageDir && Number.isFinite(stagedMs) && now - stagedMs < UNUSED_RUNTIME_GRACE_MS) {
+            const candidateStage = resolve(manifest.stageDir).toLowerCase();
+            if (candidateStage.startsWith(runtimeReal.replace(/[\\/]+$/, "").toLowerCase() + "\\")) {
+              protectedStage = candidateStage;
+            }
+          }
+        }
+      } catch {}
 
       for (const d of entries) {
         if (d.isSymbolicLink()) continue;
@@ -142,14 +157,15 @@ async function main() {
           continue;
         }
 
-        if (d.isDirectory() && /^(?:node-stage-|node-broken-|tunnel-install-|tunnel-broken-|search-install-|search-broken-|update-stage-|legacy-xls-)/.test(d.name)) {
+        if (d.isDirectory() && /^(?:node-stage-|node-broken-|tunnel-install-|tunnel-broken-|search-install-|search-broken-|update-stage-|legacy-xls-|manager-test-)/.test(d.name)) {
+          if (protectedStage && resolve(full).toLowerCase() === protectedStage) continue;
           if (now - st.mtimeMs > TEMP_GRACE_MS) {
             await rm(full, { recursive: true, force: true }).catch(() => {});
           }
           continue;
         }
 
-        if (d.isFile() && /^(?:settings-.+\.tmp|\.manager-.+\.tmp|\.update-.+\.tmp|helper-build-.+\.exe)$/.test(d.name)) {
+        if (d.isFile() && /^(?:settings-.+\.tmp|\.manager-.+\.tmp|\.update-.+\.tmp|\.update-sha-.+\.tmp|\.peer-start-.+\.err|helper-build-.+\.exe)$/.test(d.name)) {
           if (now - st.mtimeMs > TEMP_GRACE_MS) {
             await unlink(full).catch(() => {});
           }

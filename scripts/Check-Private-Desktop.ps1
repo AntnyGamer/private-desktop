@@ -1,6 +1,7 @@
 #Requires -Version 7.0
-param([switch]$FullTests,[switch]$Audit)
+param([switch]$FullTests,[switch]$Audit,[switch]$TypeCheck)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'lib\Common.ps1')
 $installRoot = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $installRoot
 try{
@@ -26,12 +27,27 @@ try{
     }
     & $node --input-type=module -e "import {checkExecutable} from './src/tunnel.ts'; import {verifyRipgrep} from './src/regex.ts'; import {authorizedFolders} from './src/local.ts'; await checkExecutable(); await verifyRipgrep(); console.log('Pinned executables verified. Authorized folders:', authorizedFolders().map(x=>x.path).join(', '));"
     if($LASTEXITCODE){throw 'Pinned dependency or file policy check failed.'}
-    & $node $npmCli run check
-    if($LASTEXITCODE){throw 'TypeScript check failed.'}
-    & '.\.runtime\formats-env\Scripts\python.exe' -I -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in pathlib.Path('src').glob('*.py')]; print('Python source syntax verified.')"
+    $hasTsc = Test-Path -LiteralPath (Join-Path $installRoot 'node_modules\typescript\package.json') -PathType Leaf
+    if($hasTsc){
+        & $node $npmCli run check
+        if($LASTEXITCODE){throw 'TypeScript check failed.'}
+    }elseif($TypeCheck){
+        throw 'TypeScript compiler is not installed. Run Setup-Private-Desktop.ps1 -IncludeDev (or npm ci --include=dev) to run type checks.'
+    }else{
+        Write-Host 'TypeScript compiler not installed (runtime-only install); pass -IncludeDev to setup to enable tsc checks.'
+    }
+    $pyExe = Join-Path $installRoot '.runtime\formats-env\Scripts\python.exe'
+    $reqsPath = Join-Path $installRoot 'src\formats-requirements.txt'
+    & $pyExe -I -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in pathlib.Path('src').glob('*.py')]; print('Python source syntax verified.')"
     if($LASTEXITCODE){throw 'Python source syntax check failed.'}
-    & '.\.runtime\formats-env\Scripts\python.exe' -m pip check
-    if($LASTEXITCODE){throw 'Python dependency consistency check failed.'}
+    if(-not (Test-FormatsVenvPackages $pyExe $reqsPath)){throw 'Python dependency consistency check failed.'}
+    & $pyExe -I -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pip') is not None else 1)" 2>$null
+    if($LASTEXITCODE -eq 0){
+        & $pyExe -m pip check
+        if($LASTEXITCODE){throw 'Python dependency consistency check failed.'}
+    }else{
+        Write-Host 'Python pinned packages verified via importlib.metadata (pip omitted from runtime venv).'
+    }
     if($Audit){
         & $node $npmCli audit --audit-level=high
         if($LASTEXITCODE){throw 'npm dependency audit reported a problem.'}

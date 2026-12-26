@@ -24,6 +24,7 @@ Remove-StaleRuntimeDirs $runtime @('node-stage-*','node-broken-*') 30
 if(Test-Path -LiteralPath $target){
     if(Test-ReparsePath $target){ throw "Private Node runtime path is a link or junction ($target). Remove it safely and rerun setup." }
     if(-not $Repair -and (Test-NodeRuntime $target)){
+        Optimize-NodeRuntime $target
         Write-Output "Verified private Node.js v$version is already installed."
         return
     }
@@ -51,6 +52,7 @@ try{
     $extracted=Join-Path $extractRoot "node-v$version-win-x64"
     if(-not (Test-NodeRuntime $extracted)){ throw "Downloaded Node v$version runtime is incomplete or invalid." }
     Move-DirectoryAtomic $runtime $extracted $target 'node-broken'
+    Optimize-NodeRuntime $target
     Write-Output "Verified and installed private Node.js v$version."
 }finally{
     if(Test-Path -LiteralPath $stage){ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }

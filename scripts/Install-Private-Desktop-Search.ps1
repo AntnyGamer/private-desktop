@@ -17,6 +17,7 @@ if(Test-Path -LiteralPath $target){
     if(Test-ReparsePath $target){ throw "Search dependency path is a link or junction ($target). Remove it safely and rerun setup." }
     if(-not $Repair -and (Test-Path -LiteralPath $exe -PathType Leaf) -and -not (Test-ReparsePath $exe) -and
         (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ceq $exeHash){
+        Optimize-RipgrepDir $target
         Write-Host "Verified ripgrep $version is already installed."
         return
     }
@@ -41,6 +42,7 @@ try{
     $stagedExe=Join-Path $extract "$name\rg.exe"
     if(-not (Test-Path -LiteralPath $stagedExe -PathType Leaf) -or (Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash -cne $exeHash){ throw 'Ripgrep executable SHA-256 mismatch.' }
     Move-DirectoryAtomic $runtime $extract $target 'search-broken'
+    Optimize-RipgrepDir $target
     Write-Host "Verified and installed ripgrep $version privately; system PATH was not modified."
 }finally{
     if(Test-Path -LiteralPath $stage){ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
