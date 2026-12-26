@@ -1,7 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { createMcpHandler, isLegacyRequest, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
+import {
+  createMcpHandler,
+  isLegacyRequest,
+  MissingRequiredClientCapabilityError,
+  UnsupportedProtocolVersionError,
+  WebStandardStreamableHTTPServerTransport
+} from "@modelcontextprotocol/server";
 import { createProbe, type Audit } from "./probe.ts";
 
 export const localHeader = "X-Private-PC";
@@ -31,8 +37,15 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     responseMode: "auto",
     maxRequestBodySize: maxBody,
     onerror: error => {
-      // Inbound validation rejections are already audited as request.rejected | status=4xx.
-      if (!error.message.startsWith("Rejected inbound request ")) audit("request.failed");
+      // Inbound 4xx validation/negotiation rejections are already audited as request.rejected | status=4xx.
+      if (
+        error.message.startsWith("Rejected inbound request ") ||
+        error.message.startsWith("Rejected 2025-era request ") ||
+        error.message.startsWith("Unsupported Media Type:") ||
+        error instanceof UnsupportedProtocolVersionError ||
+        error instanceof MissingRequiredClientCapabilityError
+      ) return;
+      audit("request.failed");
     }
   });
 
