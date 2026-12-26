@@ -326,7 +326,7 @@ export class Sessions {
     const render=()=>{
       const raw=s.text.slice(from,end);
       const plain=options.plain||options.clean?stripVTControlCharacters(raw).replace(/\r\n/g,"\n"):raw;
-      const cleaned=options.clean?cleanTerminalOutput(plain,s.dropped+from===s.shareFrom||cursor===0?s.lastInput:undefined,promptDetected&&(promptKind==="shell"||promptKind==="repl"||promptKind==="database")):plain;
+      const cleaned=options.clean?cleanTerminalOutput(plain,s.dropped+from===s.shareFrom||cursor===0?s.lastInput:undefined,end===s.text.length&&promptDetected&&(promptKind==="shell"||promptKind==="repl"||promptKind==="database")):plain;
       return redact(cleaned);
     };
     let output=render();
