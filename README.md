@@ -8,6 +8,7 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 - **Compact Windows UI:** Content-sized cards and header, tighter navigation and resource limits, and notification footer hidden when empty.
 - **Tab rendering:** Composite native child painting, defer repaint until layout completes, and restore redraw even if layout fails.
+- **Terminal output:** Preserve prompt-like text on intermediate output pages; separate update controls from advanced diagnostics and strengthen existing test assertions.
 
 ## Version 1.2.1
 
