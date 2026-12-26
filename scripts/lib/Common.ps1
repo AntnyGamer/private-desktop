@@ -166,19 +166,19 @@ function Sync-NodeDependencies([string]$installRoot, [string]$nodeExe, [string]$
 
     if (-not $Repair -and $state.HashMatches -and (
         (($state.RecordedDev -is [bool]) -and ($state.RecordedDev -eq $includeDev)) -or
-        ($includeDev -and $state.RecordedDev -eq 'legacy')
+        ($includeDev -and ('legacy' -ceq $state.RecordedDev))
     )) {
         & $nodeExe $npmCli ls --depth=0 --offline $modeFlag *> $null
         if ($LASTEXITCODE -eq 0 -and (-not $includeDev -or $hasRuntimeTypes)) {
             Optimize-NodeModules $installRoot -OmitTypes:(-not $includeDev)
-            if ($state.RecordedDev -eq 'legacy') { [IO.File]::WriteAllText($marker, $markerValue) }
+            if ('legacy' -ceq $state.RecordedDev) { [IO.File]::WriteAllText($marker, $markerValue) }
             Write-Host 'Reusing installed Node dependencies for this lockfile.'
             return
         }
     }
 
     $synced = $false
-    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ($state.RecordedDev -eq $true -or $state.RecordedDev -eq 'legacy') -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ((($state.RecordedDev -is [bool]) -and $state.RecordedDev) -or ('legacy' -ceq $state.RecordedDev)) -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
         Write-Host 'Pruning TypeScript dev dependencies from runtime installation...'
         & $nodeExe $npmCli prune --omit=dev --offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -eq 0) {
