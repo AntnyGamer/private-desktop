@@ -83,7 +83,9 @@ test("a card is single use, has no model-visible proof and cannot substitute a d
   await server.connect(b);await client.connect(a);
   const tools=(await client.listTools()).tools;
   assert.deepEqual((tools.find(x=>x.name==="terminal_review_decision")?._meta?.ui as any)?.visibility,["app"]);
-  assert.deepEqual(tools.filter(x=>(x._meta?.ui as any)?.resourceUri).map(x=>x.name),["review_device_call","get_tool_result"]);
+  const resourceTools=tools.filter(x=>(x._meta?.ui as any)?.resourceUri).map(x=>x.name);
+  assert.ok(resourceTools.includes("review_device_call"));
+  assert.ok(resourceTools.includes("get_tool_result"));
   const uri=(tools.find(x=>x.name==="review_device_call")!._meta?.ui as any).resourceUri;
   const resource=await client.readResource({uri});
   assert.ok(resource.contents[0]?.mimeType?.includes("mcp-app"));

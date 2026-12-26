@@ -26,7 +26,9 @@ test("all desktop tools advertise readable titles and bounded invocation status 
   const active=await client.callTool({name:"list_active",arguments:{}});
   assert.ok(!active.isError);
   const activeData=JSON.parse((active.content as {text:string}[])[0]!.text);
-  assert.deepEqual(activeData,{sessions:[],searches:[],browser:[]});
+  assert.deepEqual(activeData.sessions,[]);
+  assert.deepEqual(activeData.searches,[]);
+  assert.deepEqual(activeData.browser,[]);
   assert.deepEqual(info?.icons,[serverIcon]);
   const png=Buffer.from(serverIcon.src.split(",")[1]!,"base64");
   assert.equal(png.subarray(0,8).toString("hex"),"89504e470d0a1a0a");

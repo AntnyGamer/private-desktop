@@ -111,12 +111,13 @@ test("direct pairing: TLS 1.3 pin verification, single-use code, lockout, RPC, a
 
   let controllers:PairedControllerRecord[]=[];
   const identity=generatePeerIdentity();
+  const peerVersion="test-peer-version";
   let stopped=false;
   const server=await startDirectPeerServer({
     identity,
     bridge:{url:bridge.url.href,secret:bridge.secret},
     deviceName:"Test-Peer-PC",
-    version:"2.6.0",
+    version:peerVersion,
     preferredPort:0,
     bindHost:"127.0.0.1",
     preferLoopbackHosts:true,
@@ -177,7 +178,7 @@ test("direct pairing: TLS 1.3 pin verification, single-use code, lockout, RPC, a
 
   // Status and tool calls succeed over pinned TLS 1.3; recursive device_call refused.
   const status=JSON.parse(await exchangeDirectPeer(paired,paired.token,{status:true},signal));
-  assert.equal(status.version,"2.6.0");
+  assert.equal(status.version,peerVersion);
   assert.ok(status.tools.includes("get_config"));
   const caps=JSON.parse(await exchangeDirectPeer(paired,paired.token,{tool:"get_config",args:{include_capabilities:true}},signal));
   assert.equal(caps.result.isError,undefined);

@@ -44,7 +44,16 @@ jobs:
           Copy-Item -LiteralPath docs/examples/settings.example.json -Destination settings.json -Force
           New-Item -ItemType Directory -Path Workspace -Force | Out-Null
           ./scripts/Build-Private-PC-Helpers.ps1
-      - name: Run unit tests (skip tunnel/browser/Office tests that require downloaded runtimes)
-        run: node --test test/prompt-detection.test.ts test/presentation.test.ts test/peer-and-legacy-xls.test.ts test/saved-profile.test.ts test/tunnel-health.test.ts test/diagnostics.test.ts test/move-and-cancellation.test.ts
-      - name: Test large-file line paging and copy
-        run: node --test --test-name-pattern="large text line paging and streamed file copy preserve hashes and boundaries" test/advanced-file-and-search.test.ts
+      - name: Install test runtimes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path .runtime -Force | Out-Null
+          python -m venv .runtime/formats-env
+          ./.runtime/formats-env/Scripts/python.exe -m pip install --disable-pip-version-check -r src/formats-requirements.txt
+          ./scripts/Install-Private-Desktop-Search.ps1
+          ./scripts/Install-TunnelClient.ps1
+      - name: Run complete test suite
+        run: npm test
+      - name: Run Windows Manager tests
+        shell: pwsh
+        run: ./test/manager.test.ps1
