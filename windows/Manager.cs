@@ -1029,7 +1029,7 @@ internal sealed class PrivateDesktopManager : Form
         updateLabel.Margin = new Padding(0, 0, 0, 8);
         wrappingLabels.Add(updateLabel);
         Add(updatesCard, updateLabel);
-        checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
+        checkUpdates = ButtonOf("Check for updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
         Add(updatesCard, Row(checkUpdates, rollbackUpdate));
@@ -1610,7 +1610,7 @@ internal sealed class PrivateDesktopManager : Form
                 BeginInvoke((Action)(async () => { try { await Call(Request("dismissUpdateNotice")); } catch {} }));
             } else if (Flag(data,"interruptedUpdate")) {
                 updateErrorShown = true;
-                ShowError("A previous update was interrupted. Check updates or Rollback to recover cleanly.");
+                ShowError("A previous update was interrupted. Check for updates or Rollback to recover cleanly.");
             }
         }
         string profileText = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
@@ -1675,7 +1675,7 @@ internal sealed class PrivateDesktopManager : Form
         viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
         exportReportBtn.Enabled = !busy && loaded;
         checkUpdates.Enabled = ready && !updateCheckRunning;
-        checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check updates";
+        checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check for updates";
         checkUpdates.AccessibleName = checkUpdates.Text;
         rollbackUpdate.Visible = rollbackAvailable;
         rollbackUpdate.Enabled = ready && rollbackAvailable && !updateCheckRunning;
