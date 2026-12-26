@@ -452,9 +452,19 @@ internal sealed class PrivateDesktopManager : Form
         if (track != null) track.Add(label);
         return label;
     }
+    private sealed class ActionRow : FlowLayoutPanel
+    {
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            // Measure wrapped buttons at the available card width, not the default 200px panel width.
+            if (Parent != null && Parent.ClientSize.Width > Parent.Padding.Horizontal + Margin.Horizontal)
+                proposedSize.Width = Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal;
+            return base.GetPreferredSize(proposedSize);
+        }
+    }
     private static FlowLayoutPanel Row(params Control[] children)
     {
-        var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
+        var row = new ActionRow { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
             BackColor = Color.Transparent, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 0) };
         row.Controls.AddRange(children); return row;
     }
