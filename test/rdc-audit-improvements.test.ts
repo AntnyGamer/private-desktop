@@ -335,7 +335,7 @@ assert m.read_body_bounded(io.BytesIO(g), "gzip", 100)[0] == b"hello-gzip"
 assert m.read_body_bounded(io.BytesIO(d), "deflate", 100)[0] == b"hello-deflate"
 print("ok")
 `], { encoding: "utf8", windowsHide: true });
-  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+  assert.equal(pyCheck.status, 0, pyCheck.error?.message ?? pyCheck.stderr);
   assert.equal(pyCheck.stdout.trim(), "ok");
 
   // Diagnostics report ZIP
@@ -421,7 +421,7 @@ ir = pm.handle_response("https://example.com/a.png", FakeResp(img_buf.getvalue()
 assert ir["isImage"] is True and ir["mimeType"] == "image/jpeg"
 print("py-all-ok")
 `], { encoding: "utf8", windowsHide: true });
-  assert.equal(pyRes.status, 0, pyRes.stderr);
+  assert.equal(pyRes.status, 0, pyRes.error?.message ?? pyRes.stderr);
   assert.equal(pyRes.stdout.trim(), "py-all-ok");
 
   // GNU ./ tar.gz archive extraction
@@ -569,7 +569,7 @@ conn.execute("INSERT INTO items VALUES (1, 'alpha', X'DEADBEEF'), (2, 'beta', NU
 conn.commit()
 conn.close()
 `, dbPath], { encoding: "utf8", windowsHide: true });
-  assert.equal(made.status, 0, made.stderr);
+  assert.equal(made.status, 0, made.error?.message ?? made.stderr);
 
   const tables = await readSqlite(rel("sample.sqlite"), { action: "tables" }, sig) as any;
   assert.equal(tables.count, 1);
