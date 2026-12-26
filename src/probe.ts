@@ -2,10 +2,15 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdtemp, open, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 const surface = z.enum(["chat", "work"]).describe("Use chat for ordinary ChatGPT, work for ChatGPT Work.");
+const readProbeSchema = z.strictObject({ surface });
+const writeProbeSchema = z.strictObject({
+  surface,
+  challenge: z.string().regex(/^[a-f0-9]{32}$/).describe("Exact 32-character challenge from read_probe for this surface.")
+});
 type Surface = z.infer<typeof surface>;
 export type Audit = (event: string) => void;
 
@@ -114,7 +119,7 @@ export async function createProbe(audit: Audit) {
     mcp.registerTool("read_probe", {
       title: "Read Windows test file",
       description: "Read the challenge and any saved receipt from the temporary test file for this surface. Use before and after write_probe.",
-      inputSchema: z.strictObject({ surface }),
+      inputSchema: readProbeSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false, idempotentHint: true }
     }, async ({ surface: name }) => {
       const slot = files.get(name)!;
@@ -129,22 +134,19 @@ export async function createProbe(audit: Audit) {
     mcp.registerTool("write_probe", {
       title: "Save a Windows test receipt",
       description: "Write a single random receipt to the selected temporary Windows test file. Supply its challenge from read_probe. Repeating with the same challenge preserves the receipt. Read again to retrieve it.",
-      inputSchema: z.strictObject({
-        surface,
-        challenge: z.string().regex(/^[a-f0-9]{32}$/).describe("Exact 32-character challenge from read_probe for this surface.")
-      }),
+      inputSchema: writeProbeSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true }
-    }, async ({ surface: name, challenge }, extra) => {
+    }, async ({ surface: name, challenge }, ctx) => {
       const slot = files.get(name)!;
       return slot.serialize(async () => {
-        if (closed || extra.signal.aborted) return unavailable();
+        if (closed || ctx.mcpReq.signal.aborted) return unavailable();
         const current = await slot.read();
         if (challenge !== current.challenge) {
           audit(name + ".challenge_denied");
           return response({ error: "Challenge mismatch. Read the current test file first." }, true);
         }
         if (!current.receipt) {
-          if (closed || extra.signal.aborted) return unavailable();
+          if (closed || ctx.mcpReq.signal.aborted) return unavailable();
           await slot.store(nonce());
           audit(name + ".written");
         } else {

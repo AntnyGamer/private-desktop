@@ -10,11 +10,11 @@ import {once} from "node:events";
 import {tmpdir} from "node:os";
 import {root,policy} from "../src/local.ts";
 import {publicUrl} from "../src/url.ts";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
 import {BrowserSessions} from "../src/browser.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("output approvals are reused only for the matching consent scope",()=>{
   const base={name:"read_process_output",trusted:false,external:true,reviewOutput:true,combined:false,sharedSession:false,outputGrant:false,publicFetchCombined:false,image:false,screenshotGrant:false};
@@ -30,7 +30,7 @@ test("output approvals are reused only for the matching consent scope",()=>{
   assert.equal(needsOutputReview({...base,name:"device_call",peerApproved:true}),false);
   assert.equal(needsOutputReview({...base,name:"browser_screenshot",external:false,image:true}),true);
   assert.equal(needsOutputReview({...base,name:"browser_screenshot",external:false,image:true,screenshotGrant:true}),false);
-  for(const name of ["browser_open","browser_click","browser_fill","delete_file","write_binary","kill_process","set_config_value","shutdown"])
+  for(const name of ["browser_open","browser_action","delete_file","write_binary","kill_process","set_config_value","shutdown"])
     assert.equal(needsReview(name,false,true,true,false),true);
   for(const name of ["start_process","send_input","read_url","device_call","device_status"])
     assert.equal(needsReview(name,false,true,false,true),true);
@@ -38,7 +38,7 @@ test("output approvals are reused only for the matching consent scope",()=>{
 test("result recovery only reuses a completed local operation's existing cached result",()=>{
   for(const name of ["read_file","edit_files","start_process","send_input","read_process_output","delete_file"])
     assert.equal(recoverWithoutReview(name,"returned",true,true),true);
-  for(const name of ["device_call","device_status","read_url","browser_click","unknown_tool"])
+  for(const name of ["device_call","device_status","read_url","browser_action","unknown_tool"])
     assert.equal(recoverWithoutReview(name,"returned",true,true),false);
   assert.equal(recoverWithoutReview("start_process","refused_or_failed",true,true),false);
   assert.equal(recoverWithoutReview("start_process","requested",true,true),false);
@@ -82,7 +82,7 @@ test("routine diagnostics and metadata/result recovery use no local dialog",asyn
   const client=new Client({name:"approval-recovery",version:"1"});
   t.after(async()=>{await client.close();await bridge.stop();});
   await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
-  const result=await client.callTool({name:"system_info",arguments:{}});
+  const result=await client.callTool({name:"list_devices",arguments:{local_only:true}});
   assert.ok(!result.isError);
   const id=result._meta?.call_id;
   const recovered=await client.callTool({name:"get_tool_result",arguments:{id}});
@@ -123,7 +123,7 @@ test("routine mode allows non-dangerous binary/tab-list/diagnostic operations wh
   await server.connect(b);await client.connect(a);
   const body=(res:any)=>JSON.parse((res.content as {text:string}[])[0]!.text);
 
-  const caps=body(await client.callTool({name:"get_capabilities",arguments:{}}));
+  const caps=body(await client.callTool({name:"get_config",arguments:{include_capabilities:true}})).capabilities;
   assert.equal(caps.automaticBinaryRead,true);
   assert.equal(caps.automaticNonExecutableBinaryWrite,true);
   assert.equal(caps.automaticPublicFetch,true);
@@ -165,11 +165,11 @@ test("routine mode allows non-dangerous binary/tab-list/diagnostic operations wh
 });
 
 test("review mode exempts safe metadata and teardown tools; expanded dotfiles work in routine",async t=>{
-  for(const name of ["system_info","list_local_drives","browser_close","stop_search","stop_process","resize_terminal"]){
+  for(const name of ["list_devices","list_local_drives","browser_close","stop_search","stop_process","resize_terminal"]){
     assert.ok(reviewExemptTools.has(name),name);
     assert.equal(needsReview(name,false,false,false,false),false,name);
   }
-  for(const name of ["write_file","edit_files","read_file","list_processes","process_info"])
+  for(const name of ["write_file","edit_files","read_file","list_processes"])
     assert.equal(needsReview(name,false,false,false,false),true,name);
 
   const dir=await mkdtemp(join(root,"review-exempt-"));
@@ -180,7 +180,7 @@ test("review mode exempts safe metadata and teardown tools; expanded dotfiles wo
   const server=app.server(),client=new Client({name:"review-exempt",version:"1"});
   t.after(async()=>{await client.close();await server.close();await app.close();await rm(dir,{recursive:true,force:true});});
   await server.connect(b);await client.connect(a);
-  for(const [name,args] of [["system_info",{}],["list_local_drives",{}]] as const){
+  for(const [name,args] of [["list_devices",{local_only:true}],["list_local_drives",{}]] as const){
     const res=await client.callTool({name,arguments:args});
     assert.ok(!res.isError,name+": "+JSON.stringify(res.content));
   }
@@ -241,13 +241,12 @@ test("unrestricted mode bypasses approvals, path/hidden/redaction blocks, and HT
   await server.connect(b);await client.connect(a);
   const body=(res:any)=>JSON.parse((res.content as {text:string}[])[0]!.text);
 
-  const cfg=body(await client.callTool({name:"get_config",arguments:{}}));
+  const cfg=body(await client.callTool({name:"get_config",arguments:{include_capabilities:true}}));
   assert.equal(cfg.mode,"unrestricted");
   assert.equal(cfg.writable,true);
   assert.equal(cfg.reviewOutput,false);
 
-  const caps=body(await client.callTool({name:"get_capabilities",arguments:{}}));
-  assert.equal(caps.approvalMode,"unrestricted");
+  const caps=cfg.capabilities;
   assert.equal(caps.unrestricted,true);
   assert.equal(caps.requestApproval,false);
   assert.equal(caps.mandatorySensitiveReview,false);

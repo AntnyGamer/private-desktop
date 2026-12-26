@@ -14,52 +14,45 @@ const presentation:Record<string,[string,string]>={
   read_sqlite:["Read SQLite","Inspecting SQLite database"],
   create_directory:["Create directory","Creating directory"],
   remove_directory:["Remove directory","Removing directory"],
-  move_file:["Move file","Moving file"],
+  transfer_file:["Transfer file","Transferring file"],
+  list_active:["List active sessions","Listing active sessions"],
   start_process:["Start process","Starting process"],
   read_process_output:["Read terminal output","Reading terminal output"],
   send_input:["Send terminal input","Sending terminal input"],
   resize_terminal:["Resize terminal","Resizing terminal"],
-  list_sessions:["List terminal sessions","Listing terminal sessions"],
   list_processes:["List processes","Listing processes"],
   stop_process:["Stop process","Stopping process"],
   read_file:["Read file","Reading file"],
   read_file_lines:["Read file lines","Reading file lines"],
-  copy_file:["Copy file","Copying file"],
   delete_file:["Delete file","Processing deletion request"],
   read_binary:["Read binary file","Reading binary file"],
   write_binary:["Write binary file","Processing binary write"],
   read_docx_xml:["Read DOCX XML","Reading document XML"],
   edit_docx:["Edit DOCX","Editing document"],
-  write_pdf:["Create PDF","Creating PDF"],
+  write_pdf:["Write or edit PDF","Processing PDF"],
   edit_spreadsheet:["Edit spreadsheet","Editing spreadsheet"],
   start_search:["Start search","Starting search"],
   get_more_search_results:["Read search results","Retrieving search results"],
-  list_searches:["List searches","Listing searches"],
   stop_search:["Stop search","Stopping search"],
   list_devices:["List devices","Listing devices"],
   device_status:["Device status","Checking device status"],
   device_call:["Call peer device","Calling peer device"],
-  system_info:["System information","Reading system information"],
   get_config:["Configuration","Reading configuration"],
-  get_usage_stats:["Usage statistics","Reading usage statistics"],
   list_remote_tool_calls:["Tool call history","Listing tool calls"],
   get_tool_result:["Recover tool result","Retrieving tool result"],
   read_url:["Read public URL","Fetching public URL"],
   browser_open:["Open browser","Opening isolated browser"],
   browser_attach:["Attach existing tab","Connecting to existing browser"],
   browser_resume:["Resume browser","Requesting signed-in page access"],
-  browser_list:["List browser sessions","Listing browser sessions"],
   browser_navigate:["Navigate browser","Navigating browser"],
   browser_snapshot:["Inspect webpage","Reading webpage"],
-  browser_click:["Click browser element","Processing browser click"],
-  browser_fill:["Fill browser field","Processing browser field edit"],
+  browser_action:["Browser action","Performing browser action"],
+  browser_wait:["Wait for browser state","Checking browser state"],
   browser_scroll:["Scroll browser","Scrolling browser"],
   browser_screenshot:["Browser screenshot","Capturing browser screenshot"],
   browser_close:["Close browser","Closing isolated browser"],
   get_local_help:["Help","Reading help"],
   list_local_drives:["List drives","Checking drive capacity"],
-  get_capabilities:["Capabilities","Checking capabilities"],
-  process_info:["Process information","Inspecting process"],
   kill_process:["Terminate process","Processing process termination"],
   set_config_value:["Update configuration","Processing configuration change"],
   shutdown:["Disconnect","Processing disconnect request"]
@@ -67,7 +60,7 @@ const presentation:Record<string,[string,string]>={
 // Highlight only the start of actions that merit extra attention. Keep the
 // tool list and completed-call history readable even in long conversations.
 const invocationMarker:Record<string,string>={
-  delete_file:"⚠️ ", kill_process:"⚠️ ", browser_resume:"🔐 ", shutdown:"🔌 "
+  delete_file:"⚠️ ", remove_directory:"⚠️ ", kill_process:"⚠️ ", browser_resume:"🔐 ", shutdown:"🔌 "
 };
 export function toolPresentation(name:string){
   const item=presentation[name];
@@ -137,7 +130,8 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
     case "list_directory":return (a.format==="tree"?"directory tree":"directory listing")+(a.recursive===true?"; recursive":"");
     case "diff_files":return "compare file"+fileKinds([a.path,a.other_path]);
     case "archive_files":return (a.action==="create"?"create archive":a.action==="extract"?"extract archive":"list archive")+fileKinds([a.path]);
-    case "copy_file":case "move_file":case "delete_file":return quantity(1+countOf(a.additional),"item");
+    case "delete_file":return quantity(1+countOf(a.additional),"file")+(a.mode==="recycle"?" (recycle)":" (permanent)");
+    case "transfer_file":return (a.mode==="move"?"move ":"copy ")+quantity(1+countOf(a.additional),"item");
     case "start_search":return (a.in_content===true?"file content":"file name")+"; "+(a.regex===true?"regex":"literal")+" search"+(countOf(a.exclude_directories)?"; "+quantity(countOf(a.exclude_directories),"directory exclusion"):"");
     case "get_more_search_results":return "next page of existing search";
     case "stop_search":return "cancel an owned search";
@@ -152,7 +146,7 @@ export function activityRequest(name:string,a:Record<string,unknown>):string {
 export function activityResult(name:string,text:string):string {
   // Parse only already-returnable JSON. Pick fixed labels and numeric counts,
   // never an arbitrary message or string from a result.
-  if(!["start_process","send_input","read_process_output","start_search","get_more_search_results","edit_files","replace_in_files","read_files","read_file_lines","file_info","list_directory","copy_file","move_file","delete_file","read_sqlite","device_status"].includes(name))return "";
+  if(!["start_process","send_input","read_process_output","start_search","get_more_search_results","edit_files","replace_in_files","read_files","read_file_lines","file_info","list_directory","transfer_file","delete_file","read_sqlite","device_status"].includes(name))return "";
   try{
     const d=JSON.parse(text);
     if(!d||typeof d!=="object")return "";

@@ -1,7 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  createMcpHandler,
+  isLegacyRequest,
+  MissingRequiredClientCapabilityError,
+  UnsupportedProtocolVersionError,
+  WebStandardStreamableHTTPServerTransport
+} from "@modelcontextprotocol/server";
 import { createProbe, type Audit } from "./probe.ts";
 
 export const localHeader = "X-Private-PC";
@@ -22,8 +28,56 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
   const secret = randomBytes(32).toString("base64url");
   const expected = Buffer.from(secret);
   let host: string;
+  let endpointUrl: string;
   let stopped = false;
   let active = 0;
+
+  const modernHandler = createMcpHandler(() => probe.server(), {
+    legacy: "reject",
+    responseMode: "auto",
+    maxRequestBodySize: maxBody,
+    onerror: error => {
+      // Inbound 4xx validation/negotiation rejections are already audited as request.rejected | status=4xx.
+      if (
+        error.message.startsWith("Rejected inbound request ") ||
+        error.message.startsWith("Rejected 2025-era request ") ||
+        error.message.startsWith("Unsupported Media Type:") ||
+        error instanceof UnsupportedProtocolVersionError ||
+        error instanceof MissingRequiredClientCapabilityError
+      ) return;
+      audit("request.failed");
+    }
+  });
+
+  function toWebRequest(req: IncomingMessage, signal: AbortSignal) {
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue;
+      const lower = key.toLowerCase();
+      if (lower === "content-length" || lower === "transfer-encoding") continue;
+      if (Array.isArray(value)) {
+        for (const item of value) headers.append(key, item);
+      } else {
+        headers.set(key, value);
+      }
+    }
+    return new Request(endpointUrl, { method: req.method, headers, signal });
+  }
+
+  async function writeWebResponse(res: ServerResponse, webRes: Response) {
+    if (res.destroyed || res.headersSent) return;
+    const headers: Record<string, string | string[]> = { "cache-control": "no-store" };
+    webRes.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (lower === "cache-control" || lower === "content-length" || lower === "transfer-encoding") return;
+      headers[key] = value;
+    });
+    const payload = Buffer.from(await webRes.arrayBuffer());
+    if (res.destroyed || res.headersSent) return;
+    headers["content-length"] = String(payload.length);
+    res.writeHead(webRes.status, headers);
+    res.end(payload);
+  }
 
   async function route(req: IncomingMessage, res: ServerResponse) {
     if (stopped || req.socket.remoteAddress !== "127.0.0.1" ||
@@ -79,38 +133,45 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     const method = typeof body.method === "string"
       ? (knownRpcMethods.has(body.method) ? body.method : "other")
       : "none";
-    // Modern MCP clients (2026+) probe server/discover with newer MCP-Protocol-Version headers.
-    // Responding with a standard JSON-RPC -32601 (HTTP 200) instead of letting the 2025-era SDK
-    // return HTTP 400 (id: null) lets clients fall back cleanly to initialize without noisy errors.
-    if (body.jsonrpc === "2.0" && body.method === "server/discover" && (typeof body.id === "string" || (typeof body.id === "number" && Number.isSafeInteger(body.id)))) {
-      audit("server/discover");
-      const payload = JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "content-length": Buffer.byteLength(payload) });
-      res.end(payload);
-      return;
-    }
     if (body.method === "initialize") {
       audit("initialize");
       const caps=body.params?.capabilities;
       if(caps?.elicitation) audit("client.elicitation_advertised");
       if(caps?.extensions?.["io.modelcontextprotocol/ui"]) audit("client.apps_advertised");
     }
-    if (body.method === "tools/list" || body.method === "resources/list" || body.method === "resources/read") audit(body.method);
+    if (body.method === "server/discover" || body.method === "tools/list" || body.method === "resources/list" || body.method === "resources/read") audit(body.method);
     if (res.destroyed || stopped) return;
     const hasProtoHeader = req.headers["mcp-protocol-version"] !== undefined;
-    // A fresh transport per POST prevents state from leaking between clients.
-    const server = probe.server();
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined, enableJsonResponse: true
-    });
-    res.once("close", () => { void server.close().catch(() => {}); });
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.once("close", onClose);
     try {
-      await server.connect(transport);
-      if (res.destroyed || stopped) { await server.close().catch(() => {}); return; }
-      await transport.handleRequest(req, res, body);
-    } catch (error) {
-      await server.close().catch(() => {});
-      throw error;
+      const webReq = toWebRequest(req, abort.signal);
+      if (await isLegacyRequest(webReq, body, { maxRequestBodySize: maxBody })) {
+        if (res.destroyed || stopped) return;
+        // A fresh transport per POST prevents state from leaking between clients.
+        const server = probe.server();
+        const transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: maxBody
+        });
+        const closeServer = () => { void server.close().catch(() => {}); };
+        res.once("close", closeServer);
+        try {
+          await server.connect(transport);
+          if (res.destroyed || stopped) return;
+          const webRes = await transport.handleRequest(webReq, { parsedBody: body });
+          await writeWebResponse(res, webRes);
+        } finally {
+          res.off("close", closeServer);
+          closeServer();
+        }
+      } else {
+        if (res.destroyed || stopped) return;
+        const webRes = await modernHandler.fetch(webReq, { parsedBody: body });
+        await writeWebResponse(res, webRes);
+      }
+    } finally {
+      res.off("close", onClose);
     }
     if (!res.destroyed && res.statusCode >= 400) {
       audit("request.rejected | status=" + res.statusCode + " | method=" + method + (hasProtoHeader ? " | has_proto_header=true" : ""));
@@ -138,6 +199,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
   const address = http.address();
   if (!address || typeof address === "string") throw new Error("Loopback unavailable");
   host = "127.0.0.1:" + address.port;
+  endpointUrl = "http://" + host + "/mcp";
   let closing:Promise<void>|undefined;
   function stop() {
     if(closing)return closing;
@@ -145,7 +207,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
     closing=(async()=>{
       const done=new Promise<void>(resolve=>http.close(()=>resolve()));
       http.closeAllConnections();
-      await Promise.all([done,probe.close()]);
+      await Promise.all([done, modernHandler.close(), probe.close()]);
       audit("bridge.stopped");
     })();
     return closing;

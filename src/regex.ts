@@ -1,7 +1,7 @@
-import {spawn} from "node:child_process";
+import {runPipeResult} from "./process.ts";
 import {readFile,stat} from "node:fs/promises";
 import {join} from "node:path";
-import {base,bundledRipgrepDir,env,reject} from "./local.ts";
+import {bundledRipgrepDir,reject} from "./local.ts";
 import {sha256Hex} from "./runtime-config.ts";
 
 const exe=join(bundledRipgrepDir,"rg.exe");
@@ -23,26 +23,12 @@ export async function regexMatches(data:Buffer,patterns:string[],caseSensitive:b
   const args=["--no-config","--engine","default","--json","--text","--color","never","--max-count",String(maxMatches),"--regex-size-limit","2M","--dfa-size-limit","8M",caseSensitive?"--case-sensitive":"--ignore-case"];
   for(const pattern of patterns)args.push("--regexp="+pattern);
   args.push("--","-");
-  const result=await new Promise<{code:number|null;data:string;failed:boolean;overflow:boolean}>(resolve=>{
-    const child=spawn(exe,args,{env,cwd:base,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])});
-    const chunks:Buffer[]=[];
-    let size=0,failed=false,overflow=false;
-    child.stdout.on("data",(b:Buffer)=>{
-      size+=b.length;
-      if(size>8*1024*1024){overflow=true;child.kill();}
-      else if(!failed&&!overflow)chunks.push(b);
-    });
-    child.stderr.resume();
-    child.stdin.on("error",()=>{});
-    child.on("error",()=>{failed=true;});
-    child.once("close",code=>resolve({code,data:Buffer.concat(chunks).toString("utf8"),failed,overflow}));
-    child.stdin.end(data);
-  });
+  const result=await runPipeResult(exe,args,data,AbortSignal.any([signal,AbortSignal.timeout(10000)]),8*1024*1024);
   signal.throwIfAborted();
-  if(result.failed||!result.overflow&&result.code!==0&&result.code!==1)reject("Regex search failed: invalid or unsupported Rust regex, process failure, or search resource limit.");
+  if(result.spawnError||!result.overflow&&result.code!==0&&result.code!==1)reject("Regex search failed: invalid or unsupported Rust regex, process failure, or search resource limit.");
   // On overflow, retain only complete JSON records and explicitly mark the
   // file's result incomplete instead of losing the entire page of matches.
-  const complete=result.overflow?result.data.slice(0,result.data.lastIndexOf("\n")+1):result.data;
+  const complete=result.overflow?result.stdout.slice(0,result.stdout.lastIndexOf("\n")+1):result.stdout;
   const rows:{line:number;column:number}[]=[];
   for(const line of complete.split("\n")){
     if(!line)continue;

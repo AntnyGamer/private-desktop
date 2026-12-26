@@ -412,6 +412,21 @@ def run(a):
                 "title": str(meta.title) if getattr(meta, "title", None) else None,
                 "author": str(meta.author) if getattr(meta, "author", None) else None,
             }
+        if op == "search":
+            from pypdf import PdfReader
+            doc = PdfReader(src)
+            if doc.is_encrypted:
+                return {"matches": [], "truncated": False, "encrypted": True}
+            compiled, max_results = compile_search_queries(a)
+            hits = []
+            for i, page in enumerate(doc.pages):
+                text = page.extract_text() or ""
+                for line_idx, line in enumerate(text.splitlines(), 1):
+                    if line and any(rx.search(line) for rx in compiled):
+                        hits.append({"page": i + 1, "line": line_idx, "text": line[:350]})
+                        if len(hits) >= max_results:
+                            return {"matches": hits, "truncated": True}
+            return {"matches": hits, "truncated": False}
         if op == "render":
             import pypdfium2 as pdfium
             with pdfium.PdfDocument(data) as doc:

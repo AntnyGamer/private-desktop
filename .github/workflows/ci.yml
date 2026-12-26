@@ -13,11 +13,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
       - uses: actions/setup-python@v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - name: Install dependencies
         run: npm ci
       - name: TypeScript typecheck
@@ -44,5 +44,16 @@ jobs:
           Copy-Item -LiteralPath docs/examples/settings.example.json -Destination settings.json -Force
           New-Item -ItemType Directory -Path Workspace -Force | Out-Null
           ./scripts/Build-Private-PC-Helpers.ps1
-      - name: Run unit tests (skip tunnel/browser/Office tests that require downloaded runtimes)
-        run: node --test test/prompt-detection.test.ts test/presentation.test.ts test/peer-and-legacy-xls.test.ts test/saved-profile.test.ts test/tunnel-health.test.ts test/diagnostics.test.ts test/move-and-cancellation.test.ts
+      - name: Install test runtimes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path .runtime -Force | Out-Null
+          python -m venv .runtime/formats-env
+          ./.runtime/formats-env/Scripts/python.exe -m pip install --disable-pip-version-check -r src/formats-requirements.txt
+          ./scripts/Install-Private-Desktop-Search.ps1
+          ./scripts/Install-TunnelClient.ps1
+      - name: Run complete test suite
+        run: npm test
+      - name: Run Windows Manager tests
+        shell: pwsh
+        run: ./test/manager.test.ps1

@@ -81,7 +81,9 @@ if ($Desktop) {
     $info.ArgumentList.Add([string]$PID)
     $info.ArgumentList.Add([string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks))
 } else {
-    $info.FileName = Join-Path $PSScriptRoot '.runtime\node-v26.15.1\node.exe'
+    . (Join-Path $PSScriptRoot 'scripts\lib\Common.ps1')
+    $info.FileName = Resolve-RuntimeNodeExe $PSScriptRoot
+    if (-not $info.FileName) { throw 'Private Node.js runtime unavailable. Run Setup-Private-Desktop.cmd to repair.' }
     $info.ArgumentList.Add('src/start.ts')
     $info.ArgumentList.Add('--tunnel')
 }

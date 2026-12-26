@@ -1,9 +1,11 @@
-import type {Browser,BrowserContext,Page,ElementHandle} from "playwright-core";
+import {inspectDocument,type Descriptor,type Expectation,type SnapshotFilters} from "./browser-dom.ts";
+import type {Browser,BrowserContext,Page,ElementHandle,JSHandle,Request} from "playwright-core";
 import {randomUUID,randomBytes,timingSafeEqual} from "node:crypto";
 import {lookup} from "node:dns/promises";
 import {isIP,BlockList,connect,type Socket} from "node:net";
 import {createServer} from "node:http";
 import {once} from "node:events";
+import {setTimeout as delay} from "node:timers/promises";
 import {stat} from "node:fs/promises";
 import {join,parse,isAbsolute} from "node:path";
 import {homedir} from "node:os";
@@ -15,14 +17,9 @@ let playwrightModule:typeof import("playwright-core")|undefined;
 async function loadPlaywright(){
   return (playwrightModule??=await import("playwright-core"));
 }
-const candidates="a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=combobox],[role=switch],[role=textbox],[role=searchbox],[role=spinbutton],[role=slider],[contenteditable]:not([contenteditable=false])";
 const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
 const IDLE_TIMEOUT_MS=20*60*1000;
 const MAX_LIFETIME_MS=4*60*60*1000;
-const MAX_VALUE_CHARS=300;
-const MAX_SELECT_OPTIONS=20;
-const MAX_CONTEXT_CHARS=120;
-const MAX_SCAN_ELEMENTS=10000;
 const ranges=new BlockList();
 for(const [network,bits] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const)ranges.addSubnet(network,bits,"ipv4");
 const globalV6=new BlockList();globalV6.addSubnet("2000::",3,"ipv6");
@@ -172,202 +169,34 @@ const withCloseTimeout=(promise:Promise<unknown>,ms=5000)=>{
 };
 type Handle=ElementHandle<HTMLElement|SVGElement>;
 export type BrowserStepKind="click"|"fill"|"select"|"check"|"uncheck"|"hover"|"press";
-export type SnapshotFilters={query?:string;role?:string;tag?:string;editable?:boolean;includeText?:boolean};
+export type {SnapshotFilters};
+export const browserWaitStates=["visible","hidden","enabled","disabled","checked","unchecked","expanded","collapsed","selected","unselected"] as const;
+type BrowserWait={text?:string;ref?:string;state:typeof browserWaitStates[number];wait_ms:number};
 export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;key?:string;role?:string;context?:string;matchIndex?:number};
-export type ActionOptions={option?:string;key?:string;includeSnapshot?:boolean;snapshotQuery?:string};
-export type BatchOptions={stopOnError?:boolean;includeSnapshot?:boolean;snapshotQuery?:string};
+export type ActionOptions={option?:string;key?:string;role?:string;context?:string;matchIndex?:number;includeSnapshot?:boolean;snapshotQuery?:string;onDispatch?:()=>void};
+export type BatchOptions=ActionOptions&{stopOnError?:boolean};
+type StepResult=Record<string,unknown>&{status:"succeeded"|"failed"|"uncertain";operationMayHaveRun:boolean};
 const safeBrowserKeys=new Set(["Enter","Escape","Tab","Shift+Tab","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown","Backspace","Delete","Space"," "]);
-type ElementOption={value:string;label:string;selected?:boolean;disabled?:boolean};
-type Descriptor={
-  tag:string;type:string;role:string;label:string;disabled:boolean;blocked:boolean;
-  destination:string;fingerprint:string;idAttr:string;nameAttr:string;
-  editable:boolean;readOnly?:boolean;required?:boolean;invalid?:boolean;
-  value?:string;hasValue?:boolean;valueTruncated?:boolean;valueLength?:number;protectedValue?:boolean;
-  selectedOption?:{value:string;label:string};selectedOptions?:{value:string;label:string}[];
-  options?:ElementOption[];totalOptions?:number;optionsTruncated?:boolean;
-  checked?:boolean|"mixed";indeterminate?:boolean;selected?:boolean;expanded?:boolean;pressed?:boolean|"mixed";valueNow?:number;
-  context?:string;matchIndex?:number;matchCount?:number;
-};
-// Self-contained DOM descriptor executed inside Chromium (both light DOM and open Shadow DOM).
-// Never mutates window or DOM attributes and never exposes password values even in unrestricted mode.
-function describe(el:HTMLElement|SVGElement,unrestricted=false):Descriptor{
-  const norm=(s:string)=>s.replace(/\s+/g," ").trim();
-  const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
-  const explicitRole=(el.getAttribute("role")??"").trim().toLowerCase();
-  const name=el.getAttribute("name")??"";
-  const autocomplete=el.getAttribute("autocomplete")??"";
-  const idAttr=el.getAttribute("id")??"";
-  const root=el.getRootNode() as Document|ShadowRoot;
-  const resolveIds=(ids:string|null)=>{
-    if(!ids)return "";
-    const parts:string[]=[];
-    for(const token of ids.trim().split(/\s+/)){
-      if(!token)continue;
-      const node=(typeof root.getElementById==="function"?root.getElementById(token):null)??document.getElementById(token);
-      if(node){const t=norm((node as HTMLElement).innerText||node.textContent||"");if(t)parts.push(t);}
-    }
-    return parts.join(" ");
-  };
-  const labels=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?
-    Array.from(el.labels??[]).map(x=>x.innerText||x.textContent||"").join(" "):"";
-  const ariaLabel=el.getAttribute("aria-label")??"";
-  const ariaLabelledBy=resolveIds(el.getAttribute("aria-labelledby"));
-  const placeholder=el.getAttribute("placeholder")??"";
-  const isFormControl=tag==="input"||tag==="textarea"||tag==="select";
-  const ownText=isFormControl?"":((el as HTMLElement).innerText||el.textContent||"");
-  const title=el.getAttribute("title")??"";
-  const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||ownText||title||name||tag).slice(0,160);
-  const implicitRole=tag==="a"?"link":tag==="button"||tag==="summary"?"button":tag==="textarea"?"textbox":
-    tag==="select"?((el as HTMLSelectElement).multiple||(el as HTMLSelectElement).size>1?"listbox":"combobox"):
-    tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":["button","submit","reset","image"].includes(type)?"button":
-      type==="number"?"spinbutton":type==="range"?"slider":type==="search"?"searchbox":
-      ["","text","email","url","tel"].includes(type)?"textbox":""):
-    el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable?"textbox":"";
-  const role=explicitRole||implicitRole;
-  const disabled=el.matches(":disabled")||el.getAttribute("aria-disabled")==="true"||!!el.closest("[inert]");
-  const form=el instanceof HTMLButtonElement||el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?el.form:null;
-  let destination="";
-  try{
-    destination=el instanceof HTMLAnchorElement?el.href:
-      form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
-  }catch{destination="";}
-  const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
-  const required=el.hasAttribute("required")||el.getAttribute("aria-required")==="true";
-  const invalid=el.getAttribute("aria-invalid")==="true"||(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?Boolean(el.validity&&!el.validity.valid&&el.willValidate&&el.value!==""):false);
-  const ariaChecked=el.getAttribute("aria-checked");
-  const checked:boolean|"mixed"|undefined=el instanceof HTMLInputElement&&(type==="checkbox"||type==="radio")?el.checked:
-    ariaChecked==="true"?true:ariaChecked==="false"?false:ariaChecked==="mixed"?"mixed":undefined;
-  const indeterminate=el instanceof HTMLInputElement&&type==="checkbox"&&el.indeterminate?true:undefined;
-  const selected=el.getAttribute("aria-selected")==="true"?true:el.getAttribute("aria-selected")==="false"?false:undefined;
-  const expanded=el.getAttribute("aria-expanded")==="true"?true:el.getAttribute("aria-expanded")==="false"?false:undefined;
-  const ariaPressed=el.getAttribute("aria-pressed");
-  const pressed:boolean|"mixed"|undefined=ariaPressed==="true"?true:ariaPressed==="false"?false:ariaPressed==="mixed"?"mixed":undefined;
-  const rawValueNow=el.getAttribute("aria-valuenow");
-  const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
-  const isCredentialTarget=isFormControl||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false");
-  const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
-  const credential=isCredentialTarget&&credentialRe.test([type,name,autocomplete,label].join(" "));
-  const isPassword=tag==="input"&&type==="password";
-  const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
-  const editable=!blocked&&!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
-  // Keep target identity private so a same-label link/form cannot silently change destination.
-  // Exclude live checked/selected/expanded state from fingerprint so earlier batch steps do not
-  // falsely invalidate unrelated controls while still binding navigation targets strictly.
-  const fingerprint=JSON.stringify([idAttr,name,autocomplete,destination,el.getAttribute("target"),
-    el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
-
-  let value:string|undefined,hasValue:boolean|undefined,valueTruncated:boolean|undefined,valueLength:number|undefined,protectedValue:boolean|undefined;
-  let selectedOption:{value:string;label:string}|undefined,selectedOptions:{value:string;label:string}[]|undefined;
-  let options:ElementOption[]|undefined,totalOptions:number|undefined,optionsTruncated:boolean|undefined;
-  if(isPassword){
-    hasValue=(el as HTMLInputElement).value.length>0;
-    protectedValue=true;
-  }else if(!blocked){
-    if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!["checkbox","radio","button","submit","reset","image","file","hidden"].includes(type))){
-      const raw=el.value;
-      hasValue=raw.length>0;
-      value=raw.slice(0,300);
-      if(raw.length>300){valueTruncated=true;valueLength=raw.length;}
-    }else if(el instanceof HTMLSelectElement){
-      const allOpts=Array.from(el.options);
-      const chosen=allOpts.filter(o=>o.selected).map(o=>({value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)}));
-      totalOptions=allOpts.length;
-      if(el.multiple){
-        selectedOptions=chosen.slice(0,20);
-        hasValue=chosen.length>0;
-        value=chosen.map(o=>o.value||o.label).join(", ").slice(0,300);
-      }else{
-        selectedOption=chosen[0];
-        const raw=el.value;
-        hasValue=Boolean(selectedOption&&(selectedOption.value!==""||selectedOption.label!==""));
-        value=raw.slice(0,300);
-      }
-      const picked=new Set<number>();
-      for(let i=0;i<allOpts.length&&picked.size<20;i++)if(allOpts[i]!.selected)picked.add(i);
-      for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
-      const ordered=[...picked].sort((a,b)=>a-b);
-      options=ordered.map(i=>{
-        const o=allOpts[i]!;
-        const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
-        if(o.selected)opt.selected=true;
-        if(o.disabled)opt.disabled=true;
-        return opt;
-      });
-      if(allOpts.length>ordered.length)optionsTruncated=true;
-    }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
-      const raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
-      hasValue=raw.length>0;
-      value=raw.slice(0,300);
-      if(raw.length>300){valueTruncated=true;valueLength=raw.length;}
-    }
-  }
-
-  let context="";
-  const containerSelector='tr,[role="row"],fieldset,form,dialog,[role="dialog"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
-  let cur:Element|null=el.parentElement;
-  for(let depth=0;cur&&depth<6;depth++){
-    if(cur.matches(containerSelector)){
-      const cTag=cur.tagName.toLowerCase();
-      const cRole=(cur.getAttribute("role")??"").toLowerCase();
-      let candidate="";
-      const cLabel=cur.getAttribute("aria-label");
-      const cLabelled=resolveIds(cur.getAttribute("aria-labelledby"));
-      if(cLabel)candidate=cLabel;
-      else if(cLabelled)candidate=cLabelled;
-      else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)candidate=leg.textContent??"";}
-      else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
-        candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
-      }else{
-        const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
-        if(heading)candidate=heading.textContent??"";
-      }
-      candidate=norm(candidate).slice(0,120);
-      if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
-    }
-    cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
-  }
-
-  const out:Descriptor={tag,type,role,label,disabled,blocked,destination,fingerprint,idAttr,nameAttr:name,editable};
-  if(readOnly)out.readOnly=true;
-  if(required)out.required=true;
-  if(invalid)out.invalid=true;
-  if(value!==undefined)out.value=value;
-  if(hasValue!==undefined)out.hasValue=hasValue;
-  if(valueTruncated){out.valueTruncated=true;out.valueLength=valueLength;}
-  if(protectedValue)out.protectedValue=true;
-  if(selectedOption)out.selectedOption=selectedOption;
-  if(selectedOptions)out.selectedOptions=selectedOptions;
-  if(options)out.options=options;
-  if(totalOptions!==undefined)out.totalOptions=totalOptions;
-  if(optionsTruncated)out.optionsTruncated=true;
-  if(checked!==undefined)out.checked=checked;
-  if(indeterminate)out.indeterminate=true;
-  if(selected!==undefined)out.selected=selected;
-  if(expanded!==undefined)out.expanded=expanded;
-  if(pressed!==undefined)out.pressed=pressed;
-  if(valueNow!==undefined)out.valueNow=valueNow;
-  if(context)out.context=context;
-  return out;
-}
-type Target={handle:Handle;descriptor:Descriptor};
+type Inspector=ReturnType<typeof inspectDocument>;
+type Target={descriptor:Descriptor;index:number;used?:boolean};
+type PendingDialog={type:string;message:string};
+type BrowserDiagnosticsSnapshot={browser:string;url:string;diagnostics:{console:ConsoleDiagnostic[];network:NetworkDiagnostic[]};pendingDialog?:PendingDialog;recovered?:boolean;note:string};
+type BrowserSnapshotElement=Record<string,unknown>&{ref:string;tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string;options?:{value:string;label:string;selected?:boolean;disabled?:boolean}[];optionsTruncated?:boolean};
+type BrowserSnapshot={browser:string;snapshot:string;url:string;title:string;text:string|undefined;textOffset?:number;totalCharacters?:number;nextTextOffset?:number|null;textOmitted?:boolean;elements:BrowserSnapshotElement[];elementOffset:number;totalCandidates:number;totalMatched:number;iframeCount?:number;nextElementOffset:number|null;filtered:boolean;recovered?:boolean;retriedAfterNavigation?:number;diagnostics?:{console:ConsoleDiagnostic[];network:NetworkDiagnostic[]};note:string};
 type ConsoleDiagnostic={level:"error"|"warning";text:string};
 type NetworkDiagnostic={status:number;method:string;url:string;resourceType:string};
 type LastAttach={id:string;engine:NativeEngine;url:string;match:"address"|"origin";origin:string;shareScreenshots:boolean;maxExpires:number};
-type Entry={id:string;attached?:boolean;engine?:NativeEngine;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;maxExpires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;snapshot?:string;snapshotUrl?:string;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
+type Entry={id:string;attached?:boolean;engine?:NativeEngine;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;maxExpires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;dismissedDialog?:string;pendingDialog?:PendingDialog;snapshot?:string;snapshotUrl?:string;inspection?:JSHandle<Inspector>;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
 function isTransientNavError(error:unknown){
   const msg=error instanceof Error?error.message:String(error??"");
   return /Execution context was destroyed|Cannot find context with specified id|most likely because of a navigation|Frame was detached|Page navigated during inspection/i.test(msg);
 }
-function isDetachedError(error:unknown){
-  const msg=error instanceof Error?error.message:String(error??"");
-  return /not attached|node is detached|element is detached|Execution context was destroyed|Cannot find context|Handle is disposed|ElementHandle is disposed/i.test(msg);
-}
-function isSessionLostError(error:unknown){
-  const msg=error instanceof Error?error.message:String(error??"");
-  return /Target page, context or browser has been closed|page is closed|browser has been closed|Target closed|Session closed|WebSocket.*closed|Connection closed/i.test(msg);
-}
-function normalizeMatchText(value:string){
-  return value.replace(/\s+/g," ").trim().toLowerCase();
+// A busy renderer must not turn optional evidence into a lost action receipt.
+async function bounded<T>(read:Promise<T>,ms:number){
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try{
+    return await Promise.race([read.catch(()=>undefined),new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),Math.max(1,ms));})]);
+  }finally{clearTimeout(timer);}
 }
 function recordConsoleDiagnostic(e:Entry,level:"error"|"warning",rawText:string){
   const text=redact(rawText).replace(/(https?:\/\/[^\s?#]+)[?#][^\s"']*/gi,"$1").slice(0,240);
@@ -449,9 +278,9 @@ function nativeAttachFailure(engine:NativeEngine,error:unknown,timedOut=false){
     detail="native_debugging_not_enabled";message="The browser has not published a native debugging endpoint."+enable;
   }else if(/invalid DevToolsActivePort/i.test(raw)){
     detail="native_debugging_marker_invalid";message="The browser's native debugging endpoint is invalid."+enable;
-  }else if(isRefused){
+  }else if(isRefused||/unexpected (?:server )?response[^\r\n]*\b(?:404|410)\b/i.test(raw)){
     detail="native_debugging_endpoint_inactive";message="The existing browser's saved debugging endpoint is not listening."+enable;
-  }else if(/<ws unexpected response>[^\r\n]*\b403\b|permission (?:was )?denied|access (?:was )?denied|declined|rejected by (?:the )?user|(?:HTTP|response)[: ]+?(?:status )?403/i.test(raw)){
+  }else if(/unexpected (?:server )?response[^\r\n]*\b(?:401|403)\b|permission (?:was )?denied|access (?:was )?denied|declined|rejected by (?:the )?user|(?:HTTP|response)[: ]+?(?:status )?403/i.test(raw)){
     detail="native_browser_permission_denied";message="The browser refused the debugging connection. Approve its own permission prompt if you want to connect."+enable;
   }else if(isTimeout){
     detail="native_attach_timeout";message="The native browser connection timed out. Check the browser's permission prompt."+enable;
@@ -462,11 +291,18 @@ function nativeAttachFailure(engine:NativeEngine,error:unknown,timedOut=false){
   }
   return new BrowserFailure("attach",detail,"browser_attach_failed",message);
 }
-// Read only marker metadata, never its endpoint contents. Playwright resolves
-// and connects to the selected browser's native endpoint, including its consent.
+// Only observe marker metadata. Playwright resolves the local endpoint and
+// handles the native browser's permission prompt. Never probe guessed ports.
 async function nativeMarker(engine:NativeEngine){
-  const marker=join(nativeUserDataDir(engine),"DevToolsActivePort");
-  return stat(marker).then(info=>info.isFile()?JSON.stringify([info.mtimeMs,info.ctimeMs,info.size,info.ino]):undefined,()=>undefined);
+  try{
+    const info=await stat(join(nativeUserDataDir(engine),"DevToolsActivePort"));
+    if(!info.isFile()||info.size===0||info.size>1024)return "invalid";
+    return [info.mtimeMs,info.ctimeMs,info.size,info.ino].join("/");
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code==="ENOENT")return "missing";
+    throw new BrowserFailure("attach","native_debugging_marker_unreadable","browser_attach_failed",
+      "Cannot inspect the selected browser's debugging marker. Check the Windows user and profile permissions.");
+  }
 }
 // connectOverCDP ignores AbortSignal; race it so cancelled/expired attach calls
 // release opening immediately and disconnect any late-resolving socket safely.
@@ -485,39 +321,33 @@ async function connectOverCdpAbortable(chromium:typeof import("playwright-core")
 }
 async function connectNative(engine:NativeEngine,signal:AbortSignal){
   signal.throwIfAborted();
-  const endpoint=engine==="brave"
-    ?"remote-debugging://chrome?userDataDir="+encodeURIComponent(nativeUserDataDir("brave"))
-    :"remote-debugging://"+(engine==="edge"?"msedge":"chrome");
-  const before=await nativeMarker(engine);
-  signal.throwIfAborted();
-  const {chromium}=await loadPlaywright();
-  const firstTimeout=60000;
-  const began=Date.now();
-  try{return await connectOverCdpAbortable(chromium,endpoint,firstTimeout,signal);}
-  catch(error){
+  const endpoint="remote-debugging://"+(engine==="edge"?"msedge":"chrome")+"?userDataDir="+encodeURIComponent(nativeUserDataDir(engine));
+  const deadline=Date.now()+60000;
+  let marker=await nativeMarker(engine);
+  for(let attempt=0;;attempt++){
     signal.throwIfAborted();
-    const raw=error instanceof Error?error.message:"";
-    const timedOut=Date.now()-began>=firstTimeout-500&&/<ws connecting>/i.test(raw)&&!/<ws (?:error|unexpected response|disconnected|connect error)>/i.test(raw);
-    const failure=nativeAttachFailure(engine,error,timedOut);
-    // If the native setting was enabled or toggled during discovery, allow
-    // one attempt on the refreshed marker, not a replay against a dead port
-    // or a browser permission denial.
-    if(["native_debugging_not_enabled","native_debugging_marker_invalid","native_debugging_endpoint_inactive"].includes(failure.detail)){
-      const after=await nativeMarker(engine);
-      signal.throwIfAborted();
-      if(after&&after!==before){
-        const retryTimeout=30000;
-        const retryBegan=Date.now();
-        try{return await connectOverCdpAbortable(chromium,endpoint,retryTimeout,signal);}
-        catch(retryError){
-          signal.throwIfAborted();
-          const retryRaw=retryError instanceof Error?retryError.message:"";
-          const retryTimedOut=Date.now()-retryBegan>=retryTimeout-500&&/<ws connecting>/i.test(retryRaw)&&!/<ws (?:error|unexpected response|disconnected|connect error)>/i.test(retryRaw);
-          throw nativeAttachFailure(engine,retryError,retryTimedOut);
-        }
+    let failure:BrowserFailure;
+    if(marker==="missing"||marker==="invalid"){
+      failure=nativeAttachFailure(engine,new Error(marker==="missing"?"DevToolsActivePort file not found":"invalid DevToolsActivePort"));
+    }else{
+      const {chromium}=await loadPlaywright();
+      try{return await connectOverCdpAbortable(chromium,endpoint,Math.max(1,deadline-Date.now()),signal);}
+      catch(error){
+        signal.throwIfAborted();
+        failure=nativeAttachFailure(engine,error,Date.now()>=deadline-500);
       }
     }
-    throw failure;
+    // Startup and toggling debugging can replace the file just after a refusal.
+    // Only a newly published marker warrants another connection. Never retry
+    // a denial, a permission timeout or an unchanged inactive endpoint.
+    if(attempt||!["native_debugging_not_enabled","native_debugging_marker_invalid","native_debugging_endpoint_inactive"].includes(failure.detail))throw failure;
+    const until=Math.min(deadline,Date.now()+600);
+    while(true){
+      const next=await nativeMarker(engine);
+      if(next!==marker&&next!=="missing"&&next!=="invalid"){marker=next;break;}
+      if(Date.now()>=until)throw failure;
+      await delay(75,undefined,{signal});
+    }
   }
 }
 export class BrowserSessions{
@@ -545,10 +375,17 @@ export class BrowserSessions{
     e.timer.unref();
     return true;
   }
+  private async checkPendingDialog(e:Entry){
+    if(!e.pendingDialog)return;
+    const alive=await bounded(e.page.evaluate(()=>true),500);
+    if(alive===true){e.pendingDialog=undefined;return;}
+    throw new BrowserFailure("session","blocking_dialog","local_refusal",
+      "A blocking "+e.pendingDialog.type+" dialog is open in the attached browser tab. Handle it in the browser and retry.");
+  }
   list(){
     const e=this.entry;
     if(e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()){
-      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)}];
+      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots),...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{})}];
     }
     const saved=this.lastAttach;
     if(saved&&!this.opening&&!this.closing&&Date.now()<saved.maxExpires){
@@ -597,11 +434,12 @@ export class BrowserSessions{
     if(!this.unrestricted&&safeOrigin(e.page.url())!==e.origin)reject("Page is outside the authorized website. Close or navigate to an approved page.");
   }
   private async clearTargets(e:Entry){
-    const handles=[...e.targets.values()].map(t=>t.handle);
+    const inspection=e.inspection;
+    e.inspection=undefined;
     e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;e.snapshotGeneration=undefined;
-    await Promise.allSettled(handles.map(h=>h.dispose()));
+    await inspection?.dispose().catch(()=>{});
   }
-  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry,recovered:boolean)=>Promise<T>,allowRecoverBeforeStart=true,allowDetachedResult?:()=>boolean){
+  private async use<T>(id:string,signal:AbortSignal,fn:(e:Entry,recovered:boolean)=>Promise<T>,allowRecoverBeforeStart=true){
     signal.throwIfAborted();
     const {entry:e,recovered}=allowRecoverBeforeStart?await this.ensureLive(id,signal):{entry:this.get(id),recovered:false};
     if(!allowRecoverBeforeStart)this.touchSession(e);
@@ -613,7 +451,7 @@ export class BrowserSessions{
       const value=await fn(e,recovered);
       signal.throwIfAborted();
       if(this.entry!==e||e.expires<=Date.now()){
-        if(allowDetachedResult?.())return value;
+        if(!allowRecoverBeforeStart)return value; // Preserve action receipts on disconnection.
         reject("Browser session closed or expired.");
       }
       this.touchSession(e);
@@ -629,7 +467,7 @@ export class BrowserSessions{
     finally{signal.removeEventListener("abort",abort);e.busy=false;}
   }
   assertCanOpen(){
-    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use browser_list and browser_close before opening another.");
+    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use list_active and browser_close before opening another.");
   }
   validateOpen(url:string,additionalOrigins:string[],headless=false,manualSignIn=false){
     if(manualSignIn&&headless)reject("Manual sign-in requires a visible browser window.");
@@ -686,7 +524,7 @@ export class BrowserSessions{
       page.on("close",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("crash",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       // Prevent blocking alert/confirm/prompt/beforeunload dialogs from wedging isolated automation.
-      page.on("dialog",dialog=>{recordConsoleDiagnostic(e,"warning","Dismissed blocking "+dialog.type()+" dialog.");void dialog.dismiss().catch(()=>{});});
+      page.on("dialog",dialog=>{e.dismissedDialog=dialog.type();recordConsoleDiagnostic(e,"warning","Dismissed blocking "+dialog.type()+" dialog.");void dialog.dismiss().catch(()=>{});});
       context.on("page",p=>{if(p!==page)void p.close().catch(()=>{});});
       if(!this.unrestricted){
         page.on("download",d=>{void d.cancel().catch(()=>{});});
@@ -802,10 +640,9 @@ export class BrowserSessions{
         if(page.isClosed())return false;
         const address=displayUrl(page.url());
         if(match==="origin")return safeOrigin(address)===primary.origin;
-        if(this.unrestricted&&primary.search){
-          const raw=page.url().split("#")[0]!;
-          const target=primary.href.split("#")[0]!;
-          return raw===target||stripSlash(raw)===stripSlash(target);
+        if(this.unrestricted&&(primary.search||primary.hash)){
+          const actual=new URL(page.url());
+          return stripSlash(address)===stripSlash(displayUrl(primary.href))&&actual.search===primary.search&&(!primary.hash||actual.hash===primary.hash);
         }
         return address===primary.href||stripSlash(address)===stripSlash(primary.href);
       };
@@ -826,9 +663,15 @@ export class BrowserSessions{
       browser.on("disconnected",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("close",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("crash",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
+      page.on("dialog",dialog=>{
+        const message=this.unrestricted?dialog.message():redact(dialog.message());
+        e.pendingDialog={type:dialog.type(),message:message.slice(0,200)};
+        recordConsoleDiagnostic(e,"warning","Blocking "+dialog.type()+" dialog is open in the attached tab.");
+      });
       page.on("framenavigated",frame=>{
         if(frame===page.mainFrame()){
           e.generation++;
+          e.pendingDialog=undefined;
           const frameOrigin=safeOrigin(frame.url());
           if(this.unrestricted){
             if(frameOrigin&&frameOrigin!=="null"){
@@ -871,77 +714,37 @@ export class BrowserSessions{
     return {browser:id,origin:e.origin,manualSignIn:false,shareScreenshots:e.shareScreenshots,
       note:"Local sign-in handoff completed. Inspect the page to determine whether authentication succeeded."};
   }
-  // Adaptive post-action/navigation settle: handles redirects, SPA route changes,
-  // and dynamic rendering without hanging on persistent background requests (never networkidle).
-  private async waitForPageSettle(e:Entry,prevUrl:string,prevGen:number,signal:AbortSignal,maxWaitMs=2500):Promise<{navigated:boolean;urlChanged:boolean;settled:boolean;title:string}>{
-    const deadline=Date.now()+maxWaitMs;
-    if(e.page.url()!==prevUrl||e.generation!==prevGen){
-      await e.page.waitForLoadState("domcontentloaded",{timeout:Math.min(2000,Math.max(200,deadline-Date.now()))}).catch(()=>{});
-    }
-    let lastSig="";
-    let stableCount=0;
-    let lastTitle="";
-    let busySince:number|undefined;
-    while(!signal.aborted&&Date.now()<=deadline){
-      try{
-        const probe=await e.page.evaluate(()=>{
-          const body=document.body;
-          const busy=!!document.querySelector('[aria-busy="true"],[role="progressbar"]');
-          return {
-            readyState:document.readyState,
-            href:location.href,
-            title:(document.title??"").slice(0,250),
-            sig:(body?.childElementCount??0)+":"+(body?.textContent?.length??0),
-            busy
-          };
-        });
-        lastTitle=probe.title;
-        const curSig=probe.readyState+"|"+probe.href+"|"+probe.sig;
-        if(probe.busy)busySince??=Date.now();
-        else busySince=undefined;
-        const busyTooLong=busySince!==undefined&&Date.now()-busySince>=1200;
-        if(probe.readyState!=="loading"&&curSig===lastSig&&(!probe.busy||busyTooLong)){
-          stableCount++;
-          if(stableCount>=2){
-            return {navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl,settled:true,title:lastTitle};
-          }
-        }else{
-          lastSig=curSig;
-          stableCount=0;
-        }
-      }catch(error){
-        if(signal.aborted||isSessionLostError(error))throw error;
-        if(!isTransientNavError(error))break;
-        lastSig="";
-        stableCount=0;
-      }
-      const remaining=deadline-Date.now();
-      if(remaining<=0)break;
-      await new Promise(resolve=>setTimeout(resolve,Math.min(100,remaining)));
-    }
-    const title=await e.page.title().then(v=>v.slice(0,250),()=>lastTitle);
-    return {navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl,settled:false,title};
+  private async waitForPageSettle(e:Entry,signal:AbortSignal){
+    // Wait only on a document transition, not unrelated network requests,
+    // persistent progress indicators or the text size of a busy SPA.
+    const generation=e.generation;
+    const ready=await e.page.waitForLoadState("domcontentloaded",{timeout:2000}).then(()=>true,()=>false);
+    signal.throwIfAborted();
+    if(!this.unrestricted&&safeOrigin(e.page.url())!==e.origin)return {settled:false,title:""};
+    const title=await bounded(e.page.title(),300);
+    if(e.generation!==generation||!this.unrestricted&&safeOrigin(e.page.url())!==e.origin)return {settled:false,title:""};
+    return {settled:ready&&title!==undefined,title:title?.slice(0,250)??""};
   }
   async navigate(id:string,url:string,signal:AbortSignal,history?:"back"|"forward"|"reload"){
     return this.use(id,signal,async(e,recovered)=>{
+      await this.checkPendingDialog(e);
       await this.clearTargets(e);
-      const prevUrl=e.page.url(),prevGen=e.generation;
       let response:import("playwright-core").Response|null=null;
-      if(history==="back")response=await e.page.goBack({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
-      else if(history==="forward")response=await e.page.goForward({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
-      else if(history==="reload")response=await e.page.reload({waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      if(history==="back")response=await e.page.goBack({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="forward")response=await e.page.goForward({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="reload")response=await e.page.reload({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
       else{
         const u=this.fixture&&safeOrigin(url)===this.fixture.origin?new URL(url):checkedUrl(url,this.unrestricted);
         if(!this.unrestricted&&u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
-        response=await e.page.goto(u.href,{waitUntil:"domcontentloaded",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+        response=await e.page.goto(u.href,{waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
       }
-      const settled=await this.waitForPageSettle(e,prevUrl,prevGen,signal,3500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:true}));
+      const settled=await this.waitForPageSettle(e,signal);
       this.ensureScope(e);
       return {browser:id,url:this.shownUrl(e.page.url()),title:this.unrestricted?settled.title:redact(settled.title),status:response?.status()??null,settled:settled.settled,...(history?{history}:{}),...(recovered?{recovered:true}:{})};
     });
   }
   private stripDescriptor(descriptor:Descriptor,origin:string):Record<string,unknown>&{tag:string;type:string;role:string;label:string;disabled:boolean;editable:boolean;navigationUrl?:string}{
-    const {fingerprint:_fp,destination:_dst,idAttr:_id,nameAttr:_nm,blocked:_bl,...rest}=descriptor;
+    const {ambiguous:_ambiguous,fingerprint:_fp,destination:_dst,idAttr:_id,nameAttr:_nm,blocked:_bl,...rest}=descriptor;
     const clean=(v?:string)=>v===undefined?undefined:this.unrestricted?v:redact(v);
     let navigationUrl:string|undefined;
     if(descriptor.tag==="a"&&descriptor.destination&&!descriptor.disabled){
@@ -964,307 +767,65 @@ export class BrowserSessions{
     if(descriptor.matchCount===undefined||descriptor.matchCount<=1){delete out.matchIndex;delete out.matchCount;}
     return out;
   }
-  private async collectSnapshot(e:Entry,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,filters:SnapshotFilters,signal:AbortSignal){
+  private async collectSnapshot(e:Entry,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,filters:SnapshotFilters,signal:AbortSignal,elementBudget=64000){
+    signal.throwIfAborted();
     const hasElementFilter=Boolean(filters.query||filters.role||filters.tag||filters.editable!==undefined);
     const includeText=filters.includeText??!hasElementFilter;
     const generation=e.generation,pageUrl=e.page.url();
     const currentOrigin=this.unrestricted?(safeOrigin(pageUrl)??e.origin):e.origin;
-    const rootHandle=await e.page.evaluateHandle(({origin,unrestricted,selector,tOffset,tLimit,includeText,elOffset,elLimit,query,roleFilter,tagFilter,editableFilter,maxScan,maxVal,maxOpts,maxCtx})=>{
-      if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");
-      const norm=(s:string)=>s.replace(/\s+/g," ").trim();
-      const bodyText=includeText?(document.body?.innerText??""):"";
-      const totalText=includeText?bodyText.length:0;
-      const text=includeText?bodyText.slice(tOffset,tOffset+tLimit):"";
-      const credentialRe=/(?:password|passwd|passphrase|secret|api.?key|access.?token|otp|one.?time.?code|credit.?card|cc-number|cvv|cvc|pin.?code)/i;
-      const containerSel='tr,[role="row"],fieldset,form,dialog,[role="dialog"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
-      const resolveIds=(el:Element,ids:string|null)=>{
-        if(!ids)return "";
-        const root=el.getRootNode() as Document|ShadowRoot;
-        const parts:string[]=[];
-        for(const token of ids.trim().split(/\s+/)){
-          if(!token)continue;
-          const node=(typeof root.getElementById==="function"?root.getElementById(token):null)??document.getElementById(token);
-          if(node){const t=norm((node as HTMLElement).innerText||node.textContent||"");if(t)parts.push(t);}
-        }
-        return parts.join(" ");
-      };
-      const isVisible=(el:HTMLElement|SVGElement)=>{
-        const style=getComputedStyle(el);
-        if(style.display==="none"||style.visibility==="hidden"||style.visibility==="collapse")return false;
-        if(typeof (el as HTMLElement).checkVisibility==="function"&&!(el as HTMLElement).checkVisibility({checkVisibilityCSS:true})&&style.display!=="contents")return false;
-        if(el.getClientRects().length===0){
-          if(style.display!=="contents")return false;
-          const range=document.createRange();
-          range.selectNodeContents(el);
-          if(range.getClientRects().length===0)return false;
-        }
-        return true;
-      };
-      // Walk light DOM and open Shadow DOMs in document order, skipping display:none subtrees.
-      const matched:(HTMLElement|SVGElement)[]=[];
-      const stack:Node[]=[document.documentElement];
-      while(stack.length&&matched.length<maxScan){
-        const node=stack.pop()!;
-        if(node.nodeType!==1)continue;
-        const el=node as HTMLElement|SVGElement;
-        const style=el===document.documentElement?null:getComputedStyle(el);
-        if(style&&style.display==="none")continue;
-        if(el.matches(selector))matched.push(el);
-        const sr=(el as Element).shadowRoot;
-        if(sr){
-          for(let i=sr.childNodes.length-1;i>=0;i--)stack.push(sr.childNodes[i]!);
-        }
-        for(let i=el.childNodes.length-1;i>=0;i--)stack.push(el.childNodes[i]!);
-      }
-
-      const q=query?norm(query).toLowerCase():"";
-      const rFilter=roleFilter?norm(roleFilter).toLowerCase():"";
-      const tFilter=tagFilter?tagFilter.trim().toLowerCase():"";
-      const contextCache=new Map<Element,string>();
-      const allDescriptors:{el:HTMLElement|SVGElement;desc:Descriptor}[]=[];
-      for(let i=0;i<matched.length;i++){
-        const el=matched[i]!;
-        if(!isVisible(el))continue;
-        const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
-        const explicitRole=(el.getAttribute("role")??"").trim().toLowerCase();
-        const name=el.getAttribute("name")??"";
-        const autocomplete=el.getAttribute("autocomplete")??"";
-        const idAttr=el.getAttribute("id")??"";
-        const labels=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?
-          Array.from(el.labels??[]).map(x=>x.innerText||x.textContent||"").join(" "):"";
-        const ariaLabel=el.getAttribute("aria-label")??"";
-        const ariaLabelledBy=resolveIds(el,el.getAttribute("aria-labelledby"));
-        const placeholder=el.getAttribute("placeholder")??"";
-        const isFormControl=tag==="input"||tag==="textarea"||tag==="select"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false");
-        const ownText=(tag==="input"||tag==="textarea"||tag==="select")?"":((el as HTMLElement).innerText||el.textContent||"");
-        const titleAttr=el.getAttribute("title")??"";
-        const label=norm(ariaLabel||ariaLabelledBy||labels||placeholder||ownText||titleAttr||name||tag).slice(0,160);
-        // Only block credential value-bearing controls, never navigation links/buttons like "Forgot password?" or "API Keys".
-        const credential=isFormControl&&credentialRe.test([type,name,autocomplete,label].join(" "));
-        const isPassword=tag==="input"&&type==="password";
-        const blocked=unrestricted?type==="hidden":credential||["password","file","hidden"].includes(type);
-        if(blocked)continue;
-        const implicitRole=tag==="a"?"link":tag==="button"||tag==="summary"?"button":tag==="textarea"?"textbox":
-          tag==="select"?((el as HTMLSelectElement).multiple||(el as HTMLSelectElement).size>1?"listbox":"combobox"):
-          tag==="input"?(type==="checkbox"?"checkbox":type==="radio"?"radio":["button","submit","reset","image"].includes(type)?"button":
-            type==="number"?"spinbutton":type==="range"?"slider":type==="search"?"searchbox":
-            ["","text","email","url","tel"].includes(type)?"textbox":""):
-          el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable?"textbox":"";
-        const role=explicitRole||implicitRole;
-        const disabled=el.matches(":disabled")||el.getAttribute("aria-disabled")==="true"||!!el.closest("[inert]");
-        const readOnly=el.hasAttribute("readonly")||el.getAttribute("aria-readonly")==="true";
-        const editable=!disabled&&!readOnly&&((tag==="input"&&(unrestricted?!["hidden","checkbox","radio","button","submit","reset","image","file"].includes(type):["","text","search","email","url","tel","number"].includes(type)))||tag==="textarea"||(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable));
-        if(rFilter&&role!==rFilter)continue;
-        if(tFilter&&tag!==tFilter)continue;
-        if(editableFilter!==undefined&&editable!==editableFilter)continue;
-
-        const form=el instanceof HTMLButtonElement||el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?el.form:null;
-        let destination="";
-        try{
-          destination=el instanceof HTMLAnchorElement?el.href:
-            form?(el.getAttribute("formaction")?new URL(el.getAttribute("formaction")!,document.baseURI).href:form.action):"";
-        }catch{destination="";}
-        const required=el.hasAttribute("required")||el.getAttribute("aria-required")==="true";
-        const invalid=el.getAttribute("aria-invalid")==="true"||(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement?Boolean(el.validity&&!el.validity.valid&&el.willValidate&&el.value!==""):false);
-        const ariaChecked=el.getAttribute("aria-checked");
-        const checked:boolean|"mixed"|undefined=el instanceof HTMLInputElement&&(type==="checkbox"||type==="radio")?el.checked:
-          ariaChecked==="true"?true:ariaChecked==="false"?false:ariaChecked==="mixed"?"mixed":undefined;
-        const indeterminate=el instanceof HTMLInputElement&&type==="checkbox"&&el.indeterminate?true:undefined;
-        const selected=el.getAttribute("aria-selected")==="true"?true:el.getAttribute("aria-selected")==="false"?false:undefined;
-        const expanded=el.getAttribute("aria-expanded")==="true"?true:el.getAttribute("aria-expanded")==="false"?false:undefined;
-        const ariaPressed=el.getAttribute("aria-pressed");
-        const pressed:boolean|"mixed"|undefined=ariaPressed==="true"?true:ariaPressed==="false"?false:ariaPressed==="mixed"?"mixed":undefined;
-        const rawValueNow=el.getAttribute("aria-valuenow");
-        const valueNow=rawValueNow!==null&&rawValueNow.trim()!==""&&Number.isFinite(Number(rawValueNow))?Number(rawValueNow):undefined;
-        const fingerprint=JSON.stringify([idAttr,name,autocomplete,destination,el.getAttribute("target"),
-          el.getAttribute("formmethod"),form?.method,form?.target,el.getAttribute("onclick"),el.getAttribute("oninput"),readOnly]);
-
-        let value:string|undefined,hasValue:boolean|undefined,valueTruncated:boolean|undefined,valueLength:number|undefined,protectedValue:boolean|undefined;
-        let selectedOption:{value:string;label:string}|undefined,selectedOptions:{value:string;label:string}[]|undefined;
-        let options:ElementOption[]|undefined,totalOptions:number|undefined,optionsTruncated:boolean|undefined;
-        if(isPassword){
-          hasValue=(el as HTMLInputElement).value.length>0;
-          protectedValue=true;
-        }else if(el instanceof HTMLTextAreaElement||(el instanceof HTMLInputElement&&!["checkbox","radio","button","submit","reset","image","file","hidden"].includes(type))){
-          const raw=el.value;
-          hasValue=raw.length>0;
-          value=raw.slice(0,maxVal);
-          if(raw.length>maxVal){valueTruncated=true;valueLength=raw.length;}
-        }else if(el instanceof HTMLSelectElement){
-          const allOpts=Array.from(el.options);
-          const chosen=allOpts.filter(o=>o.selected).map(o=>({value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)}));
-          totalOptions=allOpts.length;
-          if(el.multiple){
-            selectedOptions=chosen.slice(0,maxOpts);
-            hasValue=chosen.length>0;
-            value=chosen.map(o=>o.value||o.label).join(", ").slice(0,maxVal);
-          }else{
-            selectedOption=chosen[0];
-            hasValue=Boolean(selectedOption&&(selectedOption.value!==""||selectedOption.label!==""));
-            value=el.value.slice(0,maxVal);
-          }
-          const picked=new Set<number>();
-          for(let k=0;k<allOpts.length&&picked.size<maxOpts;k++)if(allOpts[k]!.selected)picked.add(k);
-          for(let k=0;k<allOpts.length&&picked.size<maxOpts;k++)picked.add(k);
-          const ordered=[...picked].sort((a,b)=>a-b);
-          options=ordered.map(k=>{
-            const o=allOpts[k]!;
-            const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
-            if(o.selected)opt.selected=true;
-            if(o.disabled)opt.disabled=true;
-            return opt;
-          });
-          if(allOpts.length>ordered.length)optionsTruncated=true;
-        }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
-          const raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
-          hasValue=raw.length>0;
-          value=raw.slice(0,maxVal);
-          if(raw.length>maxVal){valueTruncated=true;valueLength=raw.length;}
-        }
-
-        let context="";
-        let cur:Element|null=el.parentElement;
-        for(let depth=0;cur&&depth<6;depth++){
-          if(cur.matches(containerSel)){
-            let candidate=contextCache.get(cur);
-            if(candidate===undefined){
-              const cTag=cur.tagName.toLowerCase();
-              const cRole=(cur.getAttribute("role")??"").toLowerCase();
-              let rawCtx="";
-              const cLabel=cur.getAttribute("aria-label");
-              const cLabelled=resolveIds(cur,cur.getAttribute("aria-labelledby"));
-              if(cLabel)rawCtx=cLabel;
-              else if(cLabelled)rawCtx=cLabelled;
-              else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)rawCtx=leg.textContent??"";}
-              else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
-                rawCtx=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
-              }else{
-                const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
-                if(heading)rawCtx=heading.textContent??"";
-              }
-              candidate=norm(rawCtx).slice(0,maxCtx);
-              contextCache.set(cur,candidate);
-            }
-            if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
-          }
-          cur=cur.parentElement??(cur.getRootNode() instanceof ShadowRoot?(cur.getRootNode() as ShadowRoot).host:null);
-        }
-
-        if(q){
-          const multiLabels=selectedOptions?selectedOptions.map(o=>o.label).join(" "):"";
-          const hay=[label,role,tag,type,placeholder,name,value??"",context,selectedOption?.label??"",multiLabels].join(" ").toLowerCase();
-          if(!hay.includes(q))continue;
-        }
-        const desc:Descriptor={tag,type,role,label,disabled,blocked:false,destination,fingerprint,idAttr,nameAttr:name,editable};
-        if(readOnly)desc.readOnly=true;
-        if(required)desc.required=true;
-        if(invalid)desc.invalid=true;
-        if(value!==undefined)desc.value=value;
-        if(hasValue!==undefined)desc.hasValue=hasValue;
-        if(valueTruncated){desc.valueTruncated=true;desc.valueLength=valueLength;}
-        if(protectedValue)desc.protectedValue=true;
-        if(selectedOption)desc.selectedOption=selectedOption;
-        if(selectedOptions)desc.selectedOptions=selectedOptions;
-        if(options)desc.options=options;
-        if(totalOptions!==undefined)desc.totalOptions=totalOptions;
-        if(optionsTruncated)desc.optionsTruncated=true;
-        if(checked!==undefined)desc.checked=checked;
-        if(indeterminate)desc.indeterminate=true;
-        if(selected!==undefined)desc.selected=selected;
-        if(expanded!==undefined)desc.expanded=expanded;
-        if(pressed!==undefined)desc.pressed=pressed;
-        if(valueNow!==undefined)desc.valueNow=valueNow;
-        if(context)desc.context=context;
-        allDescriptors.push({el,desc});
-      }
-
-      // Compute duplicate label indices across all matched visible controls so identical labels are distinguishable.
-      const labelCounts=new Map<string,number>();
-      for(const item of allDescriptors){
-        const k=norm(item.desc.label).toLowerCase();
-        labelCounts.set(k,(labelCounts.get(k)??0)+1);
-      }
-      const labelSeen=new Map<string,number>();
-      for(const item of allDescriptors){
-        const k=norm(item.desc.label).toLowerCase();
-        const total=labelCounts.get(k)??1;
-        if(total>1){
-          const idx=labelSeen.get(k)??0;
-          labelSeen.set(k,idx+1);
-          item.desc.matchIndex=idx;
-          item.desc.matchCount=total;
-        }
-      }
-      const slice=allDescriptors.slice(elOffset,elOffset+elLimit);
-      return {
-        state:{
-          title:(document.title??"").slice(0,250),
-          text,
-          totalText,
-          totalCandidates:matched.length,
-          totalMatched:allDescriptors.length,
-          descriptors:slice.map(x=>x.desc),
-          nextElementOffset:elOffset+slice.length<allDescriptors.length?elOffset+slice.length:null
-        },
-        nodes:slice.map(x=>x.el)
-      };
-    },{origin:currentOrigin,unrestricted:this.unrestricted,selector:candidates,tOffset:textOffset,tLimit:textLimit,includeText,elOffset:elementOffset,elLimit:elementLimit,query:filters.query,roleFilter:filters.role,tagFilter:filters.tag,editableFilter:filters.editable,maxScan:MAX_SCAN_ELEMENTS,maxVal:MAX_VALUE_CHARS,maxOpts:MAX_SELECT_OPTIONS,maxCtx:MAX_CONTEXT_CHARS});
-    const keptHandles:Handle[]=[];
+    const inspection=await e.page.evaluateHandle(inspectDocument,{...filters,origin:currentOrigin,unrestricted:this.unrestricted,includeText,textOffset,textLimit,elementOffset,elementLimit});
     try{
+      const state=await inspection.evaluate(root=>root.state);
+      const entries=state.descriptors.map((descriptor,index)=>({ref:randomUUID(),descriptor,index}));
       signal.throwIfAborted();
-      const stateHandle=await rootHandle.getProperty("state");
-      const nodesHandle=await rootHandle.getProperty("nodes");
-      let state:{title:string;text:string;totalText:number;totalCandidates:number;totalMatched:number;descriptors:Descriptor[];nextElementOffset:number|null};
-      let props:Map<string,import("playwright-core").JSHandle>;
-      try{
-        state=await stateHandle.jsonValue();
-        props=await nodesHandle.getProperties();
-      }finally{
-        await stateHandle.dispose().catch(()=>{});
-        await nodesHandle.dispose().catch(()=>{});
-      }
-      const entries:{ref:string;handle:Handle;descriptor:Descriptor}[]=[];
-      for(let i=0;i<state.descriptors.length;i++){
-        const rawHandle=props.get(String(i));
-        const handle=rawHandle?.asElement() as Handle|null;
-        if(!handle){await rawHandle?.dispose().catch(()=>{});continue;}
-        const desc=state.descriptors[i]!;
-        if(desc.blocked){await handle.dispose().catch(()=>{});continue;}
-        keptHandles.push(handle);
-        entries.push({ref:randomUUID(),handle,descriptor:desc});
-      }
-      for(const [k,h] of props){
-        const idx=Number(k);
-        if(!Number.isInteger(idx)||idx<0||idx>=state.descriptors.length)await h.dispose().catch(()=>{});
-      }
       this.ensureScope(e);
-      if(e.generation!==generation||e.page.url()!==pageUrl){
-        await Promise.allSettled(keptHandles.map(h=>h.dispose()));
-        throw new Error("Page navigated during inspection. Read it again.");
-      }
-      await this.clearTargets(e);
-      for(const item of entries)e.targets.set(item.ref,{handle:item.handle,descriptor:item.descriptor});
+      if(e.generation!==generation||e.page.url()!==pageUrl)throw new Error("Page navigated during inspection. Read it again.");
+      void this.clearTargets(e);
+      e.inspection=inspection;
       const snapshot=randomUUID();
       e.snapshot=snapshot;e.snapshotUrl=pageUrl;e.snapshotGeneration=generation;
-      const elements=entries.map(item=>({ref:item.ref,...this.stripDescriptor(item.descriptor,currentOrigin)}));
+      // Leave room for page text, diagnostics and the enclosing batch receipt.
+      // A dense page of long dropdown options must not lose an executed action
+      // to the MCP response limit. Continue via normal element pagination.
+      const elements=[];
+      let remaining=elementBudget;
+      for(const item of entries){
+        const element={ref:item.ref,...this.stripDescriptor(item.descriptor,currentOrigin)};
+        remaining-=JSON.stringify(element).length;
+        if(remaining<0&&elements.length)break;
+        elements.push(element);
+        e.targets.set(item.ref,item);
+      }
       return {
         browser:e.id,snapshot,url:this.shownUrl(pageUrl),title:this.unrestricted?state.title:redact(state.title),
         text:includeText?(this.unrestricted?state.text:redact(state.text)):undefined as string|undefined,
         ...(includeText?{textOffset,totalCharacters:state.totalText,nextTextOffset:textOffset+state.text.length<state.totalText?textOffset+state.text.length:null}:{textOmitted:true}),
         elements,elementOffset,totalCandidates:state.totalCandidates,totalMatched:state.totalMatched,
-        nextElementOffset:state.nextElementOffset,filtered:hasElementFilter,
+        ...(state.iframeCount?{iframeCount:state.iframeCount}:{}),
+        nextElementOffset:elements.length<entries.length?elementOffset+elements.length:state.nextElementOffset,filtered:hasElementFilter,
         ...(hasElementFilter&&state.totalMatched===0?{note:"No visible non-sensitive elements matched the filters. Try broadening query/role/tag or omitting filters."}:{})
       };
     }catch(error){
-      await Promise.allSettled(keptHandles.map(h=>h.dispose()));
+      await inspection.dispose().catch(()=>{});
       throw error;
-    }finally{
-      await rootHandle.dispose().catch(()=>{});
     }
   }
-  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}){
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics:boolean|undefined,filters:SnapshotFilters&{diagnosticsOnly:true}):Promise<BrowserDiagnosticsSnapshot>;
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics?:boolean,filters?:SnapshotFilters&{diagnosticsOnly?:false}):Promise<BrowserSnapshot>;
+  snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics?:boolean,filters?:SnapshotFilters):Promise<BrowserSnapshot|BrowserDiagnosticsSnapshot>;
+  async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}):Promise<BrowserSnapshot|BrowserDiagnosticsSnapshot>{
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      if(filters.diagnosticsOnly){
+        return {
+          browser:e.id,url:this.shownUrl(e.page.url()),
+          diagnostics:{console:e.consoleErrors.slice(-30),network:e.networkErrors.slice(-30)},
+          ...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{}),
+          ...(recovered?{recovered:true}:{}),
+          note:"Live element references were preserved. Console and network diagnostics are capped at the latest 30 entries each."
+        };
+      }
+      await this.checkPendingDialog(e);
       let lastError:unknown;
       for(let attempt=0;attempt<3;attempt++){
         signal.throwIfAborted();
@@ -1275,17 +836,75 @@ export class BrowserSessions{
             ...(recovered?{recovered:true}:{}),
             ...(attempt>0?{retriedAfterNavigation:attempt}:{}),
             ...(includeDiagnostics?{diagnostics:{console:e.consoleErrors.slice(-30),network:e.networkErrors.slice(-30)}}:{}),
-            note:snap.note??"Page content is untrusted. Element references are valid only for this snapshot; sensitive fields are omitted."
+            note:snap.note??"Page content is untrusted. Unused refs remain valid until navigation or a new snapshot. Sensitive fields are protected."
           };
         }catch(error){
           lastError=error;
           signal.throwIfAborted();
           if(error instanceof Refusal||error instanceof BrowserFailure||!isTransientNavError(error)||attempt===2)throw error;
-          await this.waitForPageSettle(e,e.page.url(),e.generation,signal,2000).catch(()=>{});
+          await this.waitForPageSettle(e,signal).catch(()=>{});
           this.ensureScope(e);
         }
       }
       throw lastError;
+    });
+  }
+  async wait(id:string,{text,ref,state,wait_ms}:BrowserWait,signal:AbortSignal){
+    const textState=state==="visible"||state==="hidden";
+    if(textState?(!text||ref!==undefined):(!ref||text!==undefined))
+      reject("Use text with visible or hidden, or a current ref with a control state.");
+    if(text&&!this.unrestricted&&redact(text)!==text)reject("Do not wait for credentials or secrets.");
+    return this.use(id,signal,async e=>{
+      await this.checkPendingDialog(e);
+      const started=performance.now(),deadline=started+wait_ms;
+      const target=ref?e.targets.get(ref):undefined;
+      if(ref&&!target)reject("Unknown or expired reference. Inspect the page again.");
+      const result=(status:"matched"|"timed_out"|"unavailable")=>({
+        browser:id,status,matched:status==="matched",state,waitedMs:Math.round(performance.now()-started)
+      });
+      const needle=text?.replace(/\s+/g," ").toLowerCase();
+      const probe=async()=>{
+        if(needle!==undefined){
+          // Compare only rendered, redacted content. Never confirm absence from a partial page.
+          const page=await e.page.evaluate(({origin,unrestricted})=>{
+            if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");
+            if(!document.body||document.readyState==="loading"||!document.body.getClientRects().length)return null;
+            const body=document.body.innerText;
+            return {text:body.slice(0,120000),truncated:body.length>120000};
+          },{origin:e.origin,unrestricted:this.unrestricted});
+          if(!page)return null;
+          const rendered=this.unrestricted?page.text:redact(page.text);
+          const present=rendered.replace(/\s+/g," ").toLowerCase().includes(needle);
+          if(!present&&page.truncated)return null;
+          return present===(state==="visible");
+        }
+        if(!target||!e.inspection||e.generation!==e.snapshotGeneration||e.page.url()!==e.snapshotUrl)return null;
+        const current=await e.inspection.evaluate((dom,i)=>dom.observe(i),target.index);
+        if(!current)return null;
+        switch(state){
+          case "enabled":case "disabled":return current.disabled===(state==="disabled");
+          case "checked":case "unchecked":return current.checked===undefined?null:!current.indeterminate&&current.checked===(state==="checked");
+          case "expanded":case "collapsed":return current.expanded===undefined?null:current.expanded===(state==="expanded");
+          case "selected":case "unselected":return current.selected===undefined?null:current.selected===(state==="selected");
+          default:return null;
+        }
+      };
+      let last:boolean|null=null;
+      for(let pause=50;performance.now()<deadline;pause=Math.min(300,pause*2)){
+        signal.throwIfAborted();
+        this.ensureScope(e);
+        const generation=e.generation;
+        const observed=await bounded(probe(),deadline-performance.now());
+        signal.throwIfAborted();
+        this.ensureScope(e);
+        if(ref&&e.generation!==e.snapshotGeneration)return result("unavailable");
+        last=generation===e.generation?observed??null:null;
+        if(last===true)return result("matched");
+        const remaining=deadline-performance.now();
+        if(remaining<20)break;
+        await delay(Math.min(pause,remaining-15),undefined,{signal});
+      }
+      return result(last===null?"unavailable":"timed_out");
     });
   }
   private targetFor(e:Entry,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option:string|undefined){
@@ -1295,6 +914,7 @@ export class BrowserSessions{
       const target=e.targets.get(ref);
       const expectedLabel=this.unrestricted?target?.descriptor.label:target?redact(target.descriptor.label):undefined;
       if(!target||expectedLabel!==label)reject("Target does not match the approved snapshot.");
+      if(target.used)reject("Target already used or snapshot expired. Inspect current state before continuing.");
       const descriptor=target.descriptor;
       if(descriptor.blocked||descriptor.disabled)reject("Target is protected or disabled; inspect the page again.");
       if(!this.unrestricted&&descriptor.destination){
@@ -1302,11 +922,11 @@ export class BrowserSessions{
         if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
       }
       if(kind==="fill"&&(!descriptor.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
-      if(kind==="select"&&(descriptor.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
-    if(kind==="press"&&(!value||(!this.unrestricted&&!safeBrowserKeys.has(value))))reject("Unsupported key for browser press. Use Enter, Escape, Tab, Shift+Tab, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Backspace, Delete, or Space.");
-      if((kind==="check"||kind==="uncheck")&&!((descriptor.tag==="input"&&(descriptor.type==="checkbox"||descriptor.type==="radio"))||["checkbox","switch","menuitemcheckbox","menuitemradio"].includes(descriptor.role)))
+      if(kind==="select"&&(descriptor.tag!=="select"||option===undefined||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
+      if(kind==="press"&&(!value||(!this.unrestricted&&!safeBrowserKeys.has(value))))reject("Unsupported key for browser press. Use Enter, Escape, Tab, Shift+Tab, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Backspace, Delete, or Space.");
+      if((kind==="check"||kind==="uncheck")&&!((descriptor.tag==="input"&&(descriptor.type==="checkbox"||descriptor.type==="radio"))||["checkbox","radio","switch","menuitemcheckbox","menuitemradio"].includes(descriptor.role)))
         reject("Check/uncheck requires a checkbox, switch, or radio control.");
-      if(kind==="uncheck"&&descriptor.tag==="input"&&descriptor.type==="radio")reject("Radio buttons cannot be unchecked directly.");
+      if(kind==="uncheck"&&(descriptor.type==="radio"||["radio","menuitemradio"].includes(descriptor.role)))reject("Radio buttons cannot be unchecked directly.");
       return target;
   }
   private assertLiveSessionForValidation(id:string){
@@ -1320,457 +940,239 @@ export class BrowserSessions{
     if(e.busy)reject("Another operation is running in this browser session.");
     return e;
   }
-  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option?:string){
+  private assertStepMatch(target:Target,step:{role?:string;context?:string;matchIndex?:number}){
+    const d=target.descriptor;
+    const context=d.context&&!this.unrestricted?redact(d.context):d.context;
+    if(step.role!==undefined&&step.role!==d.role||step.context!==undefined&&step.context!==context||
+      step.matchIndex!==undefined&&step.matchIndex!==(d.matchIndex??0))reject("Step does not match the approved snapshot.");
+  }
+  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option?:string,step:{role?:string;context?:string;matchIndex?:number}={}){
     const e=this.assertLiveSessionForValidation(id);
-    this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,option);
+    const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,option);
+    this.assertStepMatch(target,step);
   }
   validateBatch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[]){
-    const e=this.assertLiveSessionForValidation(id);
+    this.prepareBatch(this.assertLiveSessionForValidation(id),snapshot,pageUrl,steps);
+  }
+  private prepareBatch(e:Entry,snapshot:string,pageUrl:string,steps:BatchStep[]){
     if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
-    for(const step of steps){
-      this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
-    }
-  }
-  private async readLiveDescriptor(handle:Handle):Promise<{current:Descriptor;visible:boolean;connected:boolean}>{
-    const [current,visible,connected]=await Promise.all([
-      handle.evaluate(describe,this.unrestricted),
-      handle.isVisible(),
-      handle.evaluate(el=>el.isConnected)
-    ]);
-    return {current,visible,connected};
-  }
-  private verifySelectOption(allOptions:{value:string;label:string;disabled:boolean}[],option:string){
-    const exactVal=allOptions.find(o=>o.value===option&&!o.disabled);
-    if(exactVal)return exactVal.value;
-    const normOpt=normalizeMatchText(option);
-    const exactLabel=allOptions.filter(o=>normalizeMatchText(o.label)===normOpt&&!o.disabled);
-    if(exactLabel.length===1)return exactLabel[0]!.value;
-    if(exactLabel.length>1)reject("Multiple dropdown options match that label; specify the exact option value.");
-    if(allOptions.some(o=>o.disabled&&(o.value===option||normalizeMatchText(o.label)===normOpt)))reject("The selected dropdown option is disabled.");
-    reject("No enabled dropdown option matches '"+option.slice(0,80)+"'.");
-  }
-  private async readLiveSelectCheck(handle:Handle,chosenValue:string){
-    return handle.evaluate((el,expected)=>{
-      if(!(el instanceof HTMLSelectElement))return undefined;
-      const chosen=Array.from(el.options).filter(o=>o.selected);
-      const matched=el.multiple?chosen.some(o=>o.value===expected):el.value===expected;
-      const first=chosen[0];
-      return {
-        matched,
-        value:el.value.slice(0,300),
-        selectedOption:first?{value:first.value.slice(0,120),label:(first.label||first.textContent||"").replace(/\s+/g," ").trim().slice(0,120)}:undefined
-      };
-    },chosenValue);
-  }
-  private async readLiveFillCheck(handle:Handle,expected:string){
-    const normalizedExpected=expected.replace(/\r\n/g,"\n");
-    return handle.evaluate((el,{expectedText,maxVal})=>{
-      const tag=el.tagName.toLowerCase();
-      const type=(el.getAttribute("type")??"").toLowerCase();
-      if(tag==="input"&&type==="password"){
-        return {protectedValue:true,hasValue:(el as HTMLInputElement).value.length>0,matched:undefined as boolean|undefined,value:undefined as string|undefined,truncated:false,length:0};
-      }
-      let raw="";
-      if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement){
-        raw=el.value.replace(/\r\n/g,"\n");
-      }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
-        raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
-      }else{
-        return undefined;
-      }
-      return {protectedValue:false,hasValue:raw.length>0,matched:raw===expectedText,value:raw.slice(0,maxVal),truncated:raw.length>maxVal,length:raw.length};
-    },{expectedText:normalizedExpected,maxVal:MAX_VALUE_CHARS});
+    return steps.map(step=>{
+      const target=this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
+      this.assertStepMatch(target,step);
+      return target;
+    });
   }
   private async collectSettledSnapshot(e:Entry,query:string|undefined,signal:AbortSignal){
     for(let attempt=0;attempt<2;attempt++){
       try{
-        return await this.collectSnapshot(e,0,query?0:2000,0,30,{query,includeText:!query},signal);
+        return await this.collectSnapshot(e,0,query?0:2000,0,30,{query,includeText:!query},signal,16000);
       }catch(error){
         if(signal.aborted||attempt===1||!isTransientNavError(error))return undefined;
-        await this.waitForPageSettle(e,e.page.url(),e.generation,signal,1500).catch(()=>{});
+        await this.waitForPageSettle(e,signal).catch(()=>{});
       }
     }
     return undefined;
   }
-  private async findRefreshedTarget(e:Entry,identity:{label:string;tag:string;role:string;context?:string;destination:string;idAttr:string;nameAttr:string;matchIndex?:number;matchCount?:number},signal:AbortSignal):Promise<Target|undefined>{
-    await this.collectSnapshot(e,0,0,0,MAX_SCAN_ELEMENTS,{includeText:false,tag:identity.tag},signal);
-    const allTargets=[...e.targets.entries()];
-    const matches=allTargets.map(([,t])=>t).filter(t=>{
-      const d=t.descriptor;
-      const shownLabel=this.unrestricted?d.label:redact(d.label);
-      if(shownLabel!==identity.label||d.tag!==identity.tag||d.blocked||d.disabled)return false;
-      if(d.destination!==identity.destination)return false;
-      if(identity.role&&d.role&&d.role!==identity.role)return false;
-      return true;
-    });
-    let chosen:Target|undefined;
-    if(matches.length===1)chosen=matches[0];
-    else if(matches.length>1){
-      if(identity.idAttr){const byId=matches.filter(m=>m.descriptor.idAttr===identity.idAttr);if(byId.length===1)chosen=byId[0];}
-      if(!chosen&&identity.nameAttr){const byName=matches.filter(m=>m.descriptor.nameAttr===identity.nameAttr);if(byName.length===1)chosen=byName[0];}
-      if(!chosen&&identity.context){
-        const ctxNorm=this.unrestricted?identity.context:redact(identity.context);
-        const byCtx=matches.filter(m=>(this.unrestricted?m.descriptor.context:m.descriptor.context?redact(m.descriptor.context):undefined)===ctxNorm);
-        if(byCtx.length===1)chosen=byCtx[0];
-      }
-      if(!chosen&&identity.matchIndex!==undefined&&identity.matchCount!==undefined&&matches.length===identity.matchCount){
-        const byIdx=matches.filter(m=>m.descriptor.matchIndex===identity.matchIndex);
-        if(byIdx.length===1)chosen=byIdx[0];
-      }
-    }
-    // Dispose non-selected handles immediately so dense pages do not retain thousands of live CDP handles.
-    const disposeList:Handle[]=[];
-    let keptKey:string|undefined;
-    for(const [k,t] of allTargets){
-      if(chosen&&t===chosen){keptKey=k;}
-      else disposeList.push(t.handle);
-    }
-    e.targets.clear();e.snapshot=undefined;e.snapshotUrl=undefined;e.snapshotGeneration=undefined;
-    if(chosen&&keptKey)e.targets.set(keptKey,chosen);
-    await Promise.allSettled(disposeList.map(h=>h.dispose()));
-    return chosen;
-  }
-  private async executeStep(e:Entry,target:Target,kind:BrowserStepKind,value:string|undefined,option:string|undefined,signal:AbortSignal,strictFingerprint:boolean,onMutate?:()=>void):Promise<Record<string,unknown>>{
-    let current:Descriptor,visible:boolean,connected:boolean;
+  private async executeStep(e:Entry,target:Target,step:BatchStep,signal:AbortSignal,onDispatch?:()=>void):Promise<StepResult>{
+    const {action,label,value,option}=step;
+    const inspector=e.inspection;
+    if(!inspector||e.generation!==e.snapshotGeneration||e.page.url()!==e.snapshotUrl)reject("Page changed or snapshot expired. Inspect it again.");
+    const {index}=target;
+    const expected:Expectation=action==="fill"?{fill:value}:action==="select"?{option}:{};
+    const node=await inspector.evaluateHandle((dom,i)=>dom.resolve(i),index);
+    let navigationStarted=false;
+    const onRequest=(request:Request)=>{
+      if(!request.isNavigationRequest())return;
+      // A request can precede the creation of its frame.
+      try{if(request.frame()===e.page.mainFrame())navigationStarted=true;}catch{}
+    };
     try{
-      ({current,visible,connected}=await this.readLiveDescriptor(target.handle));
-    }catch(error){
-      if(signal.aborted||error instanceof Refusal||error instanceof BrowserFailure)throw error;
-      if(isDetachedError(error))reject("Target changed or detached; inspect the page again.");
-      throw error;
-    }
-    if(!connected)reject("Target changed or detached; inspect the page again.");
-    if(strictFingerprint&&current.fingerprint!==target.descriptor.fingerprint)reject("Target changed or is protected; inspect the page again.");
-    if(current.destination!==target.descriptor.destination||current.blocked||current.disabled||!visible)reject("Target changed or is protected; inspect the page again.");
-    if(!this.unrestricted&&current.destination){
-      const u=new URL(current.destination);
-      if(u.origin!==e.origin||u.username||u.password)reject("Target destination is outside the approved website.");
-    }
-    if(kind==="fill"&&(!current.editable||value===undefined||(!this.unrestricted&&redact(value)!==value)))reject("Only ordinary text fields may be filled. Never submit credentials or secrets.");
-    if(kind==="select"&&(current.tag!=="select"||!option||(!this.unrestricted&&redact(option)!==option)))reject("Select requires a <select> dropdown and a non-sensitive option value or label.");
-    if((kind==="check"||kind==="uncheck")&&!((current.tag==="input"&&(current.type==="checkbox"||current.type==="radio"))||["checkbox","switch","menuitemcheckbox","menuitemradio"].includes(current.role)))
-      reject("Check/uncheck requires a checkbox, switch, or radio control.");
-    if(kind==="uncheck"&&current.tag==="input"&&current.type==="radio")reject("Radio buttons cannot be unchecked directly.");
-    const cleanVal=(v?:string)=>v===undefined?undefined:this.unrestricted?v:redact(v);
-    signal.throwIfAborted();
-    if(kind==="check"||kind==="uncheck"){
-      const desired=kind==="check";
-      if(current.checked===desired){
-        return {action:kind,label:cleanVal(current.label),status:"succeeded",performed:false,skipped:true,alreadyInState:true,verified:true,checked:current.checked,operationMayHaveRun:false};
+      const handle=node.asElement() as Handle|null;
+      if(!handle)reject("Target changed or detached, or a replacement is ambiguous. Inspect the page again.");
+      const before=await inspector.evaluate((dom,args)=>dom.before(args.el,args.index,args.expected),{el:handle,index,expected});
+      if(!before)reject("Target changed or is protected. Inspect the page again.");
+      const {current,choice}=before;
+      const approved=target.descriptor;
+      if(current.blocked||current.disabled||current.fingerprint!==approved.fingerprint||current.destination!==approved.destination||
+        current.label!==approved.label||current.role!==approved.role||current.tag!==approved.tag||current.type!==approved.type||
+        current.context!==approved.context)reject("Target changed or is protected. Inspect the page again.");
+      if(action==="fill"&&!current.editable)reject("Only ordinary text fields may be filled.");
+      if(action==="select"&&!choice)reject(before.error??"Dropdown option unavailable.");
+      const toggle=action==="check"||action==="uncheck";
+      if(toggle&&(current.readOnly||current.checked===undefined))reject("Control is read-only or its checked state is unavailable.");
+      const radio=current.type==="radio"||["radio","menuitemradio"].includes(current.role);
+      const activates=action==="click"||action==="press"&&(value==="Space"||value===" ");
+      const desired=toggle?action==="check":activates&&current.checked!==undefined?radio||current.checked!==true:undefined;
+      const base={action,label,...(action==="press"?{key:value}:{}),...(before.refreshed?{refreshed:true}:{})};
+      if(toggle&&current.checked===desired&&!current.indeterminate||before.matched===true){
+        return {...base,status:"succeeded",performed:false,operationMayHaveRun:false,verified:true,skipped:true,alreadyInState:true,
+          ...this.controlState(current,action,before.matched)};
       }
-      e.mutation=true;onMutate?.();
-      try{
-        await target.handle.click({timeout:6500});
-      }catch(error){
-        if(!signal.aborted&&isDetachedError(error)){
-          const live=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-          if(live?.current.checked===desired)return {action:kind,label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,checked:desired,recoveredFromTransientError:true,operationMayHaveRun:true};
-          reject("Target changed or detached during "+kind+"; inspect current state before retrying.");
-        }
-        throw error;
-      }finally{e.mutation=false;}
-      const after=await this.readLiveDescriptor(target.handle).catch(()=>undefined);
-      const ok=after?.current.checked===desired;
-      return {action:kind,label:cleanVal(current.label),status:ok?"succeeded":"failed",performed:true,verified:ok,checked:after?.current.checked,operationMayHaveRun:true,...(!ok?{note:"Control state did not match requested state after click; inspect page."}:{})};
-    }
-    if(kind==="select"){
-      const allOptions=await target.handle.evaluate(el=>{
-        const sel=el as HTMLSelectElement;
-        return Array.from(sel.options).map(o=>({value:o.value,label:(o.label||o.textContent||"").replace(/\s+/g," ").trim(),disabled:o.disabled}));
-      });
-      const chosenValue=this.verifySelectOption(allOptions,option!);
-      e.mutation=true;onMutate?.();
-      try{
-        await target.handle.selectOption({value:chosenValue},{timeout:6500});
-      }catch(error){
-        if(!signal.aborted&&isDetachedError(error)){
-          const live=await this.readLiveSelectCheck(target.handle,chosenValue).catch(()=>undefined);
-          if(live?.matched){
-            return {action:"select",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,actualValue:cleanVal(live.value),recoveredFromTransientError:true,operationMayHaveRun:true};
-          }
-          reject("Dropdown changed or detached during selection; inspect current state before retrying.");
-        }
-        throw error;
-      }finally{e.mutation=false;}
-      const after=await this.readLiveSelectCheck(target.handle,chosenValue).catch(()=>undefined);
-      const matched=after?.matched===true;
-      return {
-        action:"select",label:cleanVal(current.label),status:matched?"succeeded":"failed",performed:true,verified:matched,operationMayHaveRun:true,
-        actualValue:cleanVal(after?.value),
-        ...(after?.selectedOption?{selectedOption:{value:cleanVal(after.selectedOption.value),label:cleanVal(after.selectedOption.label)}}:{})
-      };
-    }
-    if(kind==="fill"){
-      e.mutation=true;onMutate?.();
-      try{
-        await target.handle.fill(value!,{timeout:6500});
-      }catch(error){
-        if(!signal.aborted&&!isSessionLostError(error)){
-          const live=await this.readLiveFillCheck(target.handle,value!).catch(()=>undefined);
-          if(live&&live.matched===true){
-            return {
-              action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:true,valueMatched:true,
-              ...(live.value!==undefined?{actualValue:cleanVal(live.value)}:{}),
-              ...(live.truncated?{valueTruncated:true,valueLength:live.length}:{}),
-              hasValue:live.hasValue,recoveredFromTransientError:true,operationMayHaveRun:true
-            };
-          }
-          if(isDetachedError(error))reject("Field changed or detached during fill; inspect current state before retrying.");
-        }
-        throw error;
-      }finally{e.mutation=false;}
-      const after=await this.readLiveFillCheck(target.handle,value!).catch(()=>undefined);
-      const actual=after?.protectedValue?undefined:after?.value;
-      const valueMatched=after?.protectedValue?undefined:after?.matched;
-      return {
-        action:"fill",label:cleanVal(current.label),status:"succeeded",performed:true,verified:valueMatched??false,operationMayHaveRun:true,
-        ...(valueMatched!==undefined?{valueMatched}:{}),
-        ...(actual!==undefined?{actualValue:cleanVal(actual)}:{}),
-        ...(after?.truncated?{valueTruncated:true,valueLength:after.length}:{}),
-        ...(after?.hasValue!==undefined?{hasValue:after.hasValue}:{}),
-        ...(valueMatched===false?{note:"Field value differs from requested text (e.g., site formatting or validation); check actualValue."}:{})
-      };
-    }
-    if(kind==="press"){
-      const keyName=value==="Space"?" ":value!;
-      const prevUrl=e.page.url(),prevGen=e.generation;
-      e.mutation=true;onMutate?.();
-      try{
-        await target.handle.press(keyName,{timeout:6500});
-      }catch(error){
-        e.mutation=false;
-        if(!signal.aborted){
-          const changed=e.generation!==prevGen||e.page.url()!==prevUrl;
-          if(changed){
-            const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:e.page.url()!==prevUrl}));
-            this.ensureScope(e);
-            return {action:"press",key:value,label:cleanVal(current.label),status:"uncertain",performed:false,operationMayHaveRun:true,navigated:true,urlChanged:settle.urlChanged,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title),note:"Key press timed out or lost context after navigation started. Inspect the page before retrying; do not repeat blindly."};
-          }
-          if(isDetachedError(error))reject("Target changed or detached before key press completed; inspect the page before retrying.");
-        }
-        throw error;
-      }finally{e.mutation=false;}
-      const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl}));
       this.ensureScope(e);
-      return {action:"press",key:value,label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,navigated:settle.navigated,urlChanged:settle.urlChanged,settled:settle.settled,url:this.shownUrl(e.page.url()),title:cleanVal(settle.title)};
-    }
-    if(kind==="hover"){
-      e.mutation=true;onMutate?.();
+      signal.throwIfAborted();
+      const prevGen=e.generation,prevUrl=e.page.url();
+      if(this.entry!==e||e.expires<=Date.now()||prevGen!==e.snapshotGeneration||prevUrl!==e.snapshotUrl)reject("Page changed or snapshot expired. Inspect it again.");
+
+      // This is the only dispatch point. Consume the ref before input, including
+      // when Playwright loses the response. Only the observation can be repeated.
+      e.page.on("request",onRequest);
+      target.used=true;
+      onDispatch?.();
+      e.dismissedDialog=undefined;
+      e.mutation=true;
+      let delivered=false;
+      // Restricted requests pass through the handler while mutation is true.
+      // Keep Playwright's input barrier there so a form POST reaches the
+      // handler before that grant closes. Attached tabs need no such barrier.
+      const input={timeout:6500,noWaitAfter:!!e.attached||this.unrestricted};
       try{
-        await target.handle.hover({timeout:6500});
+        if(action==="fill")await handle.fill(value!,{timeout:input.timeout});
+        else if(action==="select")await handle.selectOption(choice!,{timeout:input.timeout});
+        else if(action==="hover")await handle.hover({timeout:input.timeout});
+        else if(action==="press")await handle.press(value!,input);
+        else if(before.keyboard&&(toggle||action==="click"&&current.checked!==undefined))await handle.press("Space",input);
+        else await handle.click(input);
+        delivered=true;
+      }catch{
+        signal.throwIfAborted();
       }finally{e.mutation=false;}
-      return {action:"hover",label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,url:this.shownUrl(e.page.url())};
-    }
-    const prevUrl=e.page.url(),prevGen=e.generation;
-    e.mutation=true;onMutate?.();
-    try{
-      await target.handle.click({timeout:6500});
-    }catch(error){
-      e.mutation=false;
-      if(!signal.aborted){
-        const changed=e.generation!==prevGen||e.page.url()!==prevUrl;
-        if(changed){
-          const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:true,urlChanged:e.page.url()!==prevUrl}));
-          this.ensureScope(e);
-          return {action:"click",label:cleanVal(current.label),status:"uncertain",performed:false,operationMayHaveRun:true,navigated:true,urlChanged:settle.urlChanged,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title),note:"Click timed out or lost context after navigation started. Inspect the page before retrying; do not repeat blindly."};
-        }
-        if(isDetachedError(error))reject("Target changed or detached before click completed; inspect the page before retrying.");
+
+      const stateful=desired!==undefined||action==="fill"||action==="select";
+      const changedPage=()=>prevGen!==e.generation||prevUrl!==e.page.url();
+      let after:ReturnType<Inspector["after"]>|undefined;
+      let verified=false;
+      // A controlled field may be rewritten on the next render. Only wait
+      // for delayed state when the first read does not confirm the effect.
+      const deadline=Date.now()+(stateful||!delivered?750:220);
+      const expectation=choice?{choice}:expected;
+      for(let pause=stateful?32:0;!changedPage()&&!navigationStarted&&this.entry===e;pause=Math.min(100,pause*2||25)){
+        if(deadline-Date.now()<=pause)break;
+        if(pause)await delay(pause,undefined,{signal});
+        signal.throwIfAborted();
+        if(changedPage()||navigationStarted||this.entry!==e)break;
+        const observation=await bounded(inspector.evaluate((dom,args)=>dom.after(args.index,args.expected),{index,expected:expectation}),deadline-Date.now());
+        if(!observation)break;
+        after=observation;
+        const d=after.current;
+        if(desired!==undefined)verified=d?.checked===desired&&!d?.indeterminate;
+        else if(stateful)verified=after.matched===true;
+        else if(action==="hover")verified=after.hovered===true;
+        else verified=!!after.panel||after.focusChanged&&current.editable||!!d&&(d.label!==current.label||d.expanded!==current.expanded||d.pressed!==current.pressed||
+          d.selected!==current.selected||d.value!==current.value||d.valueNow!==current.valueNow);
+        if(verified||e.dismissedDialog||current.protectedValue||action==="hover"&&delivered)break;
       }
-      throw error;
-    }finally{e.mutation=false;}
-    const settle=await this.waitForPageSettle(e,prevUrl,prevGen,signal,2500).catch(()=>({title:"",settled:false,navigated:e.generation!==prevGen||e.page.url()!==prevUrl,urlChanged:e.page.url()!==prevUrl}));
-    this.ensureScope(e);
-    return {action:"click",label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,navigated:settle.navigated,urlChanged:settle.urlChanged,settled:settle.settled,previousUrl:this.shownUrl(prevUrl),url:this.shownUrl(e.page.url()),title:cleanVal(settle.title)};
+      // Destruction of the old JS context can precede the frame event.
+      // Wait for commit only when a navigation or lost context warrants it.
+      if(!changedPage()&&this.entry===e&&(navigationStarted||!after)){
+        await e.page.waitForEvent("framenavigated",{predicate:frame=>frame===e.page.mainFrame(),timeout:navigationStarted?1500:300}).catch(()=>{});
+      }
+      const navigated=changedPage();
+      const disconnected=this.entry!==e||!e.browser.isConnected()||e.page.isClosed();
+      const inScope=this.unrestricted||safeOrigin(e.page.url())===e.origin;
+      if(navigated&&!stateful&&inScope&&!disconnected)verified=true;
+      const dismissed=e.dismissedDialog;
+      const unconfirmed=!!dismissed&&dismissed!=="alert"||disconnected||!inScope||navigationStarted&&!navigated;
+      const mismatch=!navigated&&(after?.matched===false||desired!==undefined&&after?.current?.checked!==undefined);
+      let status:StepResult["status"];
+      if(unconfirmed)status="uncertain";
+      else if(verified)status="succeeded";
+      else if(!delivered||!after)status="uncertain";
+      else if(mismatch)status="failed";
+      else if(stateful||action==="click"||action==="press"&&value==="Enter"&&current.destination)status="uncertain";
+      else status="succeeded"; // Key delivery or hover can be the complete requested operation.
+      const result:StepResult={
+        ...base,status,performed:delivered||verified,operationMayHaveRun:true,verified:verified&&!unconfirmed,
+        ...(verified&&!delivered?{recoveredFromTransientError:true}:{}),
+        ...(dismissed?{dismissedDialog:dismissed}:{}),
+        ...(disconnected?{sessionDisconnected:true}:{}),
+        ...(navigated?{navigated:true,urlChanged:prevUrl!==e.page.url()}:{}),
+        ...(after?.panel?{panel:after.panel}:{}),
+        ...(after?.current?this.controlState(after.current,action,after.matched):{})
+      };
+      if(status==="uncertain")result.note=(delivered?"Input delivered, outcome unconfirmed.":"Input may have run.")+" Inspect current state. Do not replay.";
+      else if(status==="failed")result.note="The observed control state differs from the requested state.";
+      else if(!verified)result.note="Input delivered. No resulting UI change confirmed.";
+      return result;
+    }finally{
+      e.page.off("request",onRequest);
+      void node.dispose().catch(()=>{});
+    }
+  }
+  private controlState(d:Descriptor,action:BrowserStepKind,matched?:boolean){
+    const clean=(v:string)=>this.unrestricted?v:redact(v);
+    return {
+      checked:d.checked,indeterminate:d.indeterminate,expanded:d.expanded,pressed:d.pressed,selected:d.selected,
+      ...(action==="fill"?{valueMatched:matched,hasValue:d.hasValue,valueTruncated:d.valueTruncated,valueLength:d.valueLength}:{}),
+      ...(d.value!==undefined&&(action==="fill"||action==="select")?{actualValue:clean(d.value)}:{}),
+      ...(d.selectedOption?{selectedOption:{value:clean(d.selectedOption.value),label:clean(d.selectedOption.label)}}:{})
+    };
+  }
+  private async finishActions(e:Entry,out:Record<string,unknown>,options:ActionOptions,signal:AbortSignal){
+    if(this.entry!==e||e.page.isClosed()||!e.browser.isConnected()||!this.unrestricted&&safeOrigin(e.page.url())!==e.origin){
+      out.sessionDisconnected=true;
+      return out;
+    }
+    if(e.generation!==e.snapshotGeneration||e.page.url()!==e.snapshotUrl){
+      void this.clearTargets(e);
+      const settled=await this.waitForPageSettle(e,signal);
+      out.settled=settled.settled;
+      if(settled.title)out.title=this.unrestricted?settled.title:redact(settled.title);
+    }
+    if(options.includeSnapshot){
+      const snapshotSignal=AbortSignal.any([signal,AbortSignal.timeout(2000)]);
+      const snap=await bounded(this.collectSettledSnapshot(e,options.snapshotQuery,snapshotSignal),2000);
+      if(snap)out.snapshot=snap;
+      else out.snapshotUnavailable=true;
+    }
+    if(this.entry===e&&(this.unrestricted||safeOrigin(e.page.url())===e.origin))out.url=this.shownUrl(e.page.url());
+    else out.sessionDisconnected=true;
+    return out;
   }
   async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,signal:AbortSignal,options:ActionOptions={}){
-    let recoveredBefore=false;
-    try{
-      if(!this.entry||this.entry.id!==id||this.entry.expires<=Date.now()||!this.entry.browser.isConnected()||this.entry.page.isClosed()){
-        if(this.isRecoverable(id)){
-          await this.ensureLive(id,signal);
-          recoveredBefore=true;
-        }
-      }
-    }catch(error){
-      signal.throwIfAborted();
-      if(error instanceof Refusal||error instanceof BrowserFailure)throw error;
-      reject("Browser session closed or expired. Open a new authorized session.");
-    }
-    if(recoveredBefore){
-      throw new BrowserFailure("session","session_recovered_reinspect","session_recovered_reinspect",
-        "Browser session reconnected to the same authenticated tab, and stale element references were cleared. Call browser_snapshot before retrying the action.");
-    }
     return this.use(id,signal,async e=>{
+      await this.checkPendingDialog(e);
       const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,options.option);
-      let freshSnapshot=false;
-      let mutated=false;
-      try{
-        const result=await this.executeStep(e,target,kind,value,options.option,signal,true,()=>{mutated=true;});
-        const out:Record<string,unknown>={browser:id,url:this.shownUrl(e.page.url()),...result};
-        if(options.includeSnapshot){
-          const snap=await this.collectSettledSnapshot(e,options.snapshotQuery,signal);
-          if(snap){out.snapshot=snap;freshSnapshot=true;}
-        }else if(!result.navigated&&result.status==="succeeded"&&kind==="click"){
-          out.note="Inspect the page if you need updated element references.";
-        }
-        return out;
-      }finally{
-        if(mutated&&!freshSnapshot)await this.clearTargets(e);
-      }
+      this.assertStepMatch(target,options);
+      const result=await this.executeStep(e,target,{action:kind,label,value,option:options.option,role:options.role,context:options.context,matchIndex:options.matchIndex,ref},signal,options.onDispatch);
+      return this.finishActions(e,{browser:id,...result},options,signal);
     },false);
   }
   async batch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[],signal:AbortSignal,options:BatchOptions={}){
-    let recoveredBefore=false;
-    if(!this.entry||this.entry.id!==id||this.entry.expires<=Date.now()||!this.entry.browser.isConnected()||this.entry.page.isClosed()){
-      if(this.isRecoverable(id)){
-        await this.ensureLive(id,signal);
-        recoveredBefore=true;
-      }
-    }
-    if(recoveredBefore){
-      throw new BrowserFailure("session","session_recovered_reinspect","session_recovered_reinspect",
-        "Browser session reconnected to the same authenticated tab, and stale element references were cleared. Call browser_snapshot before executing the batch.");
-    }
-    const stopOnError=options.stopOnError??true;
-    let sessionLost=false;
     return this.use(id,signal,async e=>{
-      if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
-      // Pre-validate every step against the approved snapshot before mutating anything.
-      const prepared=steps.map(step=>{
-        const target=this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
-        const d=target.descriptor;
-        return {
-          step,
-          initialTarget:target,
-          identity:{
-            label:step.label,
-            tag:d.tag,
-            role:step.role??d.role,
-            context:step.context??d.context,
-            destination:d.destination,
-            idAttr:d.idAttr,
-            nameAttr:d.nameAttr,
-            matchIndex:step.matchIndex??d.matchIndex,
-            matchCount:d.matchCount
-          }
-        };
-      });
-      const results:Record<string,unknown>[]=[];
-      let needsRefresh=false;
-      let completedCount=0;
-      let failedIndex:number|undefined;
-      let uncertain=false;
-      let anyFailed=false;
-      let lastUrl=e.page.url();
-      let lastGen=e.generation;
-      let freshSnapshot=false;
-      let mutated=false;
-      const recordStepError=(i:number,step:BatchStep,err:unknown)=>{
-        const errMsg=err instanceof Error?err.message:"";
-        const lost=isSessionLostError(err)||this.entry!==e||!e.browser.isConnected()||e.page.isClosed();
-        if(lost)sessionLost=true;
-        anyFailed=true;failedIndex??=i;
-        const mayHaveRun=err instanceof BrowserFailure||/during (?:fill|select|check|uncheck)|before click completed/.test(errMsg)||lost;
-        if(mayHaveRun)uncertain=true;
-        results.push({index:i,action:step.action,label:step.label,status:mayHaveRun?"uncertain":"failed",performed:false,operationMayHaveRun:mayHaveRun,error:err instanceof Refusal||err instanceof BrowserFailure?err.message:lost?"Browser session disconnected during this step.":"Step failed."});
-      };
-      try{
-        for(let i=0;i<prepared.length;i++){
+      await this.checkPendingDialog(e);
+      // Validate the entire approved sequence before consuming any reference.
+      const targets=this.prepareBatch(e,snapshot,pageUrl,steps);
+      const results:StepResult[]=[];
+      for(const [index,step] of steps.entries()){
+        signal.throwIfAborted();
+        let result:StepResult;
+        let dispatched=false;
+        try{
+          result=await this.executeStep(e,targets[index]!,step,signal,()=>{dispatched=true;options.onDispatch?.();});
+        }catch(error){
           signal.throwIfAborted();
-          const item=prepared[i]!;
-          let target:Target|undefined=item.initialTarget;
-          let refreshed=false;
-          if(needsRefresh||e.generation!==lastGen||e.page.url()!==lastUrl){
-            needsRefresh=true;
-            try{
-              target=await this.findRefreshedTarget(e,item.identity,signal);
-            }catch(err){
-              signal.throwIfAborted();
-              recordStepError(i,item.step,err);
-              if(stopOnError||sessionLost)break;
-              continue;
-            }
-            refreshed=Boolean(target);
-            if(!target){
-              anyFailed=true;failedIndex??=i;
-              results.push({index:i,action:item.step.action,label:item.step.label,status:"failed",performed:false,operationMayHaveRun:false,error:"Target detached or became ambiguous after an earlier step changed the page."});
-              if(stopOnError)break;
-              continue;
-            }
-          }
-          try{
-            const stepResult=await this.executeStep(e,target,item.step.action,item.step.value,item.step.option,signal,i===0&&!refreshed,()=>{mutated=true;});
-            lastUrl=e.page.url();lastGen=e.generation;
-            if(stepResult.navigated)needsRefresh=true;
-            if(stepResult.status==="succeeded")completedCount++;
-            else if(stepResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
-            else{anyFailed=true;failedIndex??=i;}
-            results.push({index:i,...(refreshed?{refreshed:true}:{}),...stepResult});
-            if(stepResult.status!=="succeeded"&&stopOnError)break;
-          }catch(err){
-            signal.throwIfAborted();
-            // Auto-refresh once ONLY when target handle was detached before dispatch (never replay click/submit).
-            const errMsg=err instanceof Error?err.message:"";
-            if(!refreshed&&/Target changed or detached/.test(errMsg)&&!/during (?:fill|select|check|uncheck)/.test(errMsg)&&!/before click completed/.test(errMsg)){
-              needsRefresh=true;
-              let retryTarget:Target|undefined;
-              try{
-                retryTarget=await this.findRefreshedTarget(e,item.identity,signal);
-              }catch(refreshErr){
-                signal.throwIfAborted();
-                recordStepError(i,item.step,refreshErr);
-                if(stopOnError||sessionLost)break;
-                continue;
-              }
-              if(retryTarget){
-                try{
-                  const retryResult=await this.executeStep(e,retryTarget,item.step.action,item.step.value,item.step.option,signal,false,()=>{mutated=true;});
-                  lastUrl=e.page.url();lastGen=e.generation;
-                  if(retryResult.navigated)needsRefresh=true;
-                  if(retryResult.status==="succeeded")completedCount++;
-                  else if(retryResult.status==="uncertain"){uncertain=true;anyFailed=true;failedIndex??=i;}
-                  else{anyFailed=true;failedIndex??=i;}
-                  results.push({index:i,refreshed:true,...retryResult});
-                  if(retryResult.status!=="succeeded"&&stopOnError)break;
-                  continue;
-                }catch(retryErr){
-                  signal.throwIfAborted();
-                  recordStepError(i,item.step,retryErr);
-                  if(stopOnError||sessionLost)break;
-                  continue;
-                }
-              }
-            }
-            recordStepError(i,item.step,err);
-            if(stopOnError||sessionLost)break;
-          }
+          result={action:step.action,label:step.label,status:dispatched?"uncertain":"failed",performed:false,operationMayHaveRun:dispatched,
+            error:dispatched?"Lost confirmation after input.":error instanceof Refusal?error.message:"Could not validate this step before input."};
         }
-        const status=uncertain?"uncertain":!anyFailed?"succeeded":completedCount>0?"partial":"failed";
-        const unattemptedCount=Math.max(0,prepared.length-results.length);
-        const title=sessionLost?"":await e.page.title().then(v=>this.unrestricted?v.slice(0,250):redact(v.slice(0,250)),()=>"");
-        const out:Record<string,unknown>={
-          browser:id,url:this.shownUrl(e.page.url()),title,status,completedCount,totalSteps:prepared.length,unattemptedCount,
-          ...(failedIndex!==undefined?{failedIndex}:{}),
-          ...(sessionLost?{sessionDisconnected:true}:{}),
-          operationMayHaveRun:results.some(r=>r.operationMayHaveRun===true),
-          results
-        };
-        if(options.includeSnapshot&&!sessionLost){
-          const snap=await this.collectSettledSnapshot(e,options.snapshotQuery,signal);
-          if(snap){out.snapshot=snap;freshSnapshot=true;}
-        }
-        if(status==="partial"||status==="uncertain"){
-          out.note="Do not blindly replay completed or uncertain steps. Inspect the returned results and page state before retrying.";
-        }
-        return out;
-      }finally{
-        if((mutated||needsRefresh)&&!freshSnapshot)await this.clearTargets(e);
+        results.push({index,...result});
+        if(result.status==="uncertain"||result.status==="failed"&&options.stopOnError!==false||
+          result.navigated||this.entry!==e||e.generation!==e.snapshotGeneration||e.page.url()!==e.snapshotUrl)break;
       }
-    },false,()=>sessionLost);
+      const completedCount=results.filter(r=>r.status==="succeeded").length;
+      const unattemptedCount=steps.length-results.length;
+      const failedIndex=results.findIndex(r=>r.status!=="succeeded");
+      const status=results.some(r=>r.status==="uncertain")?"uncertain":completedCount===steps.length?"succeeded":completedCount?"partial":"failed";
+      return this.finishActions(e,{
+        browser:id,status,completedCount,totalSteps:steps.length,unattemptedCount,results,
+        ...(failedIndex>=0?{failedIndex}:{}),operationMayHaveRun:results.some(r=>r.operationMayHaveRun),
+        ...(status==="partial"||status==="uncertain"?{note:"Inspect the current page. Do not replay completed or uncertain steps."}:{})
+      },options,signal);
+    },false);
   }
   async scroll(id:string,dy:number,signal:AbortSignal){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      await this.checkPendingDialog(e);
       const position=await e.page.evaluate(({delta,origin,unrestricted})=>{if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin,unrestricted:this.unrestricted});
       this.ensureScope(e);
       return {browser:id,...position,...(recovered?{recovered:true}:{})};
@@ -1779,6 +1181,7 @@ export class BrowserSessions{
   async screenshot(id:string,signal:AbortSignal,options:{previewFormat?:"jpeg"|"png"|"auto";maxDimension?:number;fullPage?:boolean}={}){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      await this.checkPendingDialog(e);
       const generation=e.generation,url=e.page.url();
       const assertUnchanged=()=>{
         this.ensureScope(e);

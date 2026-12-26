@@ -1,5 +1,17 @@
 # Changelog
 
+## Version 1.3.0
+
+- Refresh the plugin after updating. Eight consolidations (`browser_click`/`browser_fill` → `browser_action`, `system_info` → `list_devices(local_only=true)`, `process_info` → `list_processes(pid=...)`, `get_capabilities`/`get_usage_stats` → `get_config(include_capabilities/include_stats=true)`, `copy_file`/`move_file` → `transfer_file(mode=copy|move)`, `list_sessions`/`list_searches`/`browser_list` → `list_active(kind?)`, and PDF creation consolidated solely into `write_pdf`) plus read-only `browser_wait` bring the model-visible catalog from 62 to 55 tools (plus 2 private review tools). Existing callers need to migrate to the new names and arguments.
+- Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout. Single-step `browser_action` now accepts `role`, `context` and `match_index` like batch steps.
+- Unused references survive same-page edits. Snapshots prioritize dialogs and menus, report `iframeCount`, support `option_query` to search `<select>` options past the first 20, and support `diagnostics_only=true` to read console/network errors without invalidating live refs.
+- Native attachment detects a refreshed debugging endpoint during startup, distinguishes inactive endpoints from permission failures, and surfaces blocking native dialogs (`blocking_dialog`) instead of hanging without silently dismissing the user's tab dialog.
+- Review cards distinguish permanent deletion from the Recycle Bin, list deletion and transfer targets and verify pending approvals before showing decision buttons.
+- File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`. `start_search` now also searches PDF text when `include_office=true` or `.pdf` extensions/globs are specified.
+- Terminal waits distinguish old tail text from new output. Recent tool history skips its own lookups and pages backward with `offset`.
+- Normal installations omit development dependencies (`@modelcontextprotocol/client`, `typescript`, and `@types/node`) and prune unused Node/npm, Playwright, ripgrep, and Python venv resources automatically (including `pip` when `ensurepip` is available). Setup, updates, and checks preserve explicit `-IncludeDev` installations, reuse legacy dev installs or restore missing dev dependencies incrementally, support `-TypeCheck` in `Check-Private-Desktop.ps1`, and clean stale/superseded runtime artifacts while protecting active staged updates.
+- Migrated from `@modelcontextprotocol/sdk` v1 to `@modelcontextprotocol/server@2.6.0` (runtime) and `@modelcontextprotocol/client@2.6.0` (dev/tests), supporting both MCP `2026-07-28` (native `server/discover`) and stateless `2025`-era JSON requests while dropping production npm dependencies from 98 packages to 7 (removing Hono, Express, and Ajv) and consolidating PowerShell runtime Node/version resolution into `scripts/lib/Common.ps1`.
+
 ## Version 1.2.3
 
 - **Windows UI:** Correct wrapped button-row measurement to eliminate excess card whitespace across all four tabs; rename the update button to Check for updates.

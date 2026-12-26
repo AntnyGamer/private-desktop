@@ -12,14 +12,17 @@ try {
     $null = New-Item -Type Directory -Path "$dir\Workspace" -Force
     Copy-Item "$base\docs\examples\settings.example.json" "$dir\settings.json"
     Copy-Item "$base\package.json" "$dir\package.json"
-    $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v26.15.1" -Force
-    $nodeSrc = Join-Path $base '.runtime\node-v26.15.1\node.exe'
+    . (Join-Path $base 'scripts\lib\Common.ps1')
+    $nodeVer = Get-PinnedScriptVersion (Join-Path $base 'scripts\Install-Private-Desktop-Node.ps1') ''
+    if (-not $nodeVer) { throw 'Could not determine pinned Node.js version.' }
+    $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v$nodeVer" -Force
+    $nodeSrc = Join-Path $base ".runtime\node-v$nodeVer\node.exe"
     if (-not (Test-Path -LiteralPath $nodeSrc -PathType Leaf)) {
         $sysNode = Get-Command node -ErrorAction SilentlyContinue
         if (-not $sysNode) { throw 'Node.js runtime unavailable for manager tests.' }
         $nodeSrc = $sysNode.Source
     }
-    Copy-Item $nodeSrc "$dir\.runtime\node-v26.15.1\node.exe"
+    Copy-Item $nodeSrc "$dir\.runtime\node-v$nodeVer\node.exe"
     $fixture = @'
 function Read-Task([string]$name) {
     if ($root -cne $env:PRIVATE_MANAGER_FIXTURE) { throw 'Not the test installation.' }
@@ -61,11 +64,21 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         $validator=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$base\src\settings-policy.ts"))
         $request=@{action="saveSettings";root=$dir;original=$prior;settings=$cfg;validator=$validator} | ConvertTo-Json -Depth 12 -Compress
         $saved=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
-        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
-        $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
-        if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
-        Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+        $isAdmin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if($isAdmin){
+            if($saved.ok -or $saved.error -notmatch 'normal, non-elevated Windows user'){throw "Elevated execution was not rejected. $($saved.error)"}
+            Write-Host 'Passed elevated-execution refusal check.'
+        }else{
+            if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
+            $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+            if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
+            Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+        }
     } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
+    if($isAdmin){
+        Write-Host 'Skipped WinForms UI checks: Private Desktop intentionally refuses elevated sessions.'
+        return
+    }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }

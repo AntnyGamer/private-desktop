@@ -2,8 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {once} from "node:events";
 import {setTimeout as pause} from "node:timers/promises";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {Client} from "@modelcontextprotocol/client";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
 import {desktop} from "../src/desktop.ts";
 import {BrowserSessions} from "../src/browser.ts";
 import {reviewedCall,showReview} from "./review-client.ts";
@@ -27,7 +27,7 @@ test("isolated browser opens automatically in routine while click review remains
   assert.ok(!opened.isError,JSON.stringify(opened.content));
   assert.equal(approvals(),0);
   const {browser}=body(opened);
-  assert.equal(body(await client.callTool({name:"browser_list",arguments:{}}))[0].browser,browser);
+  assert.equal(body(await client.callTool({name:"list_active",arguments:{kind:"browser"}})).browser[0].browser,browser);
   const snap=body(await client.callTool({name:"browser_snapshot",arguments:{browser}}));
   assert.match(snap.text,/Fixture/);
   const shot=await client.callTool({name:"browser_screenshot",arguments:{browser}});
@@ -35,12 +35,12 @@ test("isolated browser opens automatically in routine while click review remains
   assert.equal(approvals(),0);
   assert.ok((shot.content as {type:string}[]).some(x=>x.type==="image"));
   const button=snap.elements.find((x:any)=>x.label==="Test button");
-  const stale=await client.callTool({name:"browser_click",arguments:{browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
+  const stale=await client.callTool({name:"browser_action",arguments:{action:"click",browser,snapshot:snap.snapshot,ref:"00000000-0000-4000-8000-000000000000",page_url:snap.url,label:"Test button"}});
   assert.ok(stale.isError);
   assert.equal(body(stale).operationMayHaveRun,false);
   assert.equal(approvals(),0);
   const expectedAfterClick=policy.autoBrowserActions?0:1;
-  const clicked=await reviewedCall(client,()=>"allow")("browser_click",{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
+  const clicked=await reviewedCall(client,()=>"allow")("browser_action",{action:"click",browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
   assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals(),expectedAfterClick);
   assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
   const duplicate=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
@@ -183,7 +183,7 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   const {browser,manualSignIn}=body(opened);
   assert.equal(manualSignIn,true);
   assert.equal(body(opened).shareScreenshots,false);
-  assert.equal(body(await call("browser_list",{}))[0].manualSignIn,true);
+  assert.equal(body(await call("list_active",{kind:"browser"})).browser[0].manualSignIn,true);
   assert.equal(browsers.canShareScreenshot(browser),false);
   for(const [name,args] of [
     ["browser_snapshot",{browser}],
@@ -198,7 +198,7 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   assert.equal(reviews.length,0);
   const rejected=await call("browser_resume",{browser});
   assert.equal(body(rejected).failureCode,"approval_declined");
-  assert.equal(body(await call("browser_list",{}))[0].manualSignIn,true);
+  assert.equal(body(await call("list_active",{kind:"browser"})).browser[0].manualSignIn,true);
   await pause(1000);
   denyResume=false;
   const resumed=await call("browser_resume",{browser});
@@ -259,5 +259,64 @@ test("unrestricted browser supports cross-origin navigation, HTTP tab listing, a
   const attached=await attachMgr.attach("edge",urlA,signal,"address");
   assert.equal(attached.attached,true);
   assert.match((await attachMgr.snapshot(attached.browser,0,4000,0,20,signal)).text??"",/Origin A/);
+  await attachMgr.close(attached.browser);
+});
+
+test("browser snapshot diagnosticsOnly preserves refs, reports iframeCount, filters select options, and checks single-step matchIndex",async t=>{
+  const {createServer}=await import("node:http");
+  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {chromium}=await import("playwright-core");
+  const {installedEdgeExecutable}=await import("../src/browser.ts");
+
+  const opts=Array.from({length:30},(_,i)=>`<option value="v${i}">Item ${i}</option>`).join("");
+  const htmlPage=`<title>Audit</title><button id="b1">Go</button><button id="b2">Go</button><select aria-label="Pick">${opts}</select><iframe src="about:blank"></iframe><script>console.error("boom-diag");</script>`;
+  const srv=createServer((_req,res)=>{res.writeHead(200,{"content-type":"text/html"});res.end(htmlPage);});
+  srv.listen(0,"127.0.0.1");
+  await once(srv,"listening");
+  const url="http://127.0.0.1:"+(srv.address() as {port:number}).port+"/";
+  t.after(()=>srv.close());
+
+  const signal=AbortSignal.timeout(30000);
+  const mgr=new BrowserSessions(undefined,undefined,undefined,true);
+  t.after(()=>mgr.shutdown());
+  const opened=await mgr.open(url,[],true,signal);
+  const snap=await mgr.snapshot(opened.browser,0,4000,0,20,signal,false,{optionQuery:"Item 27"});
+  assert.equal(snap.iframeCount,1);
+  const select=snap.elements.find((x:any)=>x.tag==="select");
+  assert.ok(select?.options?.some((o:any)=>o.value==="v27"));
+  assert.equal(select?.optionsTruncated,true);
+  const btn=snap.elements.find((x:any)=>x.label==="Go"&&x.matchIndex===0);
+  assert.ok(btn);
+  const diag=await mgr.snapshot(opened.browser,0,4000,0,20,signal,false,{diagnosticsOnly:true});
+  assert.ok(diag.diagnostics?.console.some((c:any)=>c.text.includes("boom-diag")));
+  assert.throws(()=>mgr.validateAction(opened.browser,snap.snapshot,btn.ref,snap.url,"Go","click",undefined,undefined,{matchIndex:1}),/approved snapshot/);
+  // Live ref survived diagnosticsOnly.
+  mgr.validateAction(opened.browser,snap.snapshot,btn.ref,snap.url,"Go","click",undefined,undefined,{matchIndex:0,role:"button"});
+  await mgr.close(opened.browser);
+
+  // Attached tabs record blocking native dialogs without silently dismissing them.
+  const dir=await mkdtemp(join(tmpdir(),"pd-dialog-attach-"));
+  const context=await chromium.launchPersistentContext(dir,{executablePath:await installedEdgeExecutable(),headless:true,chromiumSandbox:true,args:["--remote-debugging-port=0"]});
+  t.after(async()=>{await context.close();await rm(dir,{recursive:true,force:true});});
+  const tab=context.pages()[0]!;
+  await tab.goto(url);
+  const [port,wsPath]=(await readFile(join(dir,"DevToolsActivePort"),"utf8")).trim().split(/\r?\n/);
+  const attachMgr=new BrowserSessions(undefined,()=>chromium.connectOverCDP("ws://127.0.0.1:"+port+wsPath,{noDefaults:true,timeout:10000}),undefined,true);
+  t.after(()=>attachMgr.shutdown());
+  const attached=await attachMgr.attach("edge",url,signal,"address");
+  let activeDialog:import("playwright-core").Dialog|undefined;
+  tab.once("dialog",d=>{activeDialog=d;});
+  void tab.evaluate(()=>setTimeout(()=>alert("confirm-me"),10)).catch(()=>{});
+  for(let i=0;i<20&&!activeDialog;i++)await pause(50);
+  assert.ok(activeDialog);
+  const listed=attachMgr.list();
+  assert.equal((listed[0] as any)?.pendingDialog?.type,"alert");
+  await assert.rejects(()=>attachMgr.snapshot(attached.browser,0,4000,0,20,signal),(e:any)=>e.detail==="blocking_dialog");
+  const dOnly=await attachMgr.snapshot(attached.browser,0,4000,0,20,signal,false,{diagnosticsOnly:true});
+  assert.equal((dOnly as any).pendingDialog?.type,"alert");
+  await activeDialog.dismiss();
+  assert.match((await attachMgr.snapshot(attached.browser,0,4000,0,20,signal)).text??"",/Go/);
   await attachMgr.close(attached.browser);
 });

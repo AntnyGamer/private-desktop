@@ -228,11 +228,12 @@
     </div>
   </section>
   <p role="status" id="state">Loading…</p>
+  <button type="button" id="recheck" hidden>Check review status</button>
 </main>
 <script>
   "use strict";
   const el=id=>document.getElementById(id);
-  const view=el("review"),state=el("state"),allow=el("allow"),deny=el("deny"),details=el("details");
+  const view=el("review"),state=el("state"),recheck=el("recheck"),allow=el("allow"),deny=el("deny"),details=el("details");
   const pending=new Map();
   const submittedProofs=new Set();
   const notifiedIds=new Set();
@@ -282,6 +283,7 @@
   function end(text,tone="",saveStatus="done",phase=""){
     if(finished)return;
     finished=true;
+    recheck.hidden=true;
     clearInterval(timer);
     el("timer").textContent="";
     view.hidden=true;
@@ -304,8 +306,10 @@
     let parsed;
     try{parsed=JSON.parse(item.exact);}catch{parsed=null;}
     const output=item.phase==="output";
-    const deletion=!output&&item.tool==="delete_file";
     const args=parsed?.arguments??parsed?.peerRequest?.arguments??{};
+    const directory=item.tool==="remove_directory";
+    const deletion=!output&&(directory||item.tool==="delete_file");
+    const recycle=deletion&&(args.mode==="recycle"||(directory&&args.mode===undefined));
     const device=typeof parsed?.device==="string"?parsed.device:"";
     const prefix=device?"On "+device+": ":"";
     let title="",target="",note="";
@@ -316,10 +320,11 @@
       target=typeof args?.command==="string"?args.command:typeof args?.path==="string"?args.path:typeof args?.url==="string"?args.url:"";
       note="Already ran"+(size?" · "+size:"")+" — deny to keep private.";
     }else if(deletion){
-      const extra=Array.isArray(args?.additional)?args.additional.length:0;
-      title=prefix+(extra?"Delete "+(1+extra)+" files permanently?":"Delete file permanently?");
-      target=typeof args?.path==="string"?args.path+(extra?" (+"+extra+" more)":""):"";
-      note="Cannot be undone.";
+      const items=[args,...(Array.isArray(args.additional)?args.additional:[])];
+      const subject=directory?(args.recursive?"directory and contents":"empty directory"):items.length===1?"file":items.length+" files";
+      title=prefix+(recycle?"Move "+subject+" to the Recycle Bin?":"Delete "+subject+" permanently?");
+      target=items.map(f=>f?.path).filter(p=>typeof p==="string").join("\n");
+      note=recycle?"Windows may limit recovery.":"Cannot be undone.";
     }else if(item.tool==="start_process"){
       const shell=args.shell==="cmd"?"CMD":args.shell==="ssh"?"SSH":"PowerShell";
       title=prefix+"Run "+shell+(args.command?" command":" session");
@@ -332,18 +337,17 @@
       const verb=args.mode==="replace"?"Replace file":args.mode==="append"?"Append to file":"Create file";
       title=prefix+verb;
       target=typeof args.path==="string"?args.path:"";
-    }else if(item.tool==="edit_files"){
-      const list=Array.isArray(args.files)?args.files:[];
-      title=prefix+(list.length===1?"Edit file":"Edit "+list.length+" files");
-      target=list.map(f=>typeof f?.path==="string"?f.path:"").filter(Boolean).join("\n");
-      if(args.apply)note="Applies exact edits atomically per file.";
-    }else if(item.tool==="move_file"||item.tool==="copy_file"){
-      const extra=Array.isArray(args.additional)?args.additional.length:0;
-      const verb=item.tool==="move_file"?"Move":"Copy";
-      title=prefix+(extra?verb+" "+(1+extra)+" items":verb+" file");
-      const src=typeof args.path==="string"?args.path:"";
-      const dst=typeof args.destination==="string"?args.destination:"";
-      target=src+(dst?" → "+dst:"")+(extra?" (+"+extra+" more)":"");
+    }else if(item.tool==="edit_files"||item.tool==="replace_in_files"){
+      const replace=item.tool==="replace_in_files";
+      const list=replace?args.expected_files:args.files;
+      title=prefix+(args.apply?"Apply ":"Preview ")+(replace?"replacements":"file edits");
+      target=Array.isArray(list)&&(!replace||args.apply)?list.map(f=>f?.path).filter(p=>typeof p==="string").join("\n"):args.path;
+      note=args.apply?"Saves changes one file at a time.":"Preview only. No files will be changed.";
+    }else if(item.tool==="transfer_file"){
+      const items=[args,...(Array.isArray(args.additional)?args.additional:[])];
+      const verb=args.mode==="move"?"Move":"Copy";
+      title=prefix+verb+(items.length===1?" item":" "+items.length+" items");
+      target=items.map(f=>f.path+" → "+f.destination).join("\n");
     }else if(item.tool==="edit_spreadsheet"){
       title=prefix+"Edit spreadsheet";
       target=typeof args.path==="string"?args.path:"";
@@ -369,17 +373,28 @@
     }else if(item.tool==="browser_resume"){
       title=prefix+"Resume signed-in browser";
       target=typeof args.browser==="string"?args.browser:"";
-    }else if(item.tool==="browser_click"||item.tool==="browser_fill"){
+    }else if(item.tool==="browser_action"){
+      const describeTarget=step=>{
+        const value=step.action==="fill"?step.value:step.action==="select"?step.option:step.action==="press"?step.key:undefined;
+        return (step.label??"")+(typeof value==="string"?" → "+(value||"(empty)"):"");
+      };
       if(Array.isArray(args.actions)){
         title=prefix+"Run "+args.actions.length+" browser step"+(args.actions.length===1?"":"s");
-        target=args.actions.map((s,i)=>(i+1)+". "+(s?.action??"step")+" "+(s?.label??"")+(s?.action==="fill"&&typeof s?.value==="string"?" → "+s.value:s?.action==="select"&&typeof s?.option==="string"?" → "+s.option:s?.action==="press"&&typeof s?.key==="string"?" → "+s.key:"")).join("\n");
+        target=args.actions.map((step,i)=>(i+1)+". "+step.action+" "+describeTarget(step)).join("\n");
       }else{
-        const verb=item.tool==="browser_fill"?"Fill browser field":args.action==="select"?"Select dropdown option":args.action==="check"?"Check browser control":args.action==="uncheck"?"Uncheck browser control":args.action==="hover"?"Hover browser element":args.action==="press"?"Press key on element":"Click browser element";
-        title=prefix+verb;
-        const suffix=item.tool==="browser_fill"&&typeof args.value==="string"?" → "+args.value:args.action==="select"&&typeof args.option==="string"?" → "+args.option:args.action==="press"&&typeof args.key==="string"?" → "+args.key:"";
-        target=(typeof args.label==="string"?args.label:"")+suffix;
+        const titles={fill:"Fill browser field",select:"Select dropdown option",check:"Check browser control",uncheck:"Uncheck browser control",
+          hover:"Hover browser element",press:"Press key on element",click:"Click browser element"};
+        title=prefix+titles[args.action];
+        target=describeTarget(args);
       }
       note=typeof args.page_url==="string"?args.page_url:"";
+    }else if(item.tool==="browser_wait"){
+      title=prefix+"Wait for browser state";
+      target=(args.text??args.ref)+" · "+args.state;
+      note="Read-only check for up to "+args.wait_ms+" ms.";
+    }else if(item.tool==="list_processes"&&args.pid!==undefined){
+      title=prefix+"Inspect process identity";
+      target="PID "+args.pid;
     }else if(item.tool==="browser_screenshot"){
       title=prefix+"Share browser screenshot";
       target=typeof args.browser==="string"?args.browser:"";
@@ -398,7 +413,7 @@
       note="Applies on next connection.";
     }else if(item.tool==="device_status"){
       title="Check peer status";
-      target=Array.isArray(args.devices)?args.devices.join(", "):typeof args.device==="string"?args.device:"";
+      target=args.all?["local",...(parsed?.devices??[]).map(d=>d.id)].join(", "):Array.isArray(args.devices)?args.devices.join(", "):args.device??"local";
     }else if(item.tool==="device_call"){
       title="Run peer action";
       target=(args.device??"")+": "+(args.tool??"");
@@ -409,7 +424,7 @@
       title=prefix+item.tool.replaceAll("_"," ");
       target=typeof args.path==="string"?args.path:typeof args.command==="string"?args.command:typeof args.url==="string"?args.url:"";
     }
-    return {title,target,note,deletion,output};
+    return {title,target,note,deletion,recycle,output};
   }
   function tick(){
     if(!review)return;
@@ -423,7 +438,7 @@
     review=Object.freeze(item);
     view.dataset.phase=item.phase;
     view.dataset.delete=String(info.deletion);
-    el("eyebrow").textContent=info.output?"Output sharing review":info.deletion?"Permanent deletion":"Action review";
+    el("eyebrow").textContent=info.output?"Output sharing review":info.recycle?"Recycle Bin":info.deletion?"Permanent deletion":"Action review";
     allow.dataset.delete=String(info.deletion);
     el("title").textContent=info.title;
     el("target").textContent=info.target;
@@ -434,7 +449,7 @@
     el("exact").textContent=item.exact;
     el("exact").scrollTop=0;
     details.open=false;
-    allow.textContent=info.output?"Share once":info.deletion?"Delete permanently":"Run once";
+    allow.textContent=info.output?"Share once":info.recycle?"Move to Recycle Bin":info.deletion?"Delete permanently":"Run once";
     deny.disabled=allow.disabled=false;
     setStatus("");
     view.hidden=false;
@@ -450,6 +465,7 @@
     if(!ready){pendingCandidate=item;return;}
     if(verifyingProof===item.proof||review?.proof===item.proof)return;
     pendingCandidate=undefined;
+    recheck.hidden=true;
     verifyingProof=item.proof;
     requestAnimationFrame(async()=>{
       if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
@@ -457,16 +473,19 @@
       try{
         const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}});
         if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-        verifyingProof=undefined;
-        if(status?.isError){end("No longer pending","","done");return;}
         const st=status?.structuredContent?.status;
+        if(!st||status.structuredContent.callId!==item.id)throw new Error("Missing status");
+        verifyingProof=undefined;
+        if(status.isError){end("No longer pending","","done");return;}
         if(st==="awaiting_user")reveal(item);
         else show(status);
       }catch{
         if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
         verifyingProof=undefined;
-        const savedStatus=readSaved(item.id)?.status;
-        if(!savedStatus||(savedStatus==="output_pending"&&item.phase==="output"))reveal(item);
+        // A cached card can outlive its approval. Retry only the read-only status check.
+        pendingCandidate=item;
+        recheck.hidden=false;
+        setStatus("Could not confirm this review is still pending.","err");
       }
     });
   }
@@ -571,6 +590,12 @@
       try{await rpc("ui/message",{role:"user",content:[{type:"text",text}]});}catch{}
     }
   }
+  recheck.addEventListener("click",()=>{
+    if(!pendingCandidate)return;
+    if(Date.now()>=pendingCandidate.expiresAt){end("Expired","","expired");return;}
+    setStatus("Checking review…");
+    verifyAndReveal(pendingCandidate);
+  });
   allow.addEventListener("click",choose);
   deny.addEventListener("click",choose);
   details.addEventListener("toggle",notifySize);
@@ -591,7 +616,7 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
-  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.1.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"1.3.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);

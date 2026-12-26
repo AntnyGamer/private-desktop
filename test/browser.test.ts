@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {BrowserSessions} from "../src/browser.ts";
 import {needsReview} from "../src/desktop.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 import {ImageResult} from "../src/extras.ts";
 
 test("isolated Edge browser operates on a disposable fixture without accessing an existing profile",async t=>{
@@ -52,15 +52,15 @@ test("browser tools are discoverable and require local consent for session creat
   t.after(async()=>{await client.close();await bridge.stop();});
   await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
   const names=(await client.listTools()).tools.map(x=>x.name);
-  for(const name of ["browser_open","browser_attach","browser_resume","browser_list","browser_navigate","browser_snapshot","browser_click","browser_fill","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
+  for(const name of ["browser_open","browser_attach","browser_resume","list_active","browser_navigate","browser_snapshot","browser_action","browser_wait","browser_scroll","browser_screenshot","browser_close"])assert.ok(names.includes(name));
   assert.equal(needsReview("browser_open",false,true,true,false),true);
   assert.equal(needsReview("browser_resume",false,true,true,false),true);
-  assert.equal(needsReview("browser_click",false,true,true,false),true);
-  assert.equal(needsReview("browser_fill",false,true,true,false),true);
+  assert.equal(needsReview("browser_action",false,true,true,false),true);
+  assert.equal(needsReview("browser_wait",false,true,false,false),false);
   assert.equal(needsReview("browser_snapshot",false,true,false,false),false);
-  const result=await client.callTool({name:"browser_list",arguments:{}});
+  const result=await client.callTool({name:"list_active",arguments:{kind:"browser"}});
   assert.ok(!result.isError);
-  assert.deepEqual(JSON.parse((result.content as {text:string}[])[0]!.text),[]);
+  assert.deepEqual(JSON.parse((result.content as {text:string}[])[0]!.text),{browser:[]});
   const absent=await client.callTool({name:"browser_snapshot",arguments:{browser:"00000000-0000-4000-8000-000000000000"}});
   assert.ok(absent.isError);
 });

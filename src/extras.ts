@@ -1,14 +1,15 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {EventEmitter,once} from "node:events";
 import { promisify } from "node:util";
-import { readFile, writeFile, rename, unlink, lstat, statfs, readdir } from "node:fs/promises";
+import { readFile, writeFile, unlink, lstat, statfs, readdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, extname, dirname, relative, isAbsolute } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, putBinary, makeTree, scanMatches, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
+import { runPipeResult } from "./process.ts";
 
 const cap=policy.editMiB*1024*1024;
 const maxResponseBytes=Math.ceil(Math.max(cap,128*1024*1024)*4/3)+512000;
@@ -208,7 +209,7 @@ export async function formatInfo(path:string,signal:AbortSignal){
 }
 async function searchOfficeBytes(name:string,data:Buffer,ext:string,queries:string[],options:{caseSensitive?:boolean;regex?:boolean},signal:AbortSignal){
   const fmt=ext.startsWith(".")?ext.slice(1).toLowerCase():ext.toLowerCase();
-  if(!["xlsx","xlsm","xls","docx"].includes(fmt))return [];
+  if(!["xlsx","xlsm","xls","docx","pdf"].includes(fmt))return [];
   const res=await runFormatWorker({format:fmt,op:"search",data:data.toString("base64"),queries,case_sensitive:!!options.caseSensitive,regex:!!options.regex,max_results:50},signal);
   const matches=Array.isArray(res?.matches)?res.matches:[];
   return matches.map((m:Record<string,unknown>)=>({path:name,...m,officeFormat:fmt}));
@@ -261,6 +262,7 @@ export class Searches {
         const complete=await scanMatches(path,query,contents,AbortSignal.any([s.controller.signal,AbortSignal.timeout(300000)]),s.stats,{...filters,officeSearch,resultLimit},row=>{
           if(s.rows.length>=s.resultLimit)return false;
           const cost=Buffer.byteLength(JSON.stringify(row))+1;
+          if(cost>90000){s.error="A result exceeds the page budget. Reduce the search context.";return false;}
           if(s.size+cost>8*1024*1024){s.error="Result memory limit reached. Reduce context or narrow the path.";return false;}
           s.first??=Date.now();
           s.size+=cost;s.costs.push(cost);s.rows.push(row);
@@ -294,7 +296,9 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     if(wait>0){
       const waiting=AbortSignal.any([signal,AbortSignal.timeout(wait)]);
-      while(!s.done && !waiting.aborted && (until==="done" || (until==="page"?offset+limit>s.rows.length:offset>=s.rows.length))){
+      const wanted=until==="page"?limit:1;
+      const minimum=offset<0?Math.min(-offset,wanted):offset+wanted;
+      while(!s.done && !waiting.aborted && (until==="done" || s.rows.length<minimum)){
         await once(s.changed,until==="done"?"done":"changed",{signal:waiting}).catch(()=>{});
       }
     }
@@ -305,15 +309,14 @@ export class Searches {
     const s=this.entries.get(id)??reject("Unknown or expired search.");
     const results:object[]=[];
     let size=0;
-    const isNegative=offset<0;
-    const startIdx=isNegative?Math.max(0,s.rows.length+offset):offset;
-    const endIdx=isNegative?s.rows.length:Math.min(s.rows.length,startIdx+limit);
+    const startIdx=offset<0?Math.max(0,s.rows.length+offset):offset;
+    const endIdx=Math.min(s.rows.length,startIdx+limit);
     for(let i=startIdx;i<endIdx;i++){
       const cost=s.costs[i]!;
       if(size+cost>90000)break;
       size+=cost;results.push(s.rows[i]!);
     }
-    const next=isNegative?null:(s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length);
+    const next=s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length;
     return {search:id,resultLimit:s.resultLimit,results,offset:startIdx,next,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
       note:s.done?(s.truncated?"Search ended at a limit or a regex output was incomplete. Narrow the search for exhaustive results.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms."};
   }
@@ -458,35 +461,17 @@ export async function readSqlite(path:string,options:{action?:"tables"|"schema"|
   return guard([dirname(p)],async()=>{
     const st=await lstat(p);
     if(!st.isFile()||st.isSymbolicLink())reject("Expected a regular SQLite database file.");
-    return new Promise<unknown>((resolve,fail)=>{
-      const child=spawn(python,["-I",join(base,"src","read-sqlite.py")],{
-        cwd:base,env,windowsHide:true,signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])
-      });
-      const chunks:Buffer[]=[];
-      let size=0,overflow=false;
-      child.stdout.on("data",(chunk:Buffer)=>{
-        size+=chunk.length;
-        if(size>262144){overflow=true;child.kill();fail(new Refusal("SQLite output exceeded size limit."));}
-        else chunks.push(chunk);
-      });
-      child.stderr.resume();
-      child.stdin.on("error",()=>{});
-      child.on("error",fail);
-      child.on("close",code=>{
-        if(overflow)return;
-        try{
-          const parsed=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          if(code!==0||parsed?.error)fail(new Refusal(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database."));
-          else resolve({path,...parsed});
-        }catch{fail(new Refusal("Could not read SQLite database."));}
-      });
-      try{child.stdin.end(JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}));}
-      catch{child.kill();fail(new Refusal("Could not communicate with SQLite reader."));}
-    }).catch(e=>{
-      signal.throwIfAborted();
-      if(e instanceof Refusal)throw e;
-      reject("Could not read SQLite database.");
-    });
+    const timeout=AbortSignal.timeout(10000);
+    const response=await runPipeResult(python,["-I",join(base,"src","read-sqlite.py")],
+      JSON.stringify({path:p,action:options.action??"tables",table:options.table,query:options.query,limit:options.limit??100,include_internal:Boolean(options.include_internal)}),
+      AbortSignal.any([signal,timeout]),262144);
+    signal.throwIfAborted();
+    if(response.overflow)reject("SQLite output exceeded size limit.");
+    let parsed;
+    try { parsed=JSON.parse(response.stdout); }
+    catch { reject("Could not read SQLite database."); }
+    if(response.code!==0||parsed?.error)reject(typeof parsed?.error==="string"?parsed.error:"Could not read SQLite database.");
+    return {path,...parsed};
   },signal);
 }
 
@@ -516,7 +501,7 @@ export async function killReviewedProcess(pid:number,name:string,started:string,
     signal.throwIfAborted();
     const err=String(e?.stderr??e?.message??"");
     if(/cannot find a process/i.test(err))reject("Process not found or already exited.");
-    if(/Process changed/i.test(err))reject("Process identity changed since inspection. Run process_info again.");
+    if(/Process changed/i.test(err))reject("Process identity changed since inspection. Run list_processes with the exact pid again.");
     if(/Different owner/i.test(err))reject("Process belongs to a different Windows user.");
     if(/access is denied/i.test(err))reject("Windows denied termination of this process.");
     throw e;
@@ -538,7 +523,7 @@ export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"ses
     await writeFile(temp,JSON.stringify(config,null,2)+"\n",{flag:"wx"});
     const now=await lstat(p);
     if(now.ino!==st.ino||now.mtimeMs!==st.mtimeMs||now.size!==st.size)reject("Settings changed concurrently.");
-    await rename(temp,p);
+    await renameWithRetry(temp,p);
     return {key,value,applies:"next connection"};
   }finally{editingConfig=false;await unlink(temp).catch(()=>{});}
 }

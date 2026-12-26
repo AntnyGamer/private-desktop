@@ -9,8 +9,8 @@ import {readText,browse,change} from "../src/files.ts";
 import {Searches} from "../src/extras.ts";
 import {Sessions} from "../src/sessions.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("read and search boundaries: UTF-8, stale hashes, large search caps and final cursors",async t=>{
   const folder="review-test-"+randomUUID();

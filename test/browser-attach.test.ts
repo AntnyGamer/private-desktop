@@ -6,8 +6,8 @@ import {join} from "node:path";
 import {chromium} from "playwright-core";
 import {BrowserSessions,installedEdgeExecutable} from "../src/browser.ts";
 import {desktop} from "../src/desktop.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {Client} from "@modelcontextprotocol/client";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
 import {reviewedCall} from "./review-client.ts";
 
 test("existing browser attachment preserves the original browser and selects only the approved tab",{timeout:45000},async t=>{
@@ -48,7 +48,7 @@ test("existing browser attachment preserves the original browser and selects onl
   assert.ok(snap.elements.every((e:any)=>e.label!=="Password"));
   const button=snap.elements.find((e:any)=>e.label==="Test button");
   assert.ok(button);
-  const clicked=await call("browser_click",{browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
+  const clicked=await call("browser_action",{action:"click",browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
   assert.ok(!clicked.isError,JSON.stringify(clicked.content));
   assert.equal(await page.locator("button").innerText(),"Clicked");
   assert.equal(await unrelated.locator("button").innerText(),"Test button");

@@ -7,8 +7,8 @@ import {pathToFileURL} from "node:url";
 import {randomUUID} from "node:crypto";
 import {base,root,policy} from "../src/local.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 import {Sessions} from "../src/sessions.ts";
 
 test("configured drives and aliases allow ordinary absolute paths but protect sensitive boundaries",async t=>{
@@ -81,7 +81,7 @@ test("routine batch editing and safe process diagnostics need no local dialog",a
   assert.equal(hidden.isError,true);
   assert.equal((await call("list_directory",{path:dir})).results.some((v:any)=>v.path.endsWith(".gitignore")),true);
   assert.ok((await call("list_processes",{limit:2})).total>0);
-  assert.equal((await call("process_info",{pid:process.pid})).pid,process.pid);
+  assert.equal((await call("list_processes",{pid:process.pid})).pid,process.pid);
   const refused=await client.callTool({name:"start_process",arguments:{shell:"ssh",host:"example.invalid",share_text_output:true}});
   assert.equal(refused.isError,true);
   assert.match((refused.content as {text:string}[])[0]!.text,/local shells and commands/);

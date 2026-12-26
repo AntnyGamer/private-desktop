@@ -11,8 +11,8 @@ import {readLines,copyRegular,digest,scanMatches,change,browse} from "../src/fil
 import {Sessions} from "../src/sessions.ts";
 import {supervise} from "../src/supervisor.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 async function fixture(t:import("node:test").TestContext){
   const folder="parity-v13-"+randomUUID(),dir=join(root,folder);
@@ -41,13 +41,19 @@ test("native Rust regex, Unicode columns, globs, context, and invalid patterns",
 });
 test("large text line paging and streamed file copy preserve hashes and boundaries",async t=>{
   const {dir,path}=await fixture(t);
-  const data=Buffer.from("12345678\n".repeat(1048576)+"😀tail\r\nlast");
+  const data=Buffer.from("12345678\n".repeat(4000000)+"😀tail\r\nlast");
   await writeFile(join(dir,"large.txt"),data);
   const signal=AbortSignal.timeout(30000),hash=createHash("sha256").update(data).digest("hex");
-  const first=await readLines(path("large.txt"),0,2,90000,signal);
+  const fastFirst=await readLines(path("large.txt"),0,2,90000,signal);
+  assert.equal(fastFirst.fastSeek,true);assert.equal(fastFirst.text,"12345678\n12345678\n");
+  assert.equal(fastFirst.sha256,undefined);assert.equal(fastFirst.totalLines,undefined);
+  const fastTail=await readLines(path("large.txt"),-2,2,90000,signal);
+  assert.equal(fastTail.fastSeek,true);assert.equal(fastTail.text,"😀tail\r\nlast");
+  assert.equal(fastTail.sha256,undefined);assert.equal(fastTail.totalLines,undefined);
+  const first=await readLines(path("large.txt"),0,2,90000,signal,true);
   assert.equal(first.text,"12345678\n12345678\n");assert.equal(first.sha256,hash);
-  const tail=await readLines(path("large.txt"),-2,2,90000,signal);
-  assert.equal(tail.totalLines,1048578);assert.equal(tail.text,"😀tail\r\nlast");
+  const tail=await readLines(path("large.txt"),-2,2,90000,signal,true);
+  assert.equal(tail.totalLines,4000002);assert.equal(tail.text,"😀tail\r\nlast");
   assert.equal(tail.sha256,hash);assert.equal(tail.nextLine,null);
   const copy=await copyRegular(path("large.txt"),path("copy.txt"),signal);
   assert.equal(copy.bytes,data.length);assert.equal(copy.sha256,hash);
@@ -96,8 +102,15 @@ test("format-aware read/write, DOCX table paging, early search result limit and 
   assert.equal((await call("get_tool_result",{id:word.id})).data.result.blocks[1].text,"Word body");
   await call("write_file",{path:path("sheet.xlsx"),mode:"create",content:'{"Data":[["A",7],["B",8]]}'});
   assert.deepEqual((await call("read_file",{path:path("sheet.xlsx"),range:"A1:B2",sheet:"Data"})).data.rows,[["A",7],["B",8]]);
-  await call("write_file",{path:path("paper.pdf"),mode:"create",content:"# Heading\nPDF text"});
-  assert.match((await call("read_file",{path:path("paper.pdf")})).data.pages[0].text,/PDF text/);
+  const pdfRes=await client.callTool({name:"write_file",arguments:{path:path("paper.pdf"),mode:"create",content:"# Heading\nPDF text"}});
+  assert.equal(pdfRes.isError,true);
+  await call("write_pdf",{path:path("paper.pdf"),text:"# Heading\nPDF text needle-pdf-91"});
+  assert.match((await call("read_file",{path:path("paper.pdf")})).data.pages[0].text,/PDF text needle-pdf-91/);
+  const pdfSearch=(await call("start_search",{path:folder,query:"needle-pdf-91",in_content:true,include_office:true,wait_for:"done",wait_ms:10000})).data;
+  assert.equal(pdfSearch.done,true);
+  assert.equal(pdfSearch.available,1);
+  assert.equal(pdfSearch.results[0].officeFormat,"pdf");
+  assert.equal(pdfSearch.results[0].page,1);
   const python=join(base,".runtime","formats-env","Scripts","python.exe");
   const script="from docx import Document\nimport sys\nd=Document(); d.add_paragraph('first'); t=d.add_table(rows=3,cols=2)\nfor i,row in enumerate(t.rows):\n for j,cell in enumerate(row.cells): cell.text=f'{i},{j}'\nd.add_paragraph('last'); d.save(sys.argv[1])";
   await promisify(execFile)(python,["-I","-c",script,join(dir,"table.docx")],{env,windowsHide:true,timeout:15000});

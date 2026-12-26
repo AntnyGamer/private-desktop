@@ -2,8 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {needsReview} from "../src/desktop.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 test("saved routine approvals remain restricted; one-session TRUST unchanged",()=>{
   assert.equal(needsReview("read_files",false,true,false,false),false);
   assert.equal(needsReview("write_file",false,true,false,false),false);

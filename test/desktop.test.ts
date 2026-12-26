@@ -4,8 +4,8 @@ import { mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { startBridge, localHeader } from "../src/bridge.ts";
 import { root } from "../src/local.ts";
 import { formatOp } from "../src/extras.ts";
@@ -33,10 +33,10 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   const created=await call("write_file",{path:path("one.txt"),mode:"create",content:"unique marker\nhello"});
   assert.equal((await call("read_file",{path:path("one.txt")})).sha256,created.sha256);
   assert.equal((await call("file_info",{paths:[path("one.txt")],include_sha256:true}))[0].sha256,created.sha256);
-  assert.equal((await call("copy_file",{path:path("one.txt"),destination:path("two.txt")})).sha256,created.sha256);
+  assert.equal((await call("transfer_file",{mode:"copy",path:path("one.txt"),destination:path("two.txt")})).sha256,created.sha256);
   assert.equal((await call("read_files",{paths:[path("one.txt"),path("two.txt")],continue_on_error:true})).length,2);
   assert.equal((await client.callTool({name:"read_file",arguments:{path:"../settings.json"}})).isError,true);
-  assert.equal((await client.callTool({name:"copy_file",arguments:{path:path("one.txt"),destination:path("two.txt")}})).isError,true);
+  assert.equal((await client.callTool({name:"transfer_file",arguments:{mode:"copy",path:path("one.txt"),destination:path("two.txt")}})).isError,true);
   const search=await call("start_search",{path:name,query:"unique marker",in_content:true});
   let result:any;
   for(let i=0;i<50;i++){
@@ -84,7 +84,7 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   assert.match(output,/private-pc-test-ok/);
   assert.equal(state.done,true);
   assert.equal(state.exit,0);
-  assert.ok((await call("get_usage_stats")).counts.read_file>=4);
+  assert.ok((await call("get_config",{include_stats:true})).stats.counts.read_file>=4);
   assert.equal((await call("list_devices")).devices.length,1);
   assert.match((await call("get_local_help",{topic:"devices"})).help,/device_call/);
   assert.equal((await readFile(join(dir,"one.txt"),"utf8")),"unique marker\nhello");

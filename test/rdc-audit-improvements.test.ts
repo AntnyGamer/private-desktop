@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { createServer as createTcpServer } from "node:net";
+import { once } from "node:events";
 import { base, root, policy, file, redact, renameWithRetry } from "../src/local.ts";
 import { backupCorruptSettings } from "../src/settings-policy.ts";
 import { replaceExact } from "../src/vendor/desktop-commander/replace.ts";
@@ -18,8 +20,8 @@ import { startBridge, localHeader } from "../src/bridge.ts";
 import { BrowserSessions } from "../src/browser.ts";
 import { exchangeDirectPeer, generatePeerIdentity, sha256Base64Url, startDirectPeerServer } from "../src/peer-direct.ts";
 import { localCommandPreview, activityRequest } from "../src/presentation.ts";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { setTimeout as pause } from "node:timers/promises";
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
@@ -351,11 +353,11 @@ print("ok")
   t.after(async () => { await client.close(); await bridge.stop(); });
   await client.connect(new StreamableHTTPClientTransport(bridge.url, { requestInit: { headers: { [localHeader]: bridge.secret } } }));
   const before = new Date(Date.now() - 1000).toISOString();
-  await client.callTool({ name: "system_info", arguments: {} });
-  const res = await client.callTool({ name: "list_remote_tool_calls", arguments: { tool: "system_info", status: "returned", since: before } });
+  await client.callTool({ name: "list_devices", arguments: {local_only:true} });
+  const res = await client.callTool({ name: "list_remote_tool_calls", arguments: { tool: "list_devices", status: "returned", since: before } });
   const payload = JSON.parse((res.content as { text: string }[])[0]!.text);
   assert.equal(payload.calls.length, 1);
-  assert.equal(payload.calls[0].tool, "system_info");
+  assert.equal(payload.calls[0].tool, "list_devices");
   // Confirm read_file on >20-row xlsx with row_offset=-2 reads real rows 24-25 via MCP default range
   const bigName = "pd-audit-tail-" + randomUUID();
   const bigDir = join(root, bigName);
@@ -472,7 +474,12 @@ sys.stdout.buffer.write(buf.getvalue())
   const identity = generatePeerIdentity();
   const token = "a".repeat(43);
   const controllers = [{ id: "c1", name: "Ctrl", tokenHash: sha256Base64Url(token), pairedAt: new Date().toISOString() }];
-  let hitCount = 0;
+  let deadEndpointConnections = 0;
+  const deadServer = createTcpServer(socket => { deadEndpointConnections++; socket.destroy(); });
+  deadServer.listen(0,"127.0.0.1");
+  await once(deadServer,"listening");
+  t.after(() => deadServer.close());
+  const deadPort = (deadServer.address() as {port:number}).port;
   const server = await startDirectPeerServer({
     identity,
     bridge: { url: "http://127.0.0.1:1/mcp", secret: "s".repeat(43) },
@@ -486,18 +493,17 @@ sys.stdout.buffer.write(buf.getvalue())
     onStopRequested: () => {}
   });
   t.after(() => server.stop());
-  const deadEndpoint = "127.0.0.1:1";
+  const deadEndpoint = "127.0.0.1:" + deadPort;
   const goodEndpoint = "127.0.0.1:" + server.port;
   const peer = { name: "TestPC", endpoints: [deadEndpoint, goodEndpoint], certPin: identity.certPin };
-  const t0 = performance.now();
-  const res1 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "system_info", args: {} }, AbortSignal.timeout(10000)));
+  const request = { tool: "list_devices", args: {local_only:true} };
+  const res1 = JSON.parse(await exchangeDirectPeer(peer, token, request, AbortSignal.timeout(10000)));
   assert.equal(res1.code, "peer_not_running");
-  // Second call should jump straight to the cached goodEndpoint instead of waiting on deadEndpoint
-  const t1 = performance.now();
-  const res2 = JSON.parse(await exchangeDirectPeer(peer, token, { tool: "system_info", args: {} }, AbortSignal.timeout(10000)));
+  assert.equal(deadEndpointConnections,1);
+  // The successful TLS endpoint is cached; a later request must not reconnect to the dead endpoint.
+  const res2 = JSON.parse(await exchangeDirectPeer(peer, token, request, AbortSignal.timeout(10000)));
   assert.equal(res2.code, "peer_not_running");
-  const secondMs = performance.now() - t1;
-  assert.ok(secondMs < 3000 && t1 - t0 >= 0 && hitCount === 0, `expected cached failover fast path, got ${secondMs}ms`);
+  assert.equal(deadEndpointConnections,1);
 });
 
 test("replace_in_files, remove_directory, streaming removeRegular, and read_sqlite", async t => {

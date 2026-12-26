@@ -5,8 +5,8 @@ import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 import {root} from "../src/local.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 import {Sessions} from "../src/sessions.ts";
 
 test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
@@ -28,7 +28,7 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
   const config=folder+"/.pre-commit-config.yaml";
   await call("write_file",{path:config,mode:"create",content:"name: 東京"});
   const copied=folder+"/copy.yaml";
-  const receipt=await call("copy_file",{path:config,destination:copied,additional:[
+  const receipt=await call("transfer_file",{mode:"copy",path:config,destination:copied,additional:[
     {path:folder+"/missing.yaml",destination:folder+"/missing-copy.yaml"},
     {path:config,destination:folder+"/unattempted.yaml"}
   ]});
@@ -43,7 +43,7 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
   const filtered=await call("start_search",{path:folder,query:"yaml$",regex:true,name_only:true,exclude_globs:["copy*"],wait_for:"done",wait_ms:5000});
   assert.equal(filtered.available,1);
   assert.equal(filtered.results[0].path.replaceAll("\\","/"),config);
-  const metrics=await call("get_usage_stats",{});
+  const metrics=(await call("get_config",{include_stats:true})).stats;
   assert.ok(metrics.totals.responseBytes>0);
   assert.equal(metrics.totals.reviews,0);
   const path=dir+"/code.ts";

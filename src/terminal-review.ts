@@ -1,6 +1,6 @@
 import {randomBytes,timingSafeEqual} from "node:crypto";
 import {readFileSync} from "node:fs";
-import type {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
+import type {McpServer} from "@modelcontextprotocol/server";
 import {z} from "zod";
 import {reject} from "./local.ts";
 
@@ -417,16 +417,17 @@ function gitBlobRef(value:string):boolean{
     validGitArg(value)&&validNoTraversal(value.slice(value.indexOf(":")+1));
 }
 
+const gitGrepFlags=new Set(["-n","--line-number","-i","--ignore-case","-E","--extended-regexp","-F","--fixed-strings","-G","--basic-regexp","-w","--word-regexp","-v","--invert-match","-l","--name-only","-c","--count","-I","--cached","--full-name","--no-color","--no-textconv"]);
+const githubRepoFields=new Set(["name","description","homepage","private","visibility","has_issues","has_projects","has_wiki","has_discussions","default_branch","allow_squash_merge","allow_merge_commit","allow_rebase_merge","allow_auto_merge","delete_branch_on_merge","archived","is_template","auto_init","gitignore_template","license_template"]);
 function isSafeGitGrep(args:ShellToken[]):boolean{
   let pattern=false,paths=false;
-  const flags=new Set(["-n","--line-number","-i","--ignore-case","-E","--extended-regexp","-F","--fixed-strings","-G","--basic-regexp","-w","--word-regexp","-v","--invert-match","-l","--name-only","-c","--count","-I","--cached","--full-name","--no-color","--no-textconv"]);
   for(let i=0;i<args.length;i++){
     const t=args[i]!;
     if(!paths&&t.value==="--"&&!t.quoted){if(!pattern)return false;paths=true;continue;}
     if(!paths&&t.value.startsWith("-")){
       if(t.quoted||pattern)return false;
       if(t.value==="-e"){const p=args[++i];if(!p||!validGitArg(p.value)||/["']/.test(p.value)||p.value.endsWith("\\"))return false;pattern=true;}
-      else if(!flags.has(t.value))return false;
+      else if(!gitGrepFlags.has(t.value))return false;
     }else{
       if(!validGitArg(t.value)||/["']/.test(t.value)||t.value.endsWith("\\"))return false;
       pattern=true;
@@ -880,8 +881,7 @@ function isGitHubApiWrite(tokens:ShellToken[]):boolean{
   if(!endpoint||!method)return false;
   const parts=endpoint.replace(/^\//,"").split("/");
   if((parts[0]==="repos"&&parts.length===3)||parts[0]==="user"||parts[0]==="orgs"){
-    const repoFields=new Set(["name","description","homepage","private","visibility","has_issues","has_projects","has_wiki","has_discussions","default_branch","allow_squash_merge","allow_merge_commit","allow_rebase_merge","allow_auto_merge","delete_branch_on_merge","archived","is_template","auto_init","gitignore_template","license_template"]);
-    if(fields.some(field=>!repoFields.has(field)))return false;
+    if(fields.some(field=>!githubRepoFields.has(field)))return false;
   }
   return true;
 }
@@ -933,7 +933,7 @@ export function savedWorkspaceCommand(args:{
     !!args.command&&commands.includes(args.shell+" "+args.command);
 }
 
-const uri="ui://private-desktop/device-review-v6.html";
+const uri="ui://private-desktop/device-review-v8.html";
 export const reviewUI={ui:{resourceUri:uri},"openai/outputTemplate":uri};
 const mimeType="text/html;profile=mcp-app";
 const html=readFileSync(new URL("./terminal-review.html",import.meta.url),"utf8");
@@ -951,6 +951,10 @@ const statusSchema=z.strictObject({
   operationMayHaveRun:z.boolean().optional(),resultAvailable:z.boolean().optional(),expiresAt:z.string().optional(),note:z.string()
 });
 const proofSchema=z.string().regex(/^[\w-]{43}$/);
+const resourceMeta={ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}}};
+const idSchema=z.strictObject({id:uuid.describe("The original callId from review_required.")});
+const statusInputSchema=z.strictObject({id:uuid,proof:proofSchema});
+const decisionInputSchema=z.strictObject({id:uuid,proof:proofSchema,choice:z.enum(["allow","deny"])});
 function message(data:Record<string,unknown>){
   return {content:[{type:"text" as const,text:JSON.stringify(data)}],structuredContent:data};
 }
@@ -995,7 +999,6 @@ export class Reviews {
   }
 
   register(server:McpServer,lookup:(id:string)=>Receipt|undefined,audit:(event:string)=>void){
-    const resourceMeta={ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}}};
     server.registerResource("device-review",uri,{mimeType,_meta:resourceMeta},async()=>({
       contents:[{uri,mimeType,text:html,_meta:resourceMeta}]
     }));
@@ -1014,7 +1017,6 @@ export class Reviews {
         note:"Waiting for the user's choice. Do not repeat the operation."}),
         _meta:{review}};
     };
-    const idSchema=z.strictObject({id:uuid.describe("The original callId from review_required.")});
     server.registerTool("review_device_call",{
       title:"Review device call",
       description:"Call immediately for a Private Desktop review_required response. Shows the exact pending request or output-sharing decision inside ChatGPT. Takes only the original callId as id. Cannot execute, approve or change an operation. Never use to retry a blocked or declined call.",
@@ -1036,7 +1038,7 @@ export class Reviews {
     // tools/list, resources/read or model lookup as evidence of a mounted view.
     server.registerTool("review_status",{
       title:"Check review status",description:"Verify the displayed decision is still pending. Cannot approve, cancel or execute.",
-      inputSchema:z.strictObject({id:uuid,proof:proofSchema}),outputSchema:statusSchema,
+      inputSchema:statusInputSchema,outputSchema:statusSchema,
       annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Checking review…","openai/toolInvocation/invoked":"Review checked"}
@@ -1052,15 +1054,15 @@ export class Reviews {
     // Preserve the existing private tool identity. No command or arguments can be supplied here.
     server.registerTool("terminal_review_decision",{
       title:"Review Private Desktop request",description:"Only the Private Desktop component can submit a user's choice.",
-      inputSchema:z.strictObject({id:uuid,proof:proofSchema,choice:z.enum(["allow","deny"])}),outputSchema:statusSchema,
+      inputSchema:decisionInputSchema,outputSchema:statusSchema,
       annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}
-    },async({id,proof,choice},extra)=>{
+    },async({id,proof,choice},ctx)=>{
       const review=this.current(id);
       if(!review||!timingSafeEqual(Buffer.from(review.proof),Buffer.from(proof)))
         return {...receipt(id),isError:true};
-      extra.signal.throwIfAborted();
+      ctx.mcpReq.signal.throwIfAborted();
       // Once consumed, an interrupted response cannot roll back consent or replay the job.
       await this.settle(id,choice);
       return render(id);
