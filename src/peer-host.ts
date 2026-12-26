@@ -66,7 +66,7 @@ async function loadOrCreateIdentity(): Promise<PeerIdentity> {
     }
   } catch (e: any) {
     if (e?.code !== "ENOENT") {
-      // Regenerate if unreadable/corrupt? Fail closed only if symlink; otherwise regenerate cleanly.
+      // Regenerate corrupt or unreadable state, but fail closed on symlinks.
       const st = await lstat(identityDescriptor).catch(() => undefined);
       if (st?.isSymbolicLink()) throw new Error("Peer identity file is linked.");
     }

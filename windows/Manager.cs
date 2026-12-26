@@ -265,7 +265,7 @@ internal sealed class PrivateDesktopManager : Form
         }
     });
     // Reuse a warm pwsh.exe controller across actions and status polls to avoid
-    // paying ~300 ms process startup and script parsing on every request.
+    // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
     private Process controllerProcess;
     private bool controllerDisposed;
@@ -512,7 +512,6 @@ internal sealed class PrivateDesktopManager : Form
             float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
             float inset = stroke / 2f;
             float rad = radius * e.Graphics.DpiX / 96f;
-            // Subtle shadow lip under card for gentle depth.
             var shadow = new RectangleF(inset, inset + 1f, Width - stroke, Math.Max(1f, Height - stroke - 1f));
             using (var sp = RoundedRect(shadow, rad))
             using (var sb = new SolidBrush(Color.FromArgb(10, 15, 23, 42))) {
