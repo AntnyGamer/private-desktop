@@ -122,14 +122,17 @@ function Remove-SupersededRuntimeDirs([string]$installRoot) {
     $runtime = Join-Path $installRoot '.runtime'
     if (-not (Test-Path -LiteralPath $runtime -PathType Container) -or (Test-ReparsePath $runtime)) { return }
     $scriptsDir = Join-Path $installRoot 'scripts'
-    $pinnedNode = 'node-v' + (Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-Private-Desktop-Node.ps1') '26.15.1')
-    $pinnedTunnel = 'tunnel-' + (Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-TunnelClient.ps1') '0.0.23')
-    $pinnedRipgrep = 'ripgrep-' + (Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-Private-Desktop-Search.ps1') '16.0.0')
+    $pinnedNodeVer = Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-Private-Desktop-Node.ps1') ''
+    $pinnedTunnelVer = Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-TunnelClient.ps1') ''
+    $pinnedRipgrepVer = Get-PinnedScriptVersion (Join-Path $scriptsDir 'Install-Private-Desktop-Search.ps1') ''
+    $pinnedNode = if ($pinnedNodeVer) { "node-v$pinnedNodeVer" } else { '' }
+    $pinnedTunnel = if ($pinnedTunnelVer) { "tunnel-$pinnedTunnelVer" } else { '' }
+    $pinnedRipgrep = if ($pinnedRipgrepVer) { "ripgrep-$pinnedRipgrepVer" } else { '' }
     $candidates = @(Get-ChildItem -LiteralPath $runtime -Directory -ErrorAction SilentlyContinue | Where-Object {
         -not (Test-ReparsePath $_.FullName) -and (
-            ($_.Name -match '^node-v\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedNode) -or
-            ($_.Name -match '^tunnel-\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedTunnel) -or
-            ($_.Name -match '^ripgrep-\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedRipgrep)
+            ($pinnedNode -and $_.Name -match '^node-v\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedNode) -or
+            ($pinnedTunnel -and $_.Name -match '^tunnel-\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedTunnel) -or
+            ($pinnedRipgrep -and $_.Name -match '^ripgrep-\d+\.\d+\.\d+$' -and $_.Name -ine $pinnedRipgrep)
         )
     })
     foreach ($dir in $candidates) {
