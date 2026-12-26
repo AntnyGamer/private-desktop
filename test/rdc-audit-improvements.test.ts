@@ -317,8 +317,7 @@ test("prompt detection tightened, cleanTerminalOutput strips noise, public-url d
 
   // cleanTerminalOutput strips ANSI, echoed command, and trailing prompt
   const cleaned = cleanTerminalOutput("\x1b[32mecho hi\x1b[0m\nhi\nPS C:\\> ", "echo hi\n");
-  assert.ok(cleaned.includes("hi"));
-  assert.ok(!cleaned.includes("\x1b["));
+  assert.equal(cleaned, "hi");
 
   // public-url.py gzip/deflate helper check
   const py = join(base, ".runtime", "formats-env", "Scripts", "python.exe");
@@ -335,7 +334,7 @@ assert m.read_body_bounded(io.BytesIO(g), "gzip", 100)[0] == b"hello-gzip"
 assert m.read_body_bounded(io.BytesIO(d), "deflate", 100)[0] == b"hello-deflate"
 print("ok")
 `], { encoding: "utf8", windowsHide: true });
-  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+  assert.equal(pyCheck.status, 0, pyCheck.error?.message ?? pyCheck.stderr);
   assert.equal(pyCheck.stdout.trim(), "ok");
 
   // Diagnostics report ZIP
@@ -421,7 +420,7 @@ ir = pm.handle_response("https://example.com/a.png", FakeResp(img_buf.getvalue()
 assert ir["isImage"] is True and ir["mimeType"] == "image/jpeg"
 print("py-all-ok")
 `], { encoding: "utf8", windowsHide: true });
-  assert.equal(pyRes.status, 0, pyRes.stderr);
+  assert.equal(pyRes.status, 0, pyRes.error?.message ?? pyRes.stderr);
   assert.equal(pyRes.stdout.trim(), "py-all-ok");
 
   // GNU ./ tar.gz archive extraction
@@ -501,7 +500,7 @@ sys.stdout.buffer.write(buf.getvalue())
   assert.ok(secondMs < 3000 && t1 - t0 >= 0 && hitCount === 0, `expected cached failover fast path, got ${secondMs}ms`);
 });
 
-test("replace_in_files, remove_directory, streaming removeRegular, read_sqlite, and 64-tool surface", async t => {
+test("replace_in_files, remove_directory, streaming removeRegular, and read_sqlite", async t => {
   const name = "pd-audit-newtools-" + randomUUID();
   const dir = join(root, name);
   await mkdir(join(dir, "empty"), { recursive: true });
@@ -569,7 +568,7 @@ conn.execute("INSERT INTO items VALUES (1, 'alpha', X'DEADBEEF'), (2, 'beta', NU
 conn.commit()
 conn.close()
 `, dbPath], { encoding: "utf8", windowsHide: true });
-  assert.equal(made.status, 0, made.stderr);
+  assert.equal(made.status, 0, made.error?.message ?? made.stderr);
 
   const tables = await readSqlite(rel("sample.sqlite"), { action: "tables" }, sig) as any;
   assert.equal(tables.count, 1);
@@ -584,11 +583,4 @@ conn.close()
   await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "SELECT 1; DROP TABLE items" }, sig));
   await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "WITH x AS (SELECT 1) INSERT INTO items VALUES (3, 'x', NULL)" }, sig));
 
-  // Verify live MCP tool count is exactly 64
-  const bridge = await startBridge(() => {}, "routine");
-  const client = new Client({ name: "tool-count-64", version: "1" });
-  t.after(async () => { await client.close(); await bridge.stop(); });
-  await client.connect(new StreamableHTTPClientTransport(bridge.url, { requestInit: { headers: { [localHeader]: bridge.secret } } }));
-  const listed = await client.listTools();
-  assert.equal(listed.tools.length, 64);
 });

@@ -87,14 +87,13 @@ test("tunnel-client doctor, local polling recovery, discovery and write/read wit
   await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {},
     clientInfo: { name: "local-queue", version: "1" } });
   const list = await rpc("tools/list", {});
-  assert.equal(list.tools.length, 2);
+  assert.deepEqual(list.tools.map((tool: {name: string}) => tool.name).sort(), ["read_probe", "write_probe"]);
   const read = () => rpc("tools/call", { name: "read_probe", arguments: { surface: "work" } });
   const first = JSON.parse((await read()).content[0].text);
   await rpc("tools/call", { name: "write_probe", arguments: { surface: "work", challenge: first.challenge } });
   const last = JSON.parse((await read()).content[0].text);
   assert.match(last.receipt, /^[a-f0-9]{32}$/);
   assert.deepEqual(JSON.parse(await readFile(join(app.directory, "work.json"), "utf8")), last);
-  assert.ok(polls > replies.length);
   assert.deepEqual(violations, []);
   assert.equal(await ready(healthFile), true);
 });

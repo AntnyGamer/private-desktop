@@ -61,7 +61,11 @@ test("screenshot consent is opt-in, isolated to a single browser session, and re
   const snap=await manager.snapshot(b.browser,0,8000,0,30,signal);
   const links=snap.elements as {label:string;navigationUrl?:string}[];
   assert.equal(links.find(x=>x.label==="Next")?.navigationUrl,origin+"/next");
-  for(const label of ["Query link","Fragment link","External"])assert.equal(links.find(x=>x.label===label)?.navigationUrl,undefined);
+  for(const label of ["Query link","Fragment link","External"]){
+    const link=links.find(x=>x.label===label);
+    assert.ok(link,label);
+    assert.equal(link.navigationUrl,undefined);
+  }
   await manager.navigate(b.browser,origin+"/next",signal);
   assert.equal(manager.canShareScreenshot(b.browser),true);
   await manager.screenshot(b.browser,signal);

@@ -25,12 +25,10 @@ internal sealed class PrivateDesktopManager : Form
     [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
     private const int WM_SETREDRAW = 0x000B;
     private const uint RDW_INVALIDATE = 0x0001;
-    private const uint RDW_ERASE = 0x0004;
     private const uint RDW_ALLCHILDREN = 0x0080;
-    private const uint RDW_UPDATENOW = 0x0100;
-    private static void PaintControlNow(IntPtr handle)
+    private static void InvalidateControlTree(IntPtr handle)
     {
-        if (handle != IntPtr.Zero) RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (handle != IntPtr.Zero) RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     private static void SuspendLayoutTree(Control root)
     {
@@ -457,7 +455,7 @@ internal sealed class PrivateDesktopManager : Form
     private static FlowLayoutPanel Row(params Control[] children)
     {
         var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
-            Size = new Size(720, 0), BackColor = Color.Transparent, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 0) };
+            BackColor = Color.Transparent, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 0) };
         row.Controls.AddRange(children); return row;
     }
     private sealed class CardPanel : TableLayoutPanel
@@ -468,7 +466,7 @@ internal sealed class PrivateDesktopManager : Form
         private bool buildSuspended = true;
         public void ReleaseBuildLayout()
         {
-            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(true); }
         }
         public CardPanel(Color fillColor, Color borderColor, float cornerRadius = 10f)
         {
@@ -482,7 +480,6 @@ internal sealed class PrivateDesktopManager : Form
             RowCount = 0;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Size = new Size(760, 0);
             Padding = new Padding(16, 11, 16, 9);
             Margin = new Padding(0, 0, 0, 8);
             GrowStyle = TableLayoutPanelGrowStyle.AddRows;
@@ -560,32 +557,40 @@ internal sealed class PrivateDesktopManager : Form
             TabPage oldPage = fromIdx >= 0 && fromIdx < TabCount ? TabPages[fromIdx] : null;
             TabPage newPage = toIdx >= 0 && toIdx < TabCount ? TabPages[toIdx] : null;
             BufferedTabPage newBtp = newPage as BufferedTabPage;
-            if (newBtp != null) newBtp.ReleaseBuildLayout();
+
             bool needsLayout = newPage != null && laidOutWidths[toIdx] != ClientSize.Width;
             if (oldPage != null) SuspendLayoutTree(oldPage);
             if (newPage != null) SuspendLayoutTree(newPage);
             SendMessage(Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
             try {
+                if (newBtp != null) newBtp.ReleaseBuildLayout();
                 doSwitch();
             } finally {
-                if (oldPage != null) ResumeLayoutTree(oldPage, false);
-                if (newPage != null) {
-                    ResumeLayoutTree(newPage, false);
-                    if (needsLayout) {
-                        newPage.PerformLayout();
-                        laidOutWidths[toIdx] = ClientSize.Width;
+                try {
+                    if (oldPage != null) ResumeLayoutTree(oldPage, false);
+                    if (newPage != null) {
+                        ResumeLayoutTree(newPage, false);
+                        if (needsLayout) {
+                            newPage.PerformLayout();
+                            laidOutWidths[toIdx] = ClientSize.Width;
+                        }
                     }
+                } finally {
+                    switching = false;
+                    SendMessage(Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                    InvalidateControlTree(Handle);
                 }
-                SendMessage(Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
-                PaintControlNow(Handle);
-                switching = false;
             }
+        }
+        protected override CreateParams CreateParams
+        {
+            get { var cp = base.CreateParams; cp.ExStyle |= 0x02000000; return cp; } // WS_EX_COMPOSITED: buffer native child windows together.
         }
         public BufferedTabs()
         {
             DoubleBuffered = true;
             SizeMode = TabSizeMode.Fixed;
-            ItemSize = new Size(124, 42);
+            ItemSize = new Size(124, 36);
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
         protected override void WndProc(ref Message m)
@@ -629,7 +634,7 @@ internal sealed class PrivateDesktopManager : Form
             BufferedTabPage btp = SelectedTab as BufferedTabPage;
             if (btp != null) btp.ReleaseBuildLayout();
             base.OnSelectedIndexChanged(e);
-            if (!switching && IsHandleCreated) PaintControlNow(Handle);
+            if (!switching && IsHandleCreated) InvalidateControlTree(Handle);
         }
         [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
         protected override void OnMouseMove(MouseEventArgs e)
@@ -652,7 +657,7 @@ internal sealed class PrivateDesktopManager : Form
             var g = e.Graphics;
             g.Clear(hc ? SystemColors.Control : Background);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            int barBottom = TabCount > 0 ? GetTabRect(0).Bottom : 42;
+            int barBottom = TabCount > 0 ? GetTabRect(0).Bottom : ItemSize.Height;
             if (!hc) {
                 using (var line = new Pen(CardBorder, 1f)) {
                     g.DrawLine(line, 0, barBottom - 1, Width, barBottom - 1);
@@ -708,7 +713,7 @@ internal sealed class PrivateDesktopManager : Form
         private bool buildSuspended = true;
         public void ReleaseBuildLayout()
         {
-            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(true); }
         }
         public BufferedTabPage(string title) : base(title)
         {
@@ -722,7 +727,7 @@ internal sealed class PrivateDesktopManager : Form
         private bool buildSuspended = true;
         public void ReleaseBuildLayout()
         {
-            if (buildSuspended) { buildSuspended = false; ResumeLayout(false); }
+            if (buildSuspended) { buildSuspended = false; ResumeLayout(true); }
         }
         public BufferedTable()
         {
@@ -733,13 +738,13 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
-        var page = new BufferedTabPage(title) { BackColor = Background, UseVisualStyleBackColor = false, Padding = new Padding(18, 14, 18, 14), AutoScroll = true };
+        var page = new BufferedTabPage(title) { BackColor = Background, UseVisualStyleBackColor = false, Padding = new Padding(18, 10, 18, 10), AutoScroll = true };
         var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
     private static void Add(TableLayoutPanel table, Control control)
     {
-        int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize)); control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize)); control.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         table.Controls.Add(control, 0, i);
     }
     private sealed class InputFrame : Panel
@@ -808,7 +813,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
-        box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 16, 6);
+        box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 0, 6);
     }
     private static Control LimitField(string text, NumericUpDown box)
     {
@@ -887,7 +892,7 @@ internal sealed class PrivateDesktopManager : Form
         HandleCreated += delegate { ApplyModernChrome(); };
         if (IsHandleCreated) ApplyModernChrome();
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 78, ColumnCount = 3, RowCount = 2, Padding = new Padding(22, 14, 22, 8), BackColor = Background };
+        var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3, RowCount = 2, Padding = new Padding(22, 8, 22, 6), BackColor = Background };
         header.SuspendLayout();
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -919,13 +924,14 @@ internal sealed class PrivateDesktopManager : Form
         header.Controls.Add(versionPill, 2, 0); header.SetRowSpan(versionPill, 2);
 
         noticeBar.Dock = DockStyle.Bottom; noticeBar.AutoSize = true; noticeBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        noticeBar.MinimumSize = new Size(0, 42); noticeBar.Padding = new Padding(22, 10, 22, 11); noticeBar.BackColor = Surface;
+        noticeBar.Visible = false; noticeBar.Padding = new Padding(22, 7, 22, 7); noticeBar.BackColor = Surface;
         noticeBar.Paint += delegate(object sender, PaintEventArgs pe) {
             if (SystemInformation.HighContrast) return;
             using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
         };
-        notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Fill; notice.MaximumSize = new Size(740, 0);
+        notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Top; notice.MaximumSize = new Size(740, 0);
         noticeBar.Controls.Add(notice);
+        notice.TextChanged += delegate { noticeBar.Visible = !string.IsNullOrWhiteSpace(notice.Text); };
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
 
         var connection = Page(tabs, "Connection");
@@ -1005,7 +1011,7 @@ internal sealed class PrivateDesktopManager : Form
         Add(profileCard, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
         Add(connection, profileCard);
 
-        var updatesCard = CardOf("Updates & diagnostics");
+        var updatesCard = CardOf("Updates");
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
         updateLabel.BackColor = Color.Transparent;
@@ -1016,7 +1022,7 @@ internal sealed class PrivateDesktopManager : Form
         checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
-        Add(updatesCard, Row(checkUpdates, rollbackUpdate, viewLog, exportReportBtn));
+        Add(updatesCard, Row(checkUpdates, rollbackUpdate));
         Add(connection, updatesCard);
 
         var general = Page(tabs, "Settings");
@@ -1088,13 +1094,13 @@ internal sealed class PrivateDesktopManager : Form
         var limitsCard = CardOf("Resource limits");
         Limit(minutes, 1, 30000); Limit(sessions, 1, 64); Limit(output, 16, 65536); Limit(edit, 1, 64);
         var limitsGrid = new TableLayoutPanel { ColumnCount = 4, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 2) };
-        for (int i = 0; i < 4; i++) limitsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+        for (int i = 0; i < 4; i++) limitsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         limitsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         limitsGrid.Controls.Add(LimitField("Session minutes", minutes), 0, 0);
         limitsGrid.Controls.Add(LimitField("Terminal sessions", sessions), 1, 0);
         limitsGrid.Controls.Add(LimitField("Output KiB", output), 2, 0);
         limitsGrid.Controls.Add(LimitField("Edit MiB", edit), 3, 0);
-        Add(limitsCard, limitsGrid);
+        Add(limitsCard, limitsGrid); limitsGrid.Anchor = AnchorStyles.Top | AnchorStyles.Left;
         Add(advanced, limitsCard);
 
         var foldersCard = CardOf("Additional folders");
@@ -1119,6 +1125,10 @@ internal sealed class PrivateDesktopManager : Form
         Add(advanced, LabelOf("Changes apply on the next connection.", false, wrappingLabels));
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
+
+        var diagnosticsCard = CardOf("Diagnostics");
+        Add(diagnosticsCard, Row(viewLog, exportReportBtn));
+        Add(advanced, diagnosticsCard);
 
         var peers = Page(tabs, "Devices");
         var addPeerCard = CardOf("Add another PC");

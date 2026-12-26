@@ -38,7 +38,7 @@ test("local stop terminates supervised child without reconnecting",async()=>{
   });
   assert.equal(ok,true);
   assert.equal(launches,1);
-  assert.ok(child?.exitCode!==null || child?.signalCode!==null);
+  assert.ok(child && (child.exitCode!==null || child.signalCode!==null));
 });
 test("an exited tunnel cancels its pending probe before a retry",{timeout:8000},async()=>{
   const events:string[]=[];
