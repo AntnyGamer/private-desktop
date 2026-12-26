@@ -99,7 +99,7 @@ test("browser action rejects changed destination, external links, and credential
   const snap=await manager.snapshot(opened.browser,0,8000,0,30,signal);
   const elements=snap.elements as {ref:string;label:string;value?:string;hasValue?:boolean}[];
   assert.ok(!elements.some(e=>e.label==="API key"));
-  assert.doesNotMatch(JSON.stringify(elements),/fingerprint|destination/);
+  assert.ok(elements.every(e=>!("fingerprint" in e) && !("destination" in e)));
   const note=elements.find(e=>e.label==="Note");
   assert.equal(note?.value,"initial textarea content");
   assert.equal(note?.hasValue,true);

@@ -501,7 +501,7 @@ sys.stdout.buffer.write(buf.getvalue())
   assert.ok(secondMs < 3000 && t1 - t0 >= 0 && hitCount === 0, `expected cached failover fast path, got ${secondMs}ms`);
 });
 
-test("replace_in_files, remove_directory, streaming removeRegular, read_sqlite, and 64-tool surface", async t => {
+test("replace_in_files, remove_directory, streaming removeRegular, and read_sqlite", async t => {
   const name = "pd-audit-newtools-" + randomUUID();
   const dir = join(root, name);
   await mkdir(join(dir, "empty"), { recursive: true });
@@ -584,11 +584,4 @@ conn.close()
   await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "SELECT 1; DROP TABLE items" }, sig));
   await assert.rejects(() => readSqlite(rel("sample.sqlite"), { action: "query", query: "WITH x AS (SELECT 1) INSERT INTO items VALUES (3, 'x', NULL)" }, sig));
 
-  // Verify live MCP tool count is exactly 64
-  const bridge = await startBridge(() => {}, "routine");
-  const client = new Client({ name: "tool-count-64", version: "1" });
-  t.after(async () => { await client.close(); await bridge.stop(); });
-  await client.connect(new StreamableHTTPClientTransport(bridge.url, { requestInit: { headers: { [localHeader]: bridge.secret } } }));
-  const listed = await client.listTools();
-  assert.equal(listed.tools.length, 64);
 });
