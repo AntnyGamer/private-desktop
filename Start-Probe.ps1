@@ -82,15 +82,7 @@ if ($Desktop) {
     $info.ArgumentList.Add([string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks))
 } else {
     . (Join-Path $PSScriptRoot 'scripts\lib\Common.ps1')
-    $nodeVer = Get-PinnedScriptVersion (Join-Path $PSScriptRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
-    $preferredNode = if ($nodeVer) { Join-Path $PSScriptRoot ".runtime\node-v$nodeVer\node.exe" } else { '' }
-    $info.FileName = if ($preferredNode -and (Test-Path -LiteralPath $preferredNode -PathType Leaf)) { $preferredNode } else {
-        Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '.runtime') -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName 'node.exe' } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-            Select-Object -First 1
-    }
+    $info.FileName = Resolve-RuntimeNodeExe $PSScriptRoot
     if (-not $info.FileName) { throw 'Private Node.js runtime unavailable. Run Setup-Private-Desktop.cmd to repair.' }
     $info.ArgumentList.Add('src/start.ts')
     $info.ArgumentList.Add('--tunnel')

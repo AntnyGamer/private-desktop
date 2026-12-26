@@ -112,11 +112,24 @@ function Remove-StaleRuntimeArtifacts([string]$installRoot, [int]$olderThanMinut
         } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-function Get-PinnedScriptVersion([string]$scriptPath, [string]$fallback) {
-    if ([IO.File]::Exists($scriptPath) -and ([IO.File]::ReadAllText($scriptPath) -match "\`$version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
+function Get-PinnedScriptVersion([string]$scriptPath, [string]$fallback, [string]$variableName = 'version') {
+    $escaped = [regex]::Escape($variableName)
+    if ([IO.File]::Exists($scriptPath) -and ([IO.File]::ReadAllText($scriptPath) -match "\`$$escaped\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
         return $Matches[1]
     }
     return $fallback
+}
+function Resolve-RuntimeNodeExe([string]$installRoot, [switch]$PinnedOnly) {
+    $pinnedVer = Get-PinnedScriptVersion (Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
+    $preferred = if ($pinnedVer) { Join-Path $installRoot ".runtime\node-v$pinnedVer\node.exe" } else { '' }
+    if ($PinnedOnly) { return $preferred }
+    if ($preferred -and (Test-Path -LiteralPath $preferred -PathType Leaf)) { return $preferred }
+    $runtimeDir = Join-Path $installRoot '.runtime'
+    return Get-ChildItem -LiteralPath $runtimeDir -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'node.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
 }
 function Remove-SupersededRuntimeDirs([string]$installRoot) {
     $runtime = Join-Path $installRoot '.runtime'

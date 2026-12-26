@@ -129,10 +129,9 @@ try {
 
         Remove-StaleSetupArtifacts
         & (Join-Path $installRoot 'scripts/Install-Private-Desktop-Node.ps1') -Repair:$Repair
-        $nodeVer = Get-PinnedScriptVersion (Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
-        if (-not $nodeVer) { throw 'Could not determine pinned Node.js version from Install-Private-Desktop-Node.ps1.' }
-        $node = Join-Path $installRoot ".runtime\node-v$nodeVer\node.exe"
-        $npm = Join-Path $installRoot ".runtime\node-v$nodeVer\node_modules\npm\bin\npm-cli.js"
+        $node = Resolve-RuntimeNodeExe $installRoot -PinnedOnly
+        if (-not $node) { throw 'Could not determine pinned Node.js version from Install-Private-Desktop-Node.ps1.' }
+        $npm = Join-Path (Split-Path -Parent $node) 'node_modules\npm\bin\npm-cli.js'
         $pwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
         foreach ($path in @($node,$npm,$pwsh,(Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'))) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required executable missing: $path" }

@@ -7,15 +7,7 @@ Push-Location -LiteralPath $installRoot
 try{
     $package=Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
     Write-Host "Private Desktop source version: $($package.version)"
-    $pinnedNodeVer = Get-PinnedScriptVersion (Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
-    $preferredNode = if ($pinnedNodeVer) { Join-Path $installRoot ".runtime\node-v$pinnedNodeVer\node.exe" } else { '' }
-    $node = if ($preferredNode -and (Test-Path -LiteralPath $preferredNode -PathType Leaf)) { $preferredNode } else {
-        Get-ChildItem -LiteralPath (Join-Path $installRoot '.runtime') -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName 'node.exe' } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-            Select-Object -First 1
-    }
+    $node = Resolve-RuntimeNodeExe $installRoot
     if(-not $node){throw 'Node.js runtime unavailable.'}
     $npmCli=Join-Path (Split-Path -Parent $node) 'node_modules\npm\bin\npm-cli.js'
     & $node --version
