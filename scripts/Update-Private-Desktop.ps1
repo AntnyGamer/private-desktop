@@ -408,10 +408,8 @@ function Invoke-ConditionalBuildAndDeps {
     # Only reinstall unchanged runtimes/deps when their pinned version or lockfile changed.
     $nodeInstaller = Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1'
     & $nodeInstaller
-    $nodeVer = '26.15.1'
-    if ([IO.File]::Exists($nodeInstaller) -and ([IO.File]::ReadAllText($nodeInstaller) -match "\`$version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
-        $nodeVer = $Matches[1]
-    }
+    $nodeVer = Get-PinnedScriptVersion $nodeInstaller ''
+    if (-not $nodeVer) { throw 'Could not determine pinned Node.js version from Install-Private-Desktop-Node.ps1.' }
     $node = Join-Path $installRoot ".runtime\node-v$nodeVer\node.exe"
     $npm = Join-Path $installRoot ".runtime\node-v$nodeVer\node_modules\npm\bin\npm-cli.js"
     Push-Location -LiteralPath $installRoot
@@ -428,9 +426,10 @@ function Invoke-ConditionalBuildAndDeps {
         $venv = Join-Path $installRoot '.runtime\formats-env\Scripts\python.exe'
         if ([IO.File]::Exists($venv)) {
             $setupScript = Join-Path $installRoot 'scripts\Setup-Private-Desktop.ps1'
-            $pipVersion = '26.3.1'
-            if ([IO.File]::Exists($setupScript) -and ([IO.File]::ReadAllText($setupScript) -match "\`$pipVersion\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
-                $pipVersion = $Matches[1]
+            $pipVersion = if ([IO.File]::Exists($setupScript) -and ([IO.File]::ReadAllText($setupScript) -match "\`$pipVersion\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
+                $Matches[1]
+            } else {
+                throw 'Could not determine pinned pip version from Setup-Private-Desktop.ps1.'
             }
             Sync-FormatsDependencies $installRoot $venv $pipVersion
         }

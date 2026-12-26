@@ -7,8 +7,9 @@ Push-Location -LiteralPath $installRoot
 try{
     $package=Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
     Write-Host "Private Desktop source version: $($package.version)"
-    $preferredNode=Join-Path $installRoot '.runtime\node-v26.15.1\node.exe'
-    $node=if(Test-Path -LiteralPath $preferredNode -PathType Leaf){$preferredNode}else{
+    $pinnedNodeVer = Get-PinnedScriptVersion (Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
+    $preferredNode = if ($pinnedNodeVer) { Join-Path $installRoot ".runtime\node-v$pinnedNodeVer\node.exe" } else { '' }
+    $node = if ($preferredNode -and (Test-Path -LiteralPath $preferredNode -PathType Leaf)) { $preferredNode } else {
         Get-ChildItem -LiteralPath (Join-Path $installRoot '.runtime') -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
             Sort-Object Name -Descending |
             ForEach-Object { Join-Path $_.FullName 'node.exe' } |

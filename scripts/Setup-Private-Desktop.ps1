@@ -129,8 +129,10 @@ try {
 
         Remove-StaleSetupArtifacts
         & (Join-Path $installRoot 'scripts/Install-Private-Desktop-Node.ps1') -Repair:$Repair
-        $node = Join-Path $installRoot '.runtime\node-v26.15.1\node.exe'
-        $npm = Join-Path $installRoot '.runtime\node-v26.15.1\node_modules\npm\bin\npm-cli.js'
+        $nodeVer = Get-PinnedScriptVersion (Join-Path $installRoot 'scripts\Install-Private-Desktop-Node.ps1') ''
+        if (-not $nodeVer) { throw 'Could not determine pinned Node.js version from Install-Private-Desktop-Node.ps1.' }
+        $node = Join-Path $installRoot ".runtime\node-v$nodeVer\node.exe"
+        $npm = Join-Path $installRoot ".runtime\node-v$nodeVer\node_modules\npm\bin\npm-cli.js"
         $pwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
         foreach ($path in @($node,$npm,$pwsh,(Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'))) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required executable missing: $path" }
@@ -214,14 +216,14 @@ try {
                 $winget = Get-Command 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue
                 if (-not $OfferPythonInstall -or $offeredPython -or -not $winget) { break }
                 $offeredPython = $true
-                $choice = Read-Host 'Python 3.11+ x64 is required. Install Python 3.12 for this user using Windows Package Manager? [y/N]'
+                $choice = Read-Host 'Python 3.11+ x64 is required. Install Python 3.14 for this user using Windows Package Manager? [y/N]'
                 if ($choice -notmatch '^(y|yes)$') { break }
-                & $winget.Source install --id Python.Python.3.12 --exact --source winget --scope user --architecture x64
+                & $winget.Source install --id Python.Python.3.14 --exact --source winget --scope user --architecture x64
                 if ($LASTEXITCODE -ne 0) { throw 'Python installation did not complete. Install Python manually and rerun setup.' }
                 # Scan again, including standard install folders even if this shell has an old PATH.
             } while (-not $python)
             if (-not $python) {
-                $hint = if (Get-Command 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue) { ' You can install it with: winget install --id Python.Python.3.12 -e --source winget --scope user --architecture x64' } else { '' }
+                $hint = if (Get-Command 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue) { ' You can install it with: winget install --id Python.Python.3.14 -e --source winget --scope user --architecture x64' } else { '' }
                 throw "Install 64-bit Python 3.11 or newer with the Python launcher or add python.exe to PATH.$hint Then rerun setup."
             }
             if ((Test-Path -LiteralPath $venvDir) -and $Repair -and -not (Test-ReparsePath $venvDir)) {

@@ -12,14 +12,17 @@ try {
     $null = New-Item -Type Directory -Path "$dir\Workspace" -Force
     Copy-Item "$base\docs\examples\settings.example.json" "$dir\settings.json"
     Copy-Item "$base\package.json" "$dir\package.json"
-    $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v26.15.1" -Force
-    $nodeSrc = Join-Path $base '.runtime\node-v26.15.1\node.exe'
+    . (Join-Path $base 'scripts\lib\Common.ps1')
+    $nodeVer = Get-PinnedScriptVersion (Join-Path $base 'scripts\Install-Private-Desktop-Node.ps1') ''
+    if (-not $nodeVer) { throw 'Could not determine pinned Node.js version.' }
+    $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v$nodeVer" -Force
+    $nodeSrc = Join-Path $base ".runtime\node-v$nodeVer\node.exe"
     if (-not (Test-Path -LiteralPath $nodeSrc -PathType Leaf)) {
         $sysNode = Get-Command node -ErrorAction SilentlyContinue
         if (-not $sysNode) { throw 'Node.js runtime unavailable for manager tests.' }
         $nodeSrc = $sysNode.Source
     }
-    Copy-Item $nodeSrc "$dir\.runtime\node-v26.15.1\node.exe"
+    Copy-Item $nodeSrc "$dir\.runtime\node-v$nodeVer\node.exe"
     $fixture = @'
 function Read-Task([string]$name) {
     if ($root -cne $env:PRIVATE_MANAGER_FIXTURE) { throw 'Not the test installation.' }
