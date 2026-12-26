@@ -1,8 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("tool diagnostics correlate success and failure without recording request contents",async t=>{
   const events:string[]=[];

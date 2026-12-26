@@ -1,5 +1,5 @@
 import pkg from "../package.json" with { type: "json" };
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Audit } from "./probe.ts";
 import { policy, redact, Refusal, ApprovalFailure, reject, root, authorizedFolders, closeGuardPool, runWithUnrestricted } from "./local.ts";
@@ -155,7 +155,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       m.registerTool(name,{...presentation,description,inputSchema:schema,
         ...(name==="get_tool_result"?{_meta:{...presentation._meta,...reviewUI}}:{}),
         annotations:{readOnlyHint:read,destructiveHint:!read,idempotentHint:read,openWorldHint:external}},
-        async (args:any,extra:any)=>{
+        async (args:any,ctx:ServerContext)=>{
           const began=performance.now();
           const elapsed=()=>Math.round(performance.now()-began);
           const entry:CallEntry={id:randomUUID(),tool:name,time:new Date().toISOString(),status:"requested",stage:"request",operationMayHaveRun:false};
@@ -444,7 +444,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 note:entry.operationMayHaveRun?"Check the current state before retrying. The operation may already have run; an output denial does not undo it.":"No operation was started by this request."},true);
             }
           };
-          return runWithUnrestricted(fullAccess,()=>run(extra.signal));
+          return runWithUnrestricted(fullAccess,()=>run(ctx.mcpReq.signal));
         });
     }
     async function modify(signal:AbortSignal,operation:()=>Promise<unknown>) {

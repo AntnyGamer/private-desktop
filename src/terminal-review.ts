@@ -1,6 +1,6 @@
 import {randomBytes,timingSafeEqual} from "node:crypto";
 import {readFileSync} from "node:fs";
-import type {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
+import type {McpServer} from "@modelcontextprotocol/server";
 import {z} from "zod";
 import {reject} from "./local.ts";
 
@@ -1056,11 +1056,11 @@ export class Reviews {
       annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false},
       _meta:{ui:{visibility:["app"]},"openai/visibility":"private","openai/widgetAccessible":true,
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}
-    },async({id,proof,choice},extra)=>{
+    },async({id,proof,choice},ctx)=>{
       const review=this.current(id);
       if(!review||!timingSafeEqual(Buffer.from(review.proof),Buffer.from(proof)))
         return {...receipt(id),isError:true};
-      extra.signal.throwIfAborted();
+      ctx.mcpReq.signal.throwIfAborted();
       // Once consumed, an interrupted response cannot roll back consent or replay the job.
       await this.settle(id,choice);
       return render(id);

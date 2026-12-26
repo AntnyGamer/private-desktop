@@ -6,8 +6,8 @@ import {randomUUID} from "node:crypto";
 import {root} from "../src/local.ts";
 import {formatOp,ImageResult} from "../src/extras.ts";
 import {desktop} from "../src/desktop.ts";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
+import {Client} from "@modelcontextprotocol/client";
 
 test("PDF Markdown creation, page edits, metadata, and atomic hash checks",async t=>{
   const folder="pdf-pages-"+randomUUID(),path=folder+"/sample.pdf";

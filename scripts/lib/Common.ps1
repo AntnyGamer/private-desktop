@@ -427,22 +427,6 @@ function Optimize-NodeModules([string]$installRoot, [switch]$OmitTypes) {
         }
     }
 
-    $ajvDir = Join-Path $nodeModules 'ajv'
-    $ajvPkg = Read-PackageJsonSafe $ajvDir
-    if ($ajvPkg -and ([string]$ajvPkg['main']).StartsWith('dist/') -and [IO.File]::Exists((Join-Path $ajvDir 'dist\ajv.js')) -and
-        (Test-Path -LiteralPath (Join-Path $ajvDir 'dist\refs') -PathType Container) -and -not (Test-PackageJsonReferencesPrefix $ajvPkg 'lib/')) {
-        $ajvLib = Join-Path $ajvDir 'lib'
-        if ((Test-Path -LiteralPath $ajvLib -PathType Container) -and -not (Test-ReparsePath $ajvLib)) {
-            $libJsons = @(Get-ChildItem -LiteralPath $ajvLib -Recurse -File -Filter '*.json' -ErrorAction SilentlyContinue)
-            $allCopied = $true
-            foreach ($jf in $libJsons) {
-                $rel = $jf.FullName.Substring($ajvLib.Length).TrimStart('\')
-                if (-not [IO.File]::Exists((Join-Path (Join-Path $ajvDir 'dist') $rel))) { $allCopied = $false; break }
-            }
-            if ($allCopied) { Remove-Item -LiteralPath $ajvLib -Recurse -Force -ErrorAction SilentlyContinue }
-        }
-    }
-
     # Metadata-driven pruning across all installed packages (reassessed automatically on updates).
     $pkgDirs = [Collections.Generic.List[string]]::new()
     Get-ChildItem -LiteralPath $nodeModules -Directory -ErrorAction SilentlyContinue | ForEach-Object {

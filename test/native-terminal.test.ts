@@ -2,8 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {Sessions} from "../src/sessions.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("native ConPTY launches an actual interactive PowerShell and accepts input",async t=>{
   const s=new Sessions();t.after(()=>s.close());

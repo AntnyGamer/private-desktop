@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import type {Client} from "@modelcontextprotocol/client";
 
 export async function showReview(client:Client,queued:any){
   assert.equal(queued.structuredContent.status,"review_required");

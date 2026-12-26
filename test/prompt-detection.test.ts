@@ -3,8 +3,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {Sessions,detectPrompt} from "../src/sessions.ts";
 import {desktop} from "../src/desktop.ts";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
+import {Client} from "@modelcontextprotocol/client";
 
 test("prompt recognition handles ANSI sequences, REPLs, shell and confirmation prompts",()=>{
   for(const [text,kind] of [

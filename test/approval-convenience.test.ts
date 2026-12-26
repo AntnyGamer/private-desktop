@@ -10,11 +10,11 @@ import {once} from "node:events";
 import {tmpdir} from "node:os";
 import {root,policy} from "../src/local.ts";
 import {publicUrl} from "../src/url.ts";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
 import {BrowserSessions} from "../src/browser.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("output approvals are reused only for the matching consent scope",()=>{
   const base={name:"read_process_output",trusted:false,external:true,reviewOutput:true,combined:false,sharedSession:false,outputGrant:false,publicFetchCombined:false,image:false,screenshotGrant:false};

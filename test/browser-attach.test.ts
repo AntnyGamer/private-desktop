@@ -6,8 +6,8 @@ import {join} from "node:path";
 import {chromium} from "playwright-core";
 import {BrowserSessions,installedEdgeExecutable} from "../src/browser.ts";
 import {desktop} from "../src/desktop.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
+import {Client} from "@modelcontextprotocol/client";
+import {InMemoryTransport} from "@modelcontextprotocol/client";
 import {reviewedCall} from "./review-client.ts";
 
 test("existing browser attachment preserves the original browser and selects only the approved tab",{timeout:45000},async t=>{

@@ -6,8 +6,8 @@ import {randomUUID} from "node:crypto";
 import {root,file,policy} from "../src/local.ts";
 import {scanMatches,type ScanStats} from "../src/files.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 test("batched native searches preserve individual file lines, columns, context, anchors and limits",async t=>{
   const folder="batch-regex-"+randomUUID(),dir=join(root,folder);

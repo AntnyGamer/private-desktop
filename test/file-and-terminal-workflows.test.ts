@@ -5,8 +5,8 @@ import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 import {root} from "../src/local.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 import {Sessions} from "../src/sessions.ts";
 
 test("line reads, atomic multi-edit, and filtered persistent search",async t=>{

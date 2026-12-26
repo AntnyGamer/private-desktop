@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { readFile, writeFile, rename, rm, rmdir, stat, symlink, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { request } from "node:http";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { startBridge, localHeader } from "../src/bridge.ts";
 
 async function fixture(t: TestContext) {
@@ -111,7 +111,7 @@ test("wrong challenges, unexpected paths, shell requests and local file tamperin
     assert.equal((await client.callTool({ name: "write_probe", arguments: args })).isError, true);
   }
   assert.ok(!app.events.some(e => e.endsWith(".written")));
-  assert.equal((await client.callTool({ name: "start_process", arguments: {} })).isError, true);
+  await assert.rejects(() => client.callTool({ name: "start_process", arguments: {} }), { code: -32602 });
   const file = join(app.directory, "chat.json");
   const unexpected = "INJECTED_TEXT_MUST_STAY_LOCAL";
   await writeFile(file, unexpected);

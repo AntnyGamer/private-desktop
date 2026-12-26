@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdtemp, open, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 const surface = z.enum(["chat", "work"]).describe("Use chat for ordinary ChatGPT, work for ChatGPT Work.");
@@ -134,17 +134,17 @@ export async function createProbe(audit: Audit) {
         challenge: z.string().regex(/^[a-f0-9]{32}$/).describe("Exact 32-character challenge from read_probe for this surface.")
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true }
-    }, async ({ surface: name, challenge }, extra) => {
+    }, async ({ surface: name, challenge }, ctx) => {
       const slot = files.get(name)!;
       return slot.serialize(async () => {
-        if (closed || extra.signal.aborted) return unavailable();
+        if (closed || ctx.mcpReq.signal.aborted) return unavailable();
         const current = await slot.read();
         if (challenge !== current.challenge) {
           audit(name + ".challenge_denied");
           return response({ error: "Challenge mismatch. Read the current test file first." }, true);
         }
         if (!current.receipt) {
-          if (closed || extra.signal.aborted) return unavailable();
+          if (closed || ctx.mcpReq.signal.aborted) return unavailable();
           await slot.store(nonce());
           audit(name + ".written");
         } else {

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {BrowserSessions} from "../src/browser.ts";
 import {needsReview} from "../src/desktop.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 import {ImageResult} from "../src/extras.ts";
 
 test("isolated Edge browser operates on a disposable fixture without accessing an existing profile",async t=>{

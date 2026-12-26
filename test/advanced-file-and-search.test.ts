@@ -11,8 +11,8 @@ import {readLines,copyRegular,digest,scanMatches,change,browse} from "../src/fil
 import {Sessions} from "../src/sessions.ts";
 import {supervise} from "../src/supervisor.ts";
 import {startBridge,localHeader} from "../src/bridge.ts";
-import {Client} from "@modelcontextprotocol/sdk/client/index.js";
-import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {Client} from "@modelcontextprotocol/client";
+import {StreamableHTTPClientTransport} from "@modelcontextprotocol/client";
 
 async function fixture(t:import("node:test").TestContext){
   const folder="parity-v13-"+randomUUID(),dir=join(root,folder);

@@ -20,8 +20,8 @@ import { startBridge, localHeader } from "../src/bridge.ts";
 import { BrowserSessions } from "../src/browser.ts";
 import { exchangeDirectPeer, generatePeerIdentity, sha256Base64Url, startDirectPeerServer } from "../src/peer-direct.ts";
 import { localCommandPreview, activityRequest } from "../src/presentation.ts";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { setTimeout as pause } from "node:timers/promises";
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
