@@ -10,7 +10,7 @@ import {homedir} from "node:os";
 import {env,reject,Refusal,redact} from "./local.ts";
 import {ImageResult,downscaleImage} from "./extras.ts";
 
-// Defer loading playwright-core (~220 ms) until a browser tool is actually used.
+// Defer loading playwright-core until a browser tool is actually used.
 let playwrightModule:typeof import("playwright-core")|undefined;
 async function loadPlaywright(){
   return (playwrightModule??=await import("playwright-core"));
@@ -302,7 +302,6 @@ function describe(el:HTMLElement|SVGElement,unrestricted=false):Descriptor{
     }
   }
 
-  // Extract concise surrounding section/row/form/dialog context without reading deep subtrees.
   let context="";
   const containerSelector='tr,[role="row"],fieldset,form,dialog,[role="dialog"],section,article,[role="region"],[role="tabpanel"],[role="listitem"],li';
   let cur:Element|null=el.parentElement;
@@ -1562,7 +1561,6 @@ export class BrowserSessions{
       }finally{e.mutation=false;}
       return {action:"hover",label:cleanVal(current.label),status:"succeeded",performed:true,operationMayHaveRun:true,url:this.shownUrl(e.page.url())};
     }
-    // click
     const prevUrl=e.page.url(),prevGen=e.generation;
     e.mutation=true;onMutate?.();
     try{

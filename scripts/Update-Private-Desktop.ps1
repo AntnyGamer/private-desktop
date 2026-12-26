@@ -283,7 +283,6 @@ function Invoke-StageUpdate([string]$archiveOverride, $info) {
             stagedUtc = [DateTime]::UtcNow.ToString('o')
         }
         Write-AtomicFile $stagedManifestPath ($manifest | ConvertTo-Json -Depth 6)
-        # Clean older abandoned update stages after writing the new manifest.
         Get-ChildItem -LiteralPath $runtime -Directory -Filter 'update-stage-*' -ErrorAction SilentlyContinue | Where-Object {
             $_.FullName -ine $stage -and -not (Test-ReparsePath $_.FullName)
         } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -368,7 +367,6 @@ function Sync-ManagedTree([string]$fromRoot, [string]$toRoot) {
             [void]$expectedRel.Add($rel)
             Copy-WithRetry $_.FullName (Join-Path $dstDir $rel)
         }
-        # Remove obsolete managed files no longer present in the target tree.
         Get-ChildItem -LiteralPath $dstDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
             if (Test-ReparsePath $_.FullName) { return }
             $rel = $_.FullName.Substring($dstDir.Length).TrimStart('\')

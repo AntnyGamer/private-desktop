@@ -176,7 +176,6 @@ export function verifyIdentity(raw: unknown): PeerIdentity {
   return parsed;
 }
 
-// --- Network interface detection ---
 function classifyIpv4(ip: string): number {
   const parts = ip.split(".").map(Number);
   if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return 99;
@@ -258,7 +257,6 @@ export function splitEndpoint(endpoint: string): { host: string; port: number } 
   return { host, port };
 }
 
-// --- Pairing code encode / decode ---
 const pairingCodeSchema = z.strictObject({
   v: z.literal(1),
   h: z.array(z.string().trim().min(1).max(128).refine(h => {
@@ -557,7 +555,6 @@ export async function exchangeDirectPeer(
   throw lastError ?? new DirectPeerError("unreachable", "Could not reach " + peer.name + ".", false);
 }
 
-// --- Direct peer HTTPS server (runs inside peer-host.ts) ---
 function isLoopback(addr: string | undefined): boolean {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
