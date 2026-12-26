@@ -155,32 +155,65 @@ function Get-NodeDepsState([string]$markerPath, [string]$lockHash) {
 }
 function Sync-NodeDependencies([string]$installRoot, [string]$nodeExe, [string]$npmCli, [bool]$includeDev, [switch]$Repair) {
     $lockPath = Join-Path $installRoot 'package-lock.json'
-    $marker = Join-Path $installRoot 'node_modules\.private-desktop-lock'
+    $nodeModules = Join-Path $installRoot 'node_modules'
+    $marker = Join-Path $nodeModules '.private-desktop-lock'
     $lockHash = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash
     $state = Get-NodeDepsState $marker $lockHash
     $modeFlag = if ($includeDev) { '--include=dev' } else { '--omit=dev' }
     $markerValue = "$lockHash|dev=$(if ($includeDev) { '1' } else { '0' })"
+    $hasRuntimeTypes = [IO.File]::Exists((Join-Path $nodeModules 'playwright-core\types\types.d.ts')) -and
+        [IO.File]::Exists((Join-Path $nodeModules 'zod\index.d.cts'))
 
-    if (-not $Repair -and $state.HashMatches -and ($state.RecordedDev -is [bool]) -and ($state.RecordedDev -eq $includeDev)) {
+    if (-not $Repair -and $state.HashMatches -and (
+        (($state.RecordedDev -is [bool]) -and ($state.RecordedDev -eq $includeDev)) -or
+        ($includeDev -and $state.RecordedDev -eq 'legacy')
+    )) {
         & $nodeExe $npmCli ls --depth=0 --offline $modeFlag *> $null
-        if ($LASTEXITCODE -eq 0) {
+        if ($LASTEXITCODE -eq 0 -and (-not $includeDev -or $hasRuntimeTypes)) {
             Optimize-NodeModules $installRoot -OmitTypes:(-not $includeDev)
+            if ($state.RecordedDev -eq 'legacy') { [IO.File]::WriteAllText($marker, $markerValue) }
             Write-Host 'Reusing installed Node dependencies for this lockfile.'
             return
         }
     }
 
-    $pruned = $false
-    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ($state.RecordedDev -eq $true -or $state.RecordedDev -eq 'legacy') -and (Test-Path -LiteralPath (Join-Path $installRoot 'node_modules') -PathType Container)) {
+    $synced = $false
+    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ($state.RecordedDev -eq $true -or $state.RecordedDev -eq 'legacy') -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
         Write-Host 'Pruning TypeScript dev dependencies from runtime installation...'
         & $nodeExe $npmCli prune --omit=dev --offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -eq 0) {
             & $nodeExe $npmCli ls --depth=0 --offline --omit=dev *> $null
-            $pruned = $LASTEXITCODE -eq 0
+            $synced = $LASTEXITCODE -eq 0
+        }
+    } elseif (-not $Repair -and $includeDev -and $state.HashMatches -and $hasRuntimeTypes -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+        & $nodeExe $npmCli ls --depth=0 --offline --omit=dev *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $rootPkg = Read-PackageJsonSafe $installRoot
+            $lockJson = try { [IO.File]::ReadAllText($lockPath) | ConvertFrom-Json -AsHashtable } catch { $null }
+            $specs = [Collections.Generic.List[string]]::new()
+            if ($rootPkg -and $rootPkg.ContainsKey('devDependencies') -and $lockJson -and $lockJson.ContainsKey('packages')) {
+                foreach ($depName in $rootPkg['devDependencies'].Keys) {
+                    $lockEntry = $lockJson['packages']["node_modules/$depName"]
+                    $pinned = if ($lockEntry) { [string]$lockEntry['version'] } else { '' }
+                    if (-not $pinned) { $specs.Clear(); break }
+                    $installedPkg = Read-PackageJsonSafe (Join-Path $nodeModules ($depName.Replace('/', '\')))
+                    if (-not $installedPkg -or [string]$installedPkg['version'] -cne $pinned) {
+                        $specs.Add("$depName@$pinned")
+                    }
+                }
+            }
+            if ($specs.Count -gt 0) {
+                Write-Host "Installing missing/outdated dev dependencies ($($specs -join ', '))..."
+                & $nodeExe $npmCli install --no-save --prefer-offline --ignore-scripts --no-fund --no-audit @specs
+                if ($LASTEXITCODE -eq 0) {
+                    & $nodeExe $npmCli ls --depth=0 --offline --include=dev *> $null
+                    $synced = $LASTEXITCODE -eq 0
+                }
+            }
         }
     }
 
-    if (-not $pruned) {
+    if (-not $synced) {
         Write-Host "Installing Node dependencies ($modeFlag)..."
         & $nodeExe $npmCli ci $modeFlag --prefer-offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Check network access and close running tools, then rerun setup.' }
