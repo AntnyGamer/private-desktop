@@ -208,7 +208,7 @@ export async function formatInfo(path:string,signal:AbortSignal){
 }
 async function searchOfficeBytes(name:string,data:Buffer,ext:string,queries:string[],options:{caseSensitive?:boolean;regex?:boolean},signal:AbortSignal){
   const fmt=ext.startsWith(".")?ext.slice(1).toLowerCase():ext.toLowerCase();
-  if(!["xlsx","xlsm","xls","docx"].includes(fmt))return [];
+  if(!["xlsx","xlsm","xls","docx","pdf"].includes(fmt))return [];
   const res=await runFormatWorker({format:fmt,op:"search",data:data.toString("base64"),queries,case_sensitive:!!options.caseSensitive,regex:!!options.regex,max_results:50},signal);
   const matches=Array.isArray(res?.matches)?res.matches:[];
   return matches.map((m:Record<string,unknown>)=>({path:name,...m,officeFormat:fmt}));

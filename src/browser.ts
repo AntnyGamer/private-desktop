@@ -173,16 +173,17 @@ export type {SnapshotFilters};
 export const browserWaitStates=["visible","hidden","enabled","disabled","checked","unchecked","expanded","collapsed","selected","unselected"] as const;
 type BrowserWait={text?:string;ref?:string;state:typeof browserWaitStates[number];wait_ms:number};
 export type BatchStep={action:BrowserStepKind;ref:string;label:string;value?:string;option?:string;key?:string;role?:string;context?:string;matchIndex?:number};
-export type ActionOptions={option?:string;key?:string;includeSnapshot?:boolean;snapshotQuery?:string;onDispatch?:()=>void};
+export type ActionOptions={option?:string;key?:string;role?:string;context?:string;matchIndex?:number;includeSnapshot?:boolean;snapshotQuery?:string;onDispatch?:()=>void};
 export type BatchOptions=ActionOptions&{stopOnError?:boolean};
 type StepResult=Record<string,unknown>&{status:"succeeded"|"failed"|"uncertain";operationMayHaveRun:boolean};
 const safeBrowserKeys=new Set(["Enter","Escape","Tab","Shift+Tab","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown","Backspace","Delete","Space"," "]);
 type Inspector=ReturnType<typeof inspectDocument>;
 type Target={descriptor:Descriptor;index:number;used?:boolean};
+type PendingDialog={type:string;message:string};
 type ConsoleDiagnostic={level:"error"|"warning";text:string};
 type NetworkDiagnostic={status:number;method:string;url:string;resourceType:string};
 type LastAttach={id:string;engine:NativeEngine;url:string;match:"address"|"origin";origin:string;shareScreenshots:boolean;maxExpires:number};
-type Entry={id:string;attached?:boolean;engine?:NativeEngine;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;maxExpires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;dismissedDialog?:string;snapshot?:string;snapshotUrl?:string;inspection?:JSHandle<Inspector>;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
+type Entry={id:string;attached?:boolean;engine?:NativeEngine;manualSignIn:boolean;shareScreenshots:boolean;generation:number;snapshotGeneration?:number;origin:string;allowed:Set<string>;proxy?:Awaited<ReturnType<typeof scopedProxy>>;browser:Browser;context:BrowserContext;page:Page;expires:number;maxExpires:number;timer:ReturnType<typeof setTimeout>;busy:boolean;mutation:boolean;dismissedDialog?:string;pendingDialog?:PendingDialog;snapshot?:string;snapshotUrl?:string;inspection?:JSHandle<Inspector>;targets:Map<string,Target>;consoleErrors:ConsoleDiagnostic[];networkErrors:NetworkDiagnostic[]};
 function isTransientNavError(error:unknown){
   const msg=error instanceof Error?error.message:String(error??"");
   return /Execution context was destroyed|Cannot find context with specified id|most likely because of a navigation|Frame was detached|Page navigated during inspection/i.test(msg);
@@ -371,10 +372,17 @@ export class BrowserSessions{
     e.timer.unref();
     return true;
   }
+  private async checkPendingDialog(e:Entry){
+    if(!e.pendingDialog)return;
+    const alive=await bounded(e.page.evaluate(()=>true),500);
+    if(alive===true){e.pendingDialog=undefined;return;}
+    throw new BrowserFailure("session","blocking_dialog","local_refusal",
+      "A blocking "+e.pendingDialog.type+" dialog is open in the attached browser tab. Handle it in the browser and retry.");
+  }
   list(){
     const e=this.entry;
     if(e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()){
-      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)}];
+      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots),...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{})}];
     }
     const saved=this.lastAttach;
     if(saved&&!this.opening&&!this.closing&&Date.now()<saved.maxExpires){
@@ -456,7 +464,7 @@ export class BrowserSessions{
     finally{signal.removeEventListener("abort",abort);e.busy=false;}
   }
   assertCanOpen(){
-    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use browser_list and browser_close before opening another.");
+    if(this.closing||this.opening||this.entry||this.closeTask)reject("A browser session is active, opening or closing. Use list_active and browser_close before opening another.");
   }
   validateOpen(url:string,additionalOrigins:string[],headless=false,manualSignIn=false){
     if(manualSignIn&&headless)reject("Manual sign-in requires a visible browser window.");
@@ -652,9 +660,15 @@ export class BrowserSessions{
       browser.on("disconnected",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("close",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
       page.on("crash",()=>{if(this.entry===e)void this.close(id,false).catch(()=>{});});
+      page.on("dialog",dialog=>{
+        const message=this.unrestricted?dialog.message():redact(dialog.message());
+        e.pendingDialog={type:dialog.type(),message:message.slice(0,200)};
+        recordConsoleDiagnostic(e,"warning","Blocking "+dialog.type()+" dialog is open in the attached tab.");
+      });
       page.on("framenavigated",frame=>{
         if(frame===page.mainFrame()){
           e.generation++;
+          e.pendingDialog=undefined;
           const frameOrigin=safeOrigin(frame.url());
           if(this.unrestricted){
             if(frameOrigin&&frameOrigin!=="null"){
@@ -710,6 +724,7 @@ export class BrowserSessions{
   }
   async navigate(id:string,url:string,signal:AbortSignal,history?:"back"|"forward"|"reload"){
     return this.use(id,signal,async(e,recovered)=>{
+      await this.checkPendingDialog(e);
       await this.clearTargets(e);
       let response:import("playwright-core").Response|null=null;
       if(history==="back")response=await e.page.goBack({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
@@ -783,6 +798,7 @@ export class BrowserSessions{
         text:includeText?(this.unrestricted?state.text:redact(state.text)):undefined as string|undefined,
         ...(includeText?{textOffset,totalCharacters:state.totalText,nextTextOffset:textOffset+state.text.length<state.totalText?textOffset+state.text.length:null}:{textOmitted:true}),
         elements,elementOffset,totalCandidates:state.totalCandidates,totalMatched:state.totalMatched,
+        ...(state.iframeCount?{iframeCount:state.iframeCount}:{}),
         nextElementOffset:elements.length<entries.length?elementOffset+elements.length:state.nextElementOffset,filtered:hasElementFilter,
         ...(hasElementFilter&&state.totalMatched===0?{note:"No visible non-sensitive elements matched the filters. Try broadening query/role/tag or omitting filters."}:{})
       };
@@ -794,6 +810,16 @@ export class BrowserSessions{
   async snapshot(id:string,textOffset:number,textLimit:number,elementOffset:number,elementLimit:number,signal:AbortSignal,includeDiagnostics=false,filters:SnapshotFilters={}){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      if(filters.diagnosticsOnly){
+        return {
+          browser:e.id,url:this.shownUrl(e.page.url()),
+          diagnostics:{console:e.consoleErrors.slice(-30),network:e.networkErrors.slice(-30)},
+          ...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{}),
+          ...(recovered?{recovered:true}:{}),
+          note:"Live element references were preserved. Console and network diagnostics are capped at the latest 30 entries each."
+        };
+      }
+      await this.checkPendingDialog(e);
       let lastError:unknown;
       for(let attempt=0;attempt<3;attempt++){
         signal.throwIfAborted();
@@ -823,6 +849,7 @@ export class BrowserSessions{
       reject("Use text with visible or hidden, or a current ref with a control state.");
     if(text&&!this.unrestricted&&redact(text)!==text)reject("Do not wait for credentials or secrets.");
     return this.use(id,signal,async e=>{
+      await this.checkPendingDialog(e);
       const started=performance.now(),deadline=started+wait_ms;
       const target=ref?e.targets.get(ref):undefined;
       if(ref&&!target)reject("Unknown or expired reference. Inspect the page again.");
@@ -907,9 +934,16 @@ export class BrowserSessions{
     if(e.busy)reject("Another operation is running in this browser session.");
     return e;
   }
-  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option?:string){
+  private assertStepMatch(target:Target,step:{role?:string;context?:string;matchIndex?:number}){
+    const d=target.descriptor;
+    const context=d.context&&!this.unrestricted?redact(d.context):d.context;
+    if(step.role!==undefined&&step.role!==d.role||step.context!==undefined&&step.context!==context||
+      step.matchIndex!==undefined&&step.matchIndex!==(d.matchIndex??0))reject("Step does not match the approved snapshot.");
+  }
+  validateAction(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,option?:string,step:{role?:string;context?:string;matchIndex?:number}={}){
     const e=this.assertLiveSessionForValidation(id);
-    this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,option);
+    const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,option);
+    this.assertStepMatch(target,step);
   }
   validateBatch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[]){
     this.prepareBatch(this.assertLiveSessionForValidation(id),snapshot,pageUrl,steps);
@@ -918,10 +952,7 @@ export class BrowserSessions{
     if(!steps.length||steps.length>20)reject("Provide between 1 and 20 browser actions.");
     return steps.map(step=>{
       const target=this.targetFor(e,snapshot,step.ref,pageUrl,step.label,step.action,step.value,step.option);
-      const d=target.descriptor;
-      const context=d.context&&!this.unrestricted?redact(d.context):d.context;
-      if(step.role!==undefined&&step.role!==d.role||step.context!==undefined&&step.context!==context||
-        step.matchIndex!==undefined&&step.matchIndex!==(d.matchIndex??0))reject("Step does not match the approved snapshot.");
+      this.assertStepMatch(target,step);
       return target;
     });
   }
@@ -1093,13 +1124,16 @@ export class BrowserSessions{
   }
   async action(id:string,snapshot:string,ref:string,pageUrl:string,label:string,kind:BrowserStepKind,value:string|undefined,signal:AbortSignal,options:ActionOptions={}){
     return this.use(id,signal,async e=>{
+      await this.checkPendingDialog(e);
       const target=this.targetFor(e,snapshot,ref,pageUrl,label,kind,value,options.option);
-      const result=await this.executeStep(e,target,{action:kind,label,value,option:options.option,ref},signal,options.onDispatch);
+      this.assertStepMatch(target,options);
+      const result=await this.executeStep(e,target,{action:kind,label,value,option:options.option,role:options.role,context:options.context,matchIndex:options.matchIndex,ref},signal,options.onDispatch);
       return this.finishActions(e,{browser:id,...result},options,signal);
     },false);
   }
   async batch(id:string,snapshot:string,pageUrl:string,steps:BatchStep[],signal:AbortSignal,options:BatchOptions={}){
     return this.use(id,signal,async e=>{
+      await this.checkPendingDialog(e);
       // Validate the entire approved sequence before consuming any reference.
       const targets=this.prepareBatch(e,snapshot,pageUrl,steps);
       const results:StepResult[]=[];
@@ -1132,6 +1166,7 @@ export class BrowserSessions{
   async scroll(id:string,dy:number,signal:AbortSignal){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      await this.checkPendingDialog(e);
       const position=await e.page.evaluate(({delta,origin,unrestricted})=>{if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");window.scrollBy(0,delta);return {y:window.scrollY,height:document.documentElement.scrollHeight};},{delta:dy,origin:e.origin,unrestricted:this.unrestricted});
       this.ensureScope(e);
       return {browser:id,...position,...(recovered?{recovered:true}:{})};
@@ -1140,6 +1175,7 @@ export class BrowserSessions{
   async screenshot(id:string,signal:AbortSignal,options:{previewFormat?:"jpeg"|"png"|"auto";maxDimension?:number;fullPage?:boolean}={}){
     return this.use(id,signal,async(e,recovered)=>{
       this.ensureScope(e);
+      await this.checkPendingDialog(e);
       const generation=e.generation,url=e.page.url();
       const assertUnchanged=()=>{
         this.ensureScope(e);

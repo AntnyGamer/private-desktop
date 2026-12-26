@@ -1,4 +1,4 @@
-export type SnapshotFilters={query?:string;role?:string;tag?:string;editable?:boolean;includeText?:boolean};
+export type SnapshotFilters={query?:string;role?:string;tag?:string;editable?:boolean;optionQuery?:string;includeText?:boolean;diagnosticsOnly?:boolean};
 
 type ElementOption={value:string;label:string;selected?:boolean;disabled?:boolean};
 export type Descriptor={
@@ -23,7 +23,7 @@ export type Expectation={fill?:string;option?:string;choice?:Choice};
 // Playwright serializes this function into the document. Keep the inspector on
 // a private JSHandle, never on window or the DOM. Snapshot, resolution and
 // read-back must agree on labels, identity, visibility and protected fields.
-export function inspectDocument({origin,unrestricted,includeText,textOffset,textLimit,elementOffset,elementLimit,query,role,tag,editable}:Scan){
+export function inspectDocument({origin,unrestricted,includeText,textOffset,textLimit,elementOffset,elementLimit,query,role,tag,editable,optionQuery}:Scan){
   const checkOrigin=()=>{if(!unrestricted&&location.origin!==origin)throw new Error("Page origin changed");};
   checkOrigin();
   const norm=(s:string)=>s.replace(/\s+/g," ").trim();
@@ -134,9 +134,18 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
           value=raw.slice(0,300);
         }
         if(preview){
+          const optQuery=norm(optionQuery??"").toLowerCase();
           const picked=new Set<number>();
-          for(const option of el.selectedOptions){if(picked.size===20)break;picked.add(option.index);}
-          for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
+          if(optQuery){
+            for(let i=0;i<allOpts.length&&picked.size<20;i++){
+              const o=allOpts[i]!;
+              const lbl=norm(o.label||o.textContent||"").toLowerCase();
+              if(o.value.toLowerCase().includes(optQuery)||lbl.includes(optQuery))picked.add(i);
+            }
+          }else{
+            for(const option of el.selectedOptions){if(picked.size===20)break;picked.add(option.index);}
+            for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
+          }
           const ordered=[...picked].sort((a,b)=>a-b);
           options=ordered.map(i=>{
             const o=allOpts[i]!;
@@ -216,10 +225,11 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
 
   // Count identities before filtering or pagination. An ordinal is not proof
   // of identity after rows have been reordered or removed.
-  function* controls(){
+  function* controls(onIframe?:()=>void){
     const stack:Element[]=[document.documentElement];
     while(stack.length){
       const el=stack.pop()! as Control;
+      if(onIframe&&el.tagName.toLowerCase()==="iframe")onIframe();
       if(el.matches(candidates))yield el;
       for(let child=el.shadowRoot?.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
       for(let child=el.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
@@ -231,8 +241,8 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     const unique=new Map<string,Descriptor>();
     const counts=new Map<string,number>();
     const matches:{el:Control;desc:Descriptor;panel:boolean}[]=[];
-    let totalCandidates=0,truncated=false;
-    for(const el of controls()){
+    let totalCandidates=0,truncated=false,iframeCount=0;
+    for(const el of controls(()=>{iframeCount++;})){
       if(!isVisible(el))continue;
       if(totalCandidates===maxScan){truncated=true;break;}
       totalCandidates++;
@@ -267,7 +277,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       nodes:slice.map(item=>item.el),
       state:{
         title:document.title.slice(0,250),text:body.slice(textOffset,textOffset+textLimit),totalText:body.length,
-        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,
+        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,iframeCount,
         nextElementOffset:elementOffset+slice.length<matches.length?elementOffset+slice.length:null
       }
     };

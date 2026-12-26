@@ -6,12 +6,12 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 ## Version 1.3.0
 
-- Refresh the plugin after updating. Four consolidations and a new read-only `browser_wait` bring the model-visible catalog from 62 to 59 tools. Existing callers need to migrate to the new names and arguments.
-- Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout.
-- Unused references survive same-page edits. Snapshots prioritize dialogs and menus, and dropdown selection checks the full option list.
-- Native attachment detects a refreshed debugging endpoint during startup and distinguishes inactive endpoints from permission failures.
+- Refresh the plugin after updating. Eight consolidations and a new read-only `browser_wait` bring the model-visible catalog from 62 to 55 tools (plus 2 private review tools). Existing callers need to migrate to the new names and arguments.
+- Browser actions report observed state, distinguish uncertain outcomes and prevent replay of a used reference after a timeout. Single-step `browser_action` now accepts `role`, `context` and `match_index` like batch steps.
+- Unused references survive same-page edits. Snapshots prioritize dialogs and menus, report `iframeCount`, support `option_query` to search `<select>` options past the first 20, and support `diagnostics_only=true` to read console/network errors without invalidating live refs.
+- Native attachment detects a refreshed debugging endpoint during startup, distinguishes inactive endpoints from permission failures, and surfaces blocking native dialogs (`blocking_dialog`) instead of hanging without silently dismissing the user's tab dialog.
 - Review cards distinguish permanent deletion from the Recycle Bin, list deletion and transfer targets and verify pending approvals before showing decision buttons.
-- File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`.
+- File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`. `start_search` now also searches PDF text when `include_office=true` or `.pdf` extensions/globs are specified.
 - Terminal waits distinguish old tail text from new output. Recent tool history skips its own lookups and pages backward with `offset`.
 - Normal installations omit TypeScript development dependencies (`typescript` and `@types/node`) and prune unused Node/npm, Playwright, ripgrep, and Python venv resources automatically (pass `-IncludeDev` to setup and `-TypeCheck` to checks for `tsc --noEmit`). Updates reuse legacy dev installs or restore missing dev dependencies incrementally and clean stale/superseded runtime artifacts while protecting active staged updates.
 
@@ -26,6 +26,10 @@ Refresh **Plugins → Private Desktop → Tools** in ChatGPT and update any save
 | `system_info` | `list_devices` with `local_only=true`. Read `devices[0]`. Remote calls require this flag to prevent peer enumeration. |
 | `process_info` | `list_processes` with `pid` alone. The result includes the identity and start time required by `kill_process`. |
 | `get_capabilities` | `get_config` with `include_capabilities=true`. Read `capabilities` for supported features. Version, mode, folders and edit limits are on the main response. |
+| `get_usage_stats` | `get_config` with `include_stats=true`. Read `stats` for session totals, approvals, cache use and latency percentiles. |
+| `copy_file` / `move_file` | `transfer_file` with `mode=copy` or `mode=move` (`path`, `destination` and optional `additional`). |
+| `list_sessions` / `list_searches` / `browser_list` | `list_active` with optional `kind=all\|sessions\|searches\|browser`. |
+| `write_file` on `.pdf` | `write_pdf` for both PDF creation and page edits. |
 
 ## Version 1.2.3
 
@@ -118,11 +122,11 @@ Existing registered devices in `peers.json` remain compatible without modificati
 | Collect a command result | Use `start_process` with a local pipe command; it waits for exit by default. Set `wait_ms` up to 60000 or explicitly override `wait_for`. Terminal output defaults to 12000 characters; increase `max_chars` or reuse `next` for more. If the process is still running, pass its session and `next` cursor to `read_process_output`. |
 | Work in a REPL | Use `terminal=native` with `wait_for=prompt` or `wait_for=idle` and optional `idle_ms`. A quiet interval starts after new output. Only exit confirms process completion. `plain_text=true` removes terminal formatting. Reuse `next` even when displayed text is shorter. |
 | Inspect a project | Use `file_info` for up to 64 paths, `read_files` for up to 32 text files (`continue_on_error=true` for partial batches), and `create_directory` with `recursive=true` for parent folders. Reuse `stamp` as `known_stamp` on a single read. Edits still require the current hash. |
-| Transfer several files | Specify `path` and `destination` plus up to 31 `additional` pairs in `copy_file` or `move_file`. Targets must be distinct. The first failure stops the batch and reports the completed items. Completed items stay in place. |
+| Transfer several files | Specify `mode=copy` or `mode=move`, `path` and `destination` plus up to 31 `additional` pairs in `transfer_file`. Targets must be distinct. The first failure stops the batch and reports the completed items. Completed items stay in place. |
 | Search a large tree | Use `start_search` with `depth`, `globs`, `exclude_globs`, `exclude_directories` or `name_only`. Use `wait_for=page` or `done`, then pass `search` and `next` to `get_more_search_results`. Pages reuse saved results. |
 | Recover after an interruption | Check `list_remote_tool_calls` with `recent=true`, then `get_tool_result` with the call ID. Inspect the session, search or changed files before retrying. Eligible results stay in memory for up to 30 minutes and can be evicted sooner. A host restart clears them. |
 
-`get_usage_stats` reports requests, completed and failed calls, reviews issued and approvals received, successful response payload bytes, active work, cache usage and recent latency percentiles. The statistics call counts as pending until it returns. Counters cover one host process, exclude ChatGPT confirmations and impose no monthly limit.
+`get_config(include_stats=true)` reports requests, completed and failed calls, reviews issued and approvals received, successful response payload bytes, active work, cache usage and recent latency percentiles. The statistics call counts as pending until it returns. Counters cover one host process, exclude ChatGPT confirmations and impose no monthly limit.
 
 The server supports eight simultaneous reviews. Tunnel interruptions preserve pending requests; commands are never replayed.
 
@@ -194,7 +198,7 @@ Use Edge, Chrome, or Brave 144+ with native remote debugging enabled locally at 
 
 ### Working with controls
 
-Use `browser_snapshot` with `query`, `role`, `tag` or `editable` for a smaller response. Filters omit page text by default. A snapshot gives you the browser ID, snapshot ID, page URL and each control’s reference and label. **Unused references stay valid on the same page** until navigation, reconnection or a new snapshot. Private Desktop checks each target again before input. A replacement must match the original control unambiguously, including its label, context and destination.
+Use `browser_snapshot` with `query`, `role`, `tag` or `editable` for a smaller response, `option_query` to filter `<select>` options past the first 20, or `diagnostics_only=true` to read console/network errors without replacing live refs. Filters omit page text by default. A snapshot gives you the browser ID, snapshot ID, page URL and each control’s reference and label. **Unused references stay valid on the same page** until navigation, reconnection or a new snapshot. Private Desktop checks each target again before input. A replacement must match the original control unambiguously, including its label, context and destination.
 
 Use `browser_action` with `action=check` or `uncheck` to request a specific state. For native dropdowns use `action=select` with an exact value or unique label. For a custom menu, open it with `include_snapshot=true` and choose an option from the returned references. Use `actions` for up to 20 ordered steps from one snapshot, including repeated input on the same control. A dispatched reference cannot authorize another input call. Navigation or uncertainty always stops the batch. Set `stop_on_error=false` to continue after a definite failure.
 
@@ -210,7 +214,7 @@ For authenticated websites, open with `manual_sign_in=true` and a visible window
 
 Use `browser_snapshot` for paginated visible text and element references, `browser_navigate` for same-origin navigation, `browser_scroll` for scrolling, and `browser_screenshot` for viewport previews. Clicks and text-field changes require review of the current snapshot target. In ROUTINE mode, the initial browser approval includes screenshot sharing for that isolated session by default. Set `share_screenshots=false` to require individual screenshot reviews. REVIEW mode still requires individual consent. Close with `browser_close`.
 
-Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `browser_list` to recover an active session before retrying. Browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and a separate output review gets its own five-minute deadline. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
+Edge is resolved from the machine's Windows Program Files installation directories, independently of Playwright's environment-based channel discovery. Browser startup failures report a stage and a bounded diagnostic code (DNS, proxy, launch, context, page, routing or navigation). Use `list_active(kind="browser")` to recover an active session before retrying. Browser startup has a separate 45-second execution deadline after approval. Other operations have a separate execution deadline, and a separate output review gets its own five-minute deadline. The upstream ChatGPT/tunnel request can still cancel an operation sooner.
 
 The local authenticated CONNECT proxy restricts TLS destinations and checks resolved public addresses before connecting. The browser does not provide arbitrary JavaScript, credential extraction, file uploads or downloads. Restrictions may break multi-domain sites and login flows. Website scripts and GET navigation may have side effects; sensitive-field recognition and redaction are best-effort, not a complete security sandbox. Treat page content as untrusted.
 

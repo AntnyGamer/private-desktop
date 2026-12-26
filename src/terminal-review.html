@@ -343,9 +343,9 @@
       title=prefix+(args.apply?"Apply ":"Preview ")+(replace?"replacements":"file edits");
       target=Array.isArray(list)&&(!replace||args.apply)?list.map(f=>f?.path).filter(p=>typeof p==="string").join("\n"):args.path;
       note=args.apply?"Saves changes one file at a time.":"Preview only. No files will be changed.";
-    }else if(item.tool==="move_file"||item.tool==="copy_file"){
+    }else if(item.tool==="transfer_file"){
       const items=[args,...(Array.isArray(args.additional)?args.additional:[])];
-      const verb=item.tool==="move_file"?"Move":"Copy";
+      const verb=args.mode==="move"?"Move":"Copy";
       title=prefix+verb+(items.length===1?" item":" "+items.length+" items");
       target=items.map(f=>f.path+" → "+f.destination).join("\n");
     }else if(item.tool==="edit_spreadsheet"){

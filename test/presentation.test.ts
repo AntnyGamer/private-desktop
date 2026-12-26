@@ -16,12 +16,17 @@ test("all desktop tools advertise readable titles and bounded invocation status 
   assert.equal(info?.title,"Private Desktop");
   assert.equal(info?.version,pkg.version);
   for(const include_capabilities of [false,true]){
-    const reply=await client.callTool({name:"get_config",arguments:{include_capabilities}});
+    const reply=await client.callTool({name:"get_config",arguments:{include_capabilities,include_stats:include_capabilities}});
     assert.ok(!reply.isError);
     const config=JSON.parse((reply.content as {text:string}[])[0]!.text);
     assert.equal(config.version,pkg.version);
     assert.equal(!!config.capabilities,include_capabilities);
+    assert.equal(!!config.stats,include_capabilities);
   }
+  const active=await client.callTool({name:"list_active",arguments:{}});
+  assert.ok(!active.isError);
+  const activeData=JSON.parse((active.content as {text:string}[])[0]!.text);
+  assert.deepEqual(activeData,{sessions:[],searches:[],browser:[]});
   assert.deepEqual(info?.icons,[serverIcon]);
   const png=Buffer.from(serverIcon.src.split(",")[1]!,"base64");
   assert.equal(png.subarray(0,8).toString("hex"),"89504e470d0a1a0a");

@@ -26,8 +26,8 @@ test("tool diagnostics correlate success and failure without recording request c
   assert.equal(error.callId,bad._meta?.call_id);
   assert.equal(events.some(s=>s.includes(sentinel)),false);
   assert.ok(events.some(s=>s.includes("reason=local_refusal")&&s.includes(error.callId)));
-  const stats=await client.callTool({name:"get_usage_stats",arguments:{}});
-  assert.ok(JSON.parse((stats.content as {text:string}[])[0]!.text).recent.failed>=1);
+  const stats=await client.callTool({name:"get_config",arguments:{include_stats:true}});
+  assert.ok(JSON.parse((stats.content as {text:string}[])[0]!.text).stats.recent.failed>=1);
   const history=await client.callTool({name:"list_remote_tool_calls",arguments:{recent:true}});
   assert.ok(JSON.parse((history.content as {text:string}[])[0]!.text).calls.some((x:any)=>x.id===error.callId&&x.failureCode==="local_refusal"));
 });

@@ -1363,6 +1363,7 @@ const knownBinaryExtensions=new Set([
   ".sqlite",".sqlite3",".db",".db-wal",".db-shm",".mdb",".accdb"
 ]);
 export const officeExtensions=new Set([".xlsx",".xlsm",".xls",".docx"]);
+const searchableDocExtensions=new Set([".xlsx",".xlsm",".xls",".docx",".pdf"]);
 export const documentExtensions=new Set([".pdf",".docx",".xlsx",".xlsm",".xls"]);
 export const imageExtensions=new Set([".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff",".ico",".avif"]);
 const textLineCountLimit=2*1024*1024;
@@ -1415,8 +1416,9 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   const needles=[query,...(filters.alternatives??[])];
   const maxMatches=Math.min(3001,(filters.resultLimit??3000)+1);
   const explicitTarget=Boolean(filters.extensions?.length||filters.globs?.length);
-  const wantOffice=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>officeExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx)\b/i.test(g))));
+  const wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>searchableDocExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
   const officeCap=Math.min((filters.maxFileMiB??16)*1024*1024,policy.editMiB*1024*1024);
+  const docCap=(ext:string)=>ext===".pdf"?Math.min((filters.maxFileMiB??16)*1024*1024,Math.max(policy.editMiB,32)*1024*1024):officeCap;
   const exactTargets=!contents&&filters.earlyTermination?new Set(needles.map(n=>filters.caseSensitive?n:n.toLowerCase())):undefined;
   // File-wide anchors cannot safely be evaluated on a joined input stream.
   const isolated=needles.some(n=>/\\[Az]/.test(n));
@@ -1686,8 +1688,8 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
             if(!res.value.st.isFile())continue;
             const ext=extname(res.value.item.name).toLowerCase();
-            if(wantOffice&&officeExtensions.has(ext)){
-              if(res.value.st.size>BigInt(officeCap)){stats.oversize++;noteSkip(stats,"oversize");continue;}
+            if(wantDocs&&searchableDocExtensions.has(ext)){
+              if(res.value.st.size>BigInt(docCap(ext))){stats.oversize++;noteSkip(stats,"oversize");continue;}
               ready.push(res.value);continue;
             }
             if(res.value.st.size>BigInt(fileCap)){stats.oversize++;continue;}
@@ -1710,8 +1712,8 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
                 | { name: string; b: Buffer; text: string; skipped?: undefined; officeExt?: undefined };
               yield await Promise.allSettled(group.map(async ({item,st}):Promise<LoadedSearchFile>=>{
                 const ext=extname(item.name).toLowerCase();
-                if(wantOffice&&officeExtensions.has(ext)){
-                  const {b}=await bytes(item.p,0,officeCap,true,st,signal,false);
+                if(wantDocs&&searchableDocExtensions.has(ext)){
+                  const {b}=await bytes(item.p,0,docCap(ext),true,st,signal,false);
                   return {name:item.name,b,officeExt:ext};
                 }
                 let b:Buffer;
@@ -1768,7 +1770,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
           const lowerExt=entry.isFile()?extname(entry.name).toLowerCase():"";
           if(entry.isFile()&&extensions.size&&!extensions.has(lowerExt))continue;
           if(contents&&entry.isFile()&&!explicitTarget&&knownBinaryExtensions.has(lowerExt)){noteSkip(stats,"binary");continue;}
-          if(contents&&entry.isFile()&&!wantOffice&&officeExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
+          if(contents&&entry.isFile()&&!wantDocs&&searchableDocExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
           try {
             const full=join(dir,entry.name);
             if(glob(full,filters.excludeGlobs))continue;

@@ -96,8 +96,15 @@ test("format-aware read/write, DOCX table paging, early search result limit and 
   assert.equal((await call("get_tool_result",{id:word.id})).data.result.blocks[1].text,"Word body");
   await call("write_file",{path:path("sheet.xlsx"),mode:"create",content:'{"Data":[["A",7],["B",8]]}'});
   assert.deepEqual((await call("read_file",{path:path("sheet.xlsx"),range:"A1:B2",sheet:"Data"})).data.rows,[["A",7],["B",8]]);
-  await call("write_file",{path:path("paper.pdf"),mode:"create",content:"# Heading\nPDF text"});
-  assert.match((await call("read_file",{path:path("paper.pdf")})).data.pages[0].text,/PDF text/);
+  const pdfRes=await client.callTool({name:"write_file",arguments:{path:path("paper.pdf"),mode:"create",content:"# Heading\nPDF text"}});
+  assert.equal(pdfRes.isError,true);
+  await call("write_pdf",{path:path("paper.pdf"),text:"# Heading\nPDF text needle-pdf-91"});
+  assert.match((await call("read_file",{path:path("paper.pdf")})).data.pages[0].text,/PDF text needle-pdf-91/);
+  const pdfSearch=(await call("start_search",{path:folder,query:"needle-pdf-91",in_content:true,include_office:true,wait_for:"done",wait_ms:10000})).data;
+  assert.equal(pdfSearch.done,true);
+  assert.equal(pdfSearch.available,1);
+  assert.equal(pdfSearch.results[0].officeFormat,"pdf");
+  assert.equal(pdfSearch.results[0].page,1);
   const python=join(base,".runtime","formats-env","Scripts","python.exe");
   const script="from docx import Document\nimport sys\nd=Document(); d.add_paragraph('first'); t=d.add_table(rows=3,cols=2)\nfor i,row in enumerate(t.rows):\n for j,cell in enumerate(row.cells): cell.text=f'{i},{j}'\nd.add_paragraph('last'); d.save(sys.argv[1])";
   await promisify(execFile)(python,["-I","-c",script,join(dir,"table.docx")],{env,windowsHide:true,timeout:15000});
