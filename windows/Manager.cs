@@ -1011,7 +1011,7 @@ internal sealed class PrivateDesktopManager : Form
         Add(profileCard, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
         Add(connection, profileCard);
 
-        var updatesCard = CardOf("Updates & diagnostics");
+        var updatesCard = CardOf("Updates");
         updateLabel.AutoSize = true;
         updateLabel.ForeColor = Muted;
         updateLabel.BackColor = Color.Transparent;
@@ -1022,7 +1022,7 @@ internal sealed class PrivateDesktopManager : Form
         checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
-        Add(updatesCard, Row(checkUpdates, rollbackUpdate, viewLog, exportReportBtn));
+        Add(updatesCard, Row(checkUpdates, rollbackUpdate));
         Add(connection, updatesCard);
 
         var general = Page(tabs, "Settings");
@@ -1125,6 +1125,10 @@ internal sealed class PrivateDesktopManager : Form
         Add(advanced, LabelOf("Changes apply on the next connection.", false, wrappingLabels));
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
+
+        var diagnosticsCard = CardOf("Diagnostics");
+        Add(diagnosticsCard, Row(viewLog, exportReportBtn));
+        Add(advanced, diagnosticsCard);
 
         var peers = Page(tabs, "Devices");
         var addPeerCard = CardOf("Add another PC");
