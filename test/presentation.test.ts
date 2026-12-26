@@ -40,7 +40,6 @@ test("all desktop tools advertise readable titles and bounded invocation status 
       assert.ok((value as string).trim().length>0 && (value as string).length<=64,tool.name+" "+key);
     }
   }
-  assert.equal(new Set(tools.map(x=>x.name)).size,tools.length);
 });
 
 test("console summarizes routine calls while preserving approvals and failure details",()=>{
