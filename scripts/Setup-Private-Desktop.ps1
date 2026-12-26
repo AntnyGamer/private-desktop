@@ -7,6 +7,7 @@ param(
     [switch]$NoShortcuts,
     [switch]$ForceNewInstall,
     [switch]$FullTests,
+    [switch]$IncludeDev,
     [switch]$OfferPythonInstall
 )
 $ErrorActionPreference = 'Stop'
@@ -66,10 +67,7 @@ function Find-ExistingInstallations {
     return $found
 }
 function Remove-StaleSetupArtifacts {
-    Remove-StaleRuntimeFiles $installRoot @('.manager-*.exe') 30
-    $runtime = Join-Path $installRoot '.runtime'
-    Remove-StaleRuntimeDirs $runtime @('node-stage-*','node-broken-*','tunnel-install-*','tunnel-broken-*','search-install-*','search-broken-*','update-stage-*','legacy-xls-*') 30
-    Remove-StaleRuntimeFiles $runtime @('settings-*.tmp','.manager-*.tmp','helper-build-*.exe') 30
+    Remove-StaleRuntimeArtifacts $installRoot 30
 }
 
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($installRoot.ToLowerInvariant())))
@@ -277,54 +275,23 @@ try {
     }
     if ($ConfigureOnly) { return }
 
-    # Persist the lock fingerprint only after npm succeeds. Repair forces a clean reinstall.
-    $marker = Join-Path $installRoot 'node_modules\.private-desktop-lock'
-    $fingerprint = (Get-FileHash -LiteralPath 'package-lock.json').Hash
-    $reuse = -not $Repair -and [IO.File]::Exists($marker) -and ([IO.File]::ReadAllText($marker).Trim() -ceq $fingerprint)
-    if ($reuse) {
-        & $node $npm ls --depth=0 --offline --include=dev *> $null
-        $reuse = $LASTEXITCODE -eq 0
-    }
-    if (-not $reuse) {
-        & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
-        if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Check network access and close running tools, then rerun setup.' }
-        Optimize-NodeModules $installRoot
-        [IO.File]::WriteAllText($marker,$fingerprint)
-    } else {
-        Optimize-NodeModules $installRoot
-        Write-Host 'Reusing installed Node dependencies for this lockfile.'
-    }
+    # Persist the lock fingerprint and dev-dependency mode only after npm succeeds.
+    Sync-NodeDependencies $installRoot $node $npm ([bool]$IncludeDev) -Repair:$Repair
 
     & (Join-Path $installRoot 'scripts/Install-TunnelClient.ps1') -Repair:$Repair
     & (Join-Path $installRoot 'scripts/Install-Private-Desktop-Search.ps1') -Repair:$Repair
 
     $pipVersion = '26.3.1'
-    $reqsPath = Join-Path $installRoot 'src\formats-requirements.txt'
-    $reqsMarker = Join-Path $installRoot '.runtime\formats-env\.private-desktop-reqs'
     if (-not (Test-Path -LiteralPath $venv -PathType Leaf)) {
         & $python @pythonArgs -m venv $venvDir
         if ($LASTEXITCODE -ne 0) { throw 'Python virtual environment creation failed.' }
     }
-    $pyVersion = (& $venv -I -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')" 2>$null | Out-String).Trim()
-    $reqsHash = (Get-FileHash -LiteralPath $reqsPath -Algorithm SHA256).Hash
-    $reqsFingerprint = "$reqsHash|pip=$pipVersion|py=$pyVersion"
-    $reusePy = -not $Repair -and [IO.File]::Exists($reqsMarker) -and ([IO.File]::ReadAllText($reqsMarker).Trim() -ceq $reqsFingerprint)
-    if ($reusePy) {
-        & $venv -m pip check *> $null
-        $reusePy = $LASTEXITCODE -eq 0
-    }
-    if (-not $reusePy) {
-        & $venv -m pip install --disable-pip-version-check --no-cache-dir "pip==$pipVersion"
-        if ($LASTEXITCODE -ne 0) { throw 'Python installer upgrade failed.' }
-        & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
-        if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
-        Optimize-FormatsVenv $installRoot
-        [IO.File]::WriteAllText($reqsMarker,$reqsFingerprint)
-    } else { Write-Host 'Reusing installed Python dependencies for this requirements file.' }
+    Sync-FormatsDependencies $installRoot $venv $pipVersion -Repair:$Repair
 
     & (Join-Path $installRoot 'scripts/Build-Private-PC-Helpers.ps1') -Force:$Repair
     & (Join-Path $installRoot 'scripts/Build-Private-Desktop-App.ps1') -CreateShortcuts:(-not $NoShortcuts) -UpdateStaleShortcuts:(-not $NoShortcuts) -Force:$Repair
-    & (Join-Path $installRoot 'scripts/Check-Private-Desktop.ps1') -FullTests:$FullTests
+    & (Join-Path $installRoot 'scripts/Check-Private-Desktop.ps1') -FullTests:$FullTests -TypeCheck:$IncludeDev
+    Remove-SupersededRuntimeDirs $installRoot
     Write-Host 'Setup complete. Open Private Desktop.exe or the Private Desktop desktop shortcut.'
 } finally {
     Pop-Location

@@ -364,6 +364,7 @@ function Sync-ManagedTree([string]$fromRoot, [string]$toRoot) {
         Get-ChildItem -LiteralPath $srcDir -Recurse -File | ForEach-Object {
             if (Test-ReparsePath $_.FullName) { return }
             $rel = $_.FullName.Substring($srcDir.Length).TrimStart('\')
+            if ($rel -match '(?:^|\\)__pycache__(?:\\|$)' -or $_.Extension -ieq '.pyc') { return }
             [void]$expectedRel.Add($rel)
             Copy-WithRetry $_.FullName (Join-Path $dstDir $rel)
         }
@@ -377,6 +378,7 @@ function Sync-ManagedTree([string]$fromRoot, [string]$toRoot) {
                 }
             }
         }
+        Remove-EmptyDirs $dstDir
     }
 }
 function Save-RollbackBackup([string]$currentVer) {
@@ -416,21 +418,10 @@ function Invoke-ConditionalBuildAndDeps {
     try {
         $marker = Join-Path $installRoot 'node_modules\.private-desktop-lock'
         $lockHash = (Get-FileHash -LiteralPath (Join-Path $installRoot 'package-lock.json') -Algorithm SHA256).Hash
-        $reuseNode = [IO.File]::Exists($marker) -and ([IO.File]::ReadAllText($marker).Trim() -ceq $lockHash)
-        if ($reuseNode) {
-            & $node $npm ls --depth=0 --offline --include=dev *> $null
-            $reuseNode = $LASTEXITCODE -eq 0
-        }
-        if (-not $reuseNode) {
-            Write-Host 'Updating Node dependencies (package-lock.json changed)...'
-            & $node $npm ci --include=dev --prefer-offline --ignore-scripts --no-fund --no-audit
-            if ($LASTEXITCODE -ne 0) { throw 'Node dependency update failed.' }
-            Optimize-NodeModules $installRoot
-            [IO.File]::WriteAllText($marker, $lockHash)
-        } else {
-            Optimize-NodeModules $installRoot
-            Write-Host 'Node dependencies unchanged; skipping reinstall.'
-        }
+        $existingMarker = if ([IO.File]::Exists($marker) -and -not (Test-ReparsePath $marker)) { [IO.File]::ReadAllText($marker).Trim() } else { '' }
+        # Preserve explicit -IncludeDev installations; upgrade legacy bare-hash or runtime-only installs to omit devDeps.
+        $preserveDev = $existingMarker.EndsWith('|dev=1', [StringComparison]::Ordinal)
+        Sync-NodeDependencies $installRoot $node $npm $preserveDev
 
         & (Join-Path $installRoot 'scripts\Install-TunnelClient.ps1')
         & (Join-Path $installRoot 'scripts\Install-Private-Desktop-Search.ps1')
@@ -442,25 +433,13 @@ function Invoke-ConditionalBuildAndDeps {
             if ([IO.File]::Exists($setupScript) -and ([IO.File]::ReadAllText($setupScript) -match "\`$pipVersion\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'")) {
                 $pipVersion = $Matches[1]
             }
-            $reqsPath = Join-Path $installRoot 'src\formats-requirements.txt'
-            $reqsMarker = Join-Path $installRoot '.runtime\formats-env\.private-desktop-reqs'
-            $pyVersion = (& $venv -I -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')" 2>$null | Out-String).Trim()
-            $reqsHash = (Get-FileHash -LiteralPath $reqsPath -Algorithm SHA256).Hash
-            $reqsFingerprint = "$reqsHash|pip=$pipVersion|py=$pyVersion"
-            $reusePy = [IO.File]::Exists($reqsMarker) -and ([IO.File]::ReadAllText($reqsMarker).Trim() -ceq $reqsFingerprint)
-            if (-not $reusePy) {
-                Write-Host 'Updating Python dependencies (requirements changed)...'
-                & $venv -m pip install --disable-pip-version-check --no-cache-dir "pip==$pipVersion"
-                if ($LASTEXITCODE -ne 0) { throw 'Python pip upgrade failed.' }
-                & $venv -m pip install --disable-pip-version-check --no-cache-dir -r $reqsPath
-                if ($LASTEXITCODE -ne 0) { throw 'Python dependency update failed.' }
-                Optimize-FormatsVenv $installRoot
-                [IO.File]::WriteAllText($reqsMarker, $reqsFingerprint)
-            } else { Write-Host 'Python dependencies unchanged; skipping reinstall.' }
+            Sync-FormatsDependencies $installRoot $venv $pipVersion
         }
         & (Join-Path $installRoot 'scripts\Build-Private-PC-Helpers.ps1')
         & (Join-Path $installRoot 'scripts\Build-Private-Desktop-App.ps1') -UpdateStaleShortcuts
         & (Join-Path $installRoot 'scripts\Check-Private-Desktop.ps1')
+        Remove-StaleRuntimeArtifacts $installRoot 30
+        Remove-SupersededRuntimeDirs $installRoot
     } finally { Pop-Location }
 }
 function Restore-RollbackBackup {
