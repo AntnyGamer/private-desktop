@@ -4,6 +4,12 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, archives, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome/Brave tabs.
 
+## Version 1.2.3
+
+- **Windows UI:** Correct wrapped button-row measurement to eliminate excess card whitespace across all four tabs; rename the update button to Check for updates.
+- **Terminal output:** Preserve complete Unicode characters in tail reads within the maximum output page size.
+- **Maintenance:** Remove unused line-ending detection and redundant comments; refresh transitive npm dependencies and GitHub Actions.
+
 ## Version 1.2.2
 
 - **Compact Windows UI:** Content-sized cards and header, tighter navigation and resource limits, and notification footer hidden when empty.
