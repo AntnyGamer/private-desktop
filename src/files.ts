@@ -149,23 +149,17 @@ async function readAt(h:FileHandle,b:Buffer,pos:number,length:number){
     count+=part.bytesRead;
   }
 }
-async function readAtByte(h: FileHandle, position: number): Promise<number> {
-  const byte = Buffer.alloc(1);
-  await readAt(h, byte, position, 1);
-  return byte[0]!;
-}
 // Reverse 8 KiB chunk scan for tail reads on huge UTF-8 files (O(tail bytes), no full decode/hash).
 async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: number, signal?: AbortSignal): Promise<{ startByte: number; matched: number }> {
   if (lineCount <= 0 || size <= 0) return { startByte: size, matched: 0 };
   const chunk = Buffer.alloc(8192);
   let pos = size;
-  let breaks = 0;
+  let breaks = 0, nextByte = -1;
   while (pos > 0) {
     signal?.throwIfAborted();
     const take = Math.min(chunk.length, pos);
     pos -= take;
     await readAt(h, chunk, pos, take);
-    let nextByte = pos + take < size ? (await readAtByte(h, pos + take)) : -1;
     for (let i = take - 1; i >= 0; i--) {
       const byte = chunk[i]!;
       // LF ends both LF and CRLF lines; a CR not followed by LF ends a CR line.
