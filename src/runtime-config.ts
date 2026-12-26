@@ -1,4 +1,3 @@
-// Single source of truth for pinned private runtime directories and integrity helpers.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";

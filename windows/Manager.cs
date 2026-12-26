@@ -265,7 +265,7 @@ internal sealed class PrivateDesktopManager : Form
         }
     });
     // Reuse a warm pwsh.exe controller across actions and status polls to avoid
-    // paying ~300 ms process startup and script parsing on every request.
+    // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
     private Process controllerProcess;
     private bool controllerDisposed;
@@ -452,9 +452,19 @@ internal sealed class PrivateDesktopManager : Form
         if (track != null) track.Add(label);
         return label;
     }
+    private sealed class ActionRow : FlowLayoutPanel
+    {
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            // Measure wrapped buttons at the available card width, not the default 200px panel width.
+            if (Parent != null && Parent.ClientSize.Width > Parent.Padding.Horizontal + Margin.Horizontal)
+                proposedSize.Width = Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal;
+            return base.GetPreferredSize(proposedSize);
+        }
+    }
     private static FlowLayoutPanel Row(params Control[] children)
     {
-        var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
+        var row = new ActionRow { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
             BackColor = Color.Transparent, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 0) };
         row.Controls.AddRange(children); return row;
     }
@@ -502,7 +512,6 @@ internal sealed class PrivateDesktopManager : Form
             float stroke = Math.Max(1f, (float)Math.Round(e.Graphics.DpiX / 96f));
             float inset = stroke / 2f;
             float rad = radius * e.Graphics.DpiX / 96f;
-            // Subtle shadow lip under card for gentle depth.
             var shadow = new RectangleF(inset, inset + 1f, Width - stroke, Math.Max(1f, Height - stroke - 1f));
             using (var sp = RoundedRect(shadow, rad))
             using (var sb = new SolidBrush(Color.FromArgb(10, 15, 23, 42))) {
@@ -1019,7 +1028,7 @@ internal sealed class PrivateDesktopManager : Form
         updateLabel.Margin = new Padding(0, 0, 0, 8);
         wrappingLabels.Add(updateLabel);
         Add(updatesCard, updateLabel);
-        checkUpdates = ButtonOf("Check updates", async () => await OnUpdateButton());
+        checkUpdates = ButtonOf("Check for updates", async () => await OnUpdateButton());
         rollbackUpdate = ButtonOf("Rollback", async () => await RollbackUpdate());
         rollbackUpdate.Visible = false;
         Add(updatesCard, Row(checkUpdates, rollbackUpdate));
@@ -1600,7 +1609,7 @@ internal sealed class PrivateDesktopManager : Form
                 BeginInvoke((Action)(async () => { try { await Call(Request("dismissUpdateNotice")); } catch {} }));
             } else if (Flag(data,"interruptedUpdate")) {
                 updateErrorShown = true;
-                ShowError("A previous update was interrupted. Check updates or Rollback to recover cleanly.");
+                ShowError("A previous update was interrupted. Check for updates or Rollback to recover cleanly.");
             }
         }
         string profileText = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
@@ -1665,7 +1674,7 @@ internal sealed class PrivateDesktopManager : Form
         viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
         exportReportBtn.Enabled = !busy && loaded;
         checkUpdates.Enabled = ready && !updateCheckRunning;
-        checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check updates";
+        checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check for updates";
         checkUpdates.AccessibleName = checkUpdates.Text;
         rollbackUpdate.Visible = rollbackAvailable;
         rollbackUpdate.Enabled = ready && rollbackAvailable && !updateCheckRunning;

@@ -183,7 +183,6 @@ async function main() {
         }
       }
 
-      // Clean leftover manager build temp files in the install root.
       const rootEntries = await readdir(appRoot, { withFileTypes: true }).catch(() => []);
       for (const item of rootEntries) {
         if (!item.isFile() || item.isSymbolicLink()) continue;
@@ -195,7 +194,6 @@ async function main() {
         }
       }
 
-      // Enforce count, age, and total disk caps on inactive session logs.
       sessions.sort((a, b) => b.mtime - a.mtime);
       let totalBytes = 0;
       for (let i = 0; i < sessions.length; i++) {

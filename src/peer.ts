@@ -255,7 +255,6 @@ export function classifySshError(
   const stderr = redact(err.stderr ?? "").trim();
   const lower = stderr.toLowerCase();
 
-  // Check structured JSON error returned by remote peer-proxy.ts on stdout.
   if (err.message.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(err.message);

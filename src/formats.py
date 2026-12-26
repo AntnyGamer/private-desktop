@@ -709,7 +709,6 @@ def run(a):
                     return {"sheets": book.sheetnames, "sheet": sheet.title, "totalRows": sheet.max_row or 0, "totalColumns": sheet.max_column or 0, "rows": rows_out}
                 rows = a["rows"]
                 if cell_range is None:
-                    # Whole-sheet replacement
                     for row in sheet.iter_rows():
                         for cell in row:
                             cell.value = None

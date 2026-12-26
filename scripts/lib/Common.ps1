@@ -1,5 +1,4 @@
 #Requires -Version 7.0
-# Shared helper functions for Private Desktop setup, runtime installers, updater, and startup scripts.
 function Test-ReparsePath([string]$path) {
     try { return (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { return $false }
 }
