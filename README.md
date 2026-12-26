@@ -13,6 +13,7 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 - Review cards distinguish permanent deletion from the Recycle Bin, list deletion and transfer targets and verify pending approvals before showing decision buttons.
 - File reads preserve Unicode characters across pages. Large-file and search tails honor limits and return continuation cursors. Batched line reads honor `include_sha256`.
 - Terminal waits distinguish old tail text from new output. Recent tool history skips its own lookups and pages backward with `offset`.
+- Normal installations omit TypeScript development dependencies (`typescript` and `@types/node`) and prune unused Node/npm, Playwright, ripgrep, and Python venv resources automatically (pass `-IncludeDev` to setup and `-TypeCheck` to checks for `tsc --noEmit`). Updates reuse legacy dev installs or restore missing dev dependencies incrementally and clean stale/superseded runtime artifacts while protecting active staged updates.
 
 ### Migrating to 1.3.0
 
