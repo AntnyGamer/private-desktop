@@ -61,10 +61,16 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         $validator=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$base\src\settings-policy.ts"))
         $request=@{action="saveSettings";root=$dir;original=$prior;settings=$cfg;validator=$validator} | ConvertTo-Json -Depth 12 -Compress
         $saved=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
-        if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
-        $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
-        if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
-        Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+        $isAdmin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if($isAdmin){
+            if($saved.ok -or $saved.error -notmatch 'normal, non-elevated Windows user'){throw "Elevated execution was not rejected. $($saved.error)"}
+            Write-Host 'Passed elevated-execution refusal check.'
+        }else{
+            if(!$saved.ok -or !($saved.settings | ConvertFrom-Json).autoDeleteVerifiedFiles){throw "Connected settings save failed. $($saved.error)"}
+            $stale=$request | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+            if($stale.ok -or $stale.error -notlike 'Settings changed*'){throw "Stale settings accepted."}
+            Write-Host 'Passed connected settings save, persistence and stale-save checks.'
+        }
     } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
