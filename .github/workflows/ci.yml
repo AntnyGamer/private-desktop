@@ -46,3 +46,5 @@ jobs:
           ./scripts/Build-Private-PC-Helpers.ps1
       - name: Run unit tests (skip tunnel/browser/Office tests that require downloaded runtimes)
         run: node --test test/prompt-detection.test.ts test/presentation.test.ts test/peer-and-legacy-xls.test.ts test/saved-profile.test.ts test/tunnel-health.test.ts test/diagnostics.test.ts test/move-and-cancellation.test.ts
+      - name: Test large-file line paging and copy
+        run: node --test --test-name-pattern="large text line paging and streamed file copy preserve hashes and boundaries" test/advanced-file-and-search.test.ts
