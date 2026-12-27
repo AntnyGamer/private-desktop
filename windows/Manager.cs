@@ -439,6 +439,8 @@ internal sealed class PrivateDesktopManager : Form
 
     private const TextFormatFlags CenteredText = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
         TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+    private const TextFormatFlags LeftText = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+        TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
     private Button ButtonOf(string text, Action click, bool primary = false)
     {
         var b = new ManagerButton(primary) { Text = text, AccessibleName = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -469,7 +471,7 @@ internal sealed class PrivateDesktopManager : Form
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
-            if (centering || ClientSize.Width <= Padding.Horizontal) return;
+            if (centering || ClientSize.Width <= Padding.Horizontal || !Controls.Cast<Control>().Any(c => c.Visible && c is Button)) return;
             centering = true;
             try {
                 foreach (var line in Controls.Cast<Control>().Where(c => c.Visible).GroupBy(c => c.Top)) {
@@ -772,10 +774,10 @@ internal sealed class PrivateDesktopManager : Form
     {
         int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var label = control as Label;
-        if (label != null) label.TextAlign = ContentAlignment.MiddleCenter;
-        if (label != null || control is Button || control is CheckBox || control is NumericUpDown)
-            control = Row(control);
-        control.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        if (label != null) label.TextAlign = ContentAlignment.MiddleLeft;
+        if (control is Button) control = Row(control);
+        bool inline = control is Label || control is CheckBox || control is NumericUpDown;
+        control.Anchor = AnchorStyles.Top | AnchorStyles.Left | (inline ? AnchorStyles.None : AnchorStyles.Right);
         table.Controls.Add(control, 0, i);
     }
     private sealed class ManagerTextBox : TextBox
@@ -809,7 +811,7 @@ internal sealed class PrivateDesktopManager : Form
             if (multiline) {
                 inner.Dock = DockStyle.Fill;
             } else {
-                inner.TextAlign = HorizontalAlignment.Center;
+                inner.TextAlign = HorizontalAlignment.Left;
                 // Use the native edit height so the caret and text stay together at any DPI.
                 Layout += delegate {
                     inner.SetBounds(Padding.Left, Math.Max(0, (ClientSize.Height - inner.Height) / 2),
@@ -869,8 +871,8 @@ internal sealed class PrivateDesktopManager : Form
         box.DrawItem += delegate(object sender, DrawItemEventArgs e) {
             e.DrawBackground();
             if (e.Index >= 0 && e.Index < box.Items.Count)
-                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, e.Bounds,
-                    box.Enabled ? e.ForeColor : SystemColors.GrayText, CenteredText);
+                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, Rectangle.Inflate(e.Bounds, -8, 0),
+                    box.Enabled ? e.ForeColor : SystemColors.GrayText, LeftText);
             e.DrawFocusRectangle();
         };
         if (box.DropDownStyle == ComboBoxStyle.DropDownList) return;
@@ -879,7 +881,7 @@ internal sealed class PrivateDesktopManager : Form
             const int GWL_STYLE = -16, ES_CENTER = 1, ES_RIGHT = 2;
             IntPtr editHandle = FindWindowEx(box.Handle, IntPtr.Zero, "Edit", null);
             if (editHandle != IntPtr.Zero)
-                SetWindowLong(editHandle, GWL_STYLE, (GetWindowLong(editHandle, GWL_STYLE) & ~ES_RIGHT) | ES_CENTER);
+                SetWindowLong(editHandle, GWL_STYLE, GetWindowLong(editHandle, GWL_STYLE) & ~(ES_CENTER | ES_RIGHT));
         };
     }
     private static void LineBox(TextBox box)
@@ -892,7 +894,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
-        box.TextAlign = HorizontalAlignment.Center;
+        box.TextAlign = HorizontalAlignment.Left;
         box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 0, 6);
     }
     private static Control LimitField(string text, NumericUpDown box)
@@ -905,7 +907,8 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Check(CheckBox box, string text)
     {
-        box.TextAlign = ContentAlignment.MiddleCenter;
+        box.TextAlign = ContentAlignment.MiddleLeft;
+        box.CheckAlign = ContentAlignment.MiddleLeft;
         box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.BackColor = Color.Transparent;
         box.ForeColor = Ink; box.Font = UiFont(9.5f); box.Cursor = Cursors.Hand; box.Margin = new Padding(0, 3, 18, 5);
     }
@@ -1010,7 +1013,7 @@ internal sealed class PrivateDesktopManager : Form
             using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
         };
         notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Top; notice.MaximumSize = new Size(740, 0);
-        notice.TextAlign = ContentAlignment.MiddleCenter;
+        notice.TextAlign = ContentAlignment.MiddleLeft;
         noticeBar.Controls.Add(notice);
         notice.TextChanged += delegate { noticeBar.Visible = !string.IsNullOrWhiteSpace(notice.Text); };
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
@@ -1081,7 +1084,7 @@ internal sealed class PrivateDesktopManager : Form
         Field(profileCard, "Tunnel ID", tunnel);
         Field(profileCard, "New API key", key);
         showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Margin = new Padding(0, 2, 14, 6);
-        showKey.TextAlign = ContentAlignment.MiddleCenter;
+        showKey.TextAlign = ContentAlignment.MiddleLeft;
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(profileCard, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
@@ -1303,7 +1306,7 @@ internal sealed class PrivateDesktopManager : Form
         devices.DefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.DefaultCellStyle.SelectionForeColor = Ink;
         devices.DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
-        devices.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+        devices.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
         devices.AlternatingRowsDefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.AlternatingRowsDefaultCellStyle.SelectionForeColor = Ink;
@@ -1314,7 +1317,7 @@ internal sealed class PrivateDesktopManager : Form
         devices.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
         devices.ColumnHeadersDefaultCellStyle.Font = UiFont(8.5f, FontStyle.Bold);
         devices.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
-        devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+        devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         devices.AdvancedColumnHeadersBorderStyle.Bottom = DataGridViewAdvancedCellBorderStyle.Single;
         // Native sortable headers reserve space on one side even with no sort arrow.
@@ -1326,7 +1329,7 @@ internal sealed class PrivateDesktopManager : Form
             int inset = sort == SortOrder.None ? 3 : style.Font.Height;
             if (e.CellBounds.Width <= 2 * inset) return;
             e.Paint(e.ClipBounds, e.PaintParts & ~(DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ContentBackground));
-            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, CenteredText);
+            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, LeftText);
             if (sort != SortOrder.None) {
                 var arrow = new Rectangle(e.CellBounds.Right - inset, e.CellBounds.Top, inset, e.CellBounds.Height);
                 TextRenderer.DrawText(e.Graphics, sort == SortOrder.Ascending ? "\u25B2" : "\u25BC", style.Font, arrow, style.ForeColor, CenteredText);
