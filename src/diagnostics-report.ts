@@ -22,7 +22,7 @@ function readLogTail(filePath: string): string {
     let text = buffer.toString("utf8", 0, read);
     if (size > length) {
       const newline = text.indexOf("\n");
-      text = newline < 0 ? "" : text.slice(newline + 1);
+      if (newline >= 0) text = text.slice(newline + 1);
     }
     return text.split(/\r?\n/).slice(-300).join("\n");
   } finally {
