@@ -1,5 +1,5 @@
 // Local-only redacted diagnostic ZIP bundle generator (no cloud upload).
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { arch, freemem, homedir, platform, release, totalmem, uptime } from "node:os";
 import { join } from "node:path";
@@ -9,9 +9,13 @@ import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNode
 import { redact } from "./local.ts";
 
 function readLogTail(filePath: string): string {
+  const original = lstatSync(filePath);
+  if (!original.isFile() || original.isSymbolicLink()) return "";
   const fd = openSync(filePath, "r");
   try {
-    const size = fstatSync(fd).size;
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== original.dev || opened.ino !== original.ino) return "";
+    const size = opened.size;
     const length = Math.min(size, 256 * 1024);
     const buffer = Buffer.allocUnsafe(length);
     let read = 0;
@@ -97,7 +101,11 @@ export function buildDiagnosticsReport(appRoot: string): { reportPath: string; s
       .filter(d => d.isDirectory() && /^(?:session|local)-/.test(d.name))
       .map(d => {
         const logFile = join(runtimeDir, d.name, "events.log");
-        const mtime = existsSync(logFile) ? statSync(logFile).mtimeMs : 0;
+        let mtime = 0;
+        try {
+          const st = lstatSync(logFile);
+          if (st.isFile() && !st.isSymbolicLink()) mtime = st.mtimeMs;
+        } catch {}
         return { name: d.name, logFile, mtime };
       })
       .filter(x => x.mtime > 0)
