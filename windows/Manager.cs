@@ -280,12 +280,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         try { if (!proc.HasExited) { try { proc.StandardInput.Close(); } catch {} if (!proc.WaitForExit(400)) proc.Kill(); } } catch {}
         try { proc.Dispose(); } catch {}
     }
+    private static readonly string PowerShellExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
     private Process EnsureController()
     {
         if (controllerProcess != null && !controllerProcess.HasExited) return controllerProcess;
         StopController();
         string command = Controller.Value;
-        var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe"),
+        var psi = new ProcessStartInfo(PowerShellExe,
             "-NoLogo -NoProfile -NonInteractive -Command \"" + command + "\"") {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
@@ -1826,10 +1827,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     }
     private async Task<Dictionary<string, object>> RunUpdaterScriptAsync(string arguments, int timeoutMs)
     {
-        string pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
         string script = Path.Combine(root, @"scripts\Update-Private-Desktop.ps1");
         if (!File.Exists(script)) throw new InvalidOperationException("Update script is missing. Run Setup-Private-Desktop.cmd to repair.");
-        var psi = new ProcessStartInfo(pwsh, "-NoLogo -NoProfile -NonInteractive -File \"" + script + "\" " + arguments + " -Json") {
+        var psi = new ProcessStartInfo(PowerShellExe, "-NoLogo -NoProfile -NonInteractive -File \"" + script + "\" " + arguments + " -Json") {
             WorkingDirectory = root,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -1906,14 +1906,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private void LaunchUpdater(string arguments)
     {
         if (updateCheckRunning) { ShowError("Wait for the current update check to finish."); return; }
-        string pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
         string script = Path.Combine(root, @"scripts\Update-Private-Desktop.ps1");
         if (!File.Exists(script)) { ShowError("Update script missing. Run Setup-Private-Desktop.cmd to repair."); return; }
         using (var self = Process.GetCurrentProcess()) {
             string fullArgs = "-NoLogo -NoProfile -File \"" + script + "\" " + arguments +
                 " -WaitPid " + self.Id + " -WaitTicks " + self.StartTime.ToUniversalTime().Ticks + " -RelaunchManager" +
                 (managed ? " -Reconnect" : "");
-            Process.Start(new ProcessStartInfo(pwsh, fullArgs) {
+            Process.Start(new ProcessStartInfo(PowerShellExe, fullArgs) {
                 WorkingDirectory = root,
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Normal
