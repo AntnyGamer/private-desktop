@@ -1279,6 +1279,22 @@ internal sealed class PrivateDesktopManager : Form
         devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
         devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         devices.AdvancedColumnHeadersBorderStyle.Bottom = DataGridViewAdvancedCellBorderStyle.Single;
+        // Native sortable headers reserve space on one side even with no sort arrow.
+        devices.CellPainting += delegate(object sender, DataGridViewCellPaintingEventArgs e) {
+            if (e.RowIndex != -1 || e.ColumnIndex < 0 || SystemInformation.HighContrast) return;
+            var column = devices.Columns[e.ColumnIndex];
+            var sort = column.HeaderCell.SortGlyphDirection;
+            var style = e.CellStyle;
+            int inset = sort == SortOrder.None ? 3 : style.Font.Height;
+            if (e.CellBounds.Width <= 2 * inset) return;
+            e.Paint(e.ClipBounds, e.PaintParts & ~(DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ContentBackground));
+            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, CenteredText);
+            if (sort != SortOrder.None) {
+                var arrow = new Rectangle(e.CellBounds.Right - inset, e.CellBounds.Top, inset, e.CellBounds.Height);
+                TextRenderer.DrawText(e.Graphics, sort == SortOrder.Ascending ? "\u25B2" : "\u25BC", style.Font, arrow, style.ForeColor, CenteredText);
+            }
+            e.Handled = true;
+        };
         devices.RowTemplate.Height = 34;
         devices.RowHeadersVisible = false;
         devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
