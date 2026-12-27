@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 [CmdletBinding()]
 param([ValidateSet('Status','Start','Stop','Restart','EnableStartup')][string]$Action)
 $ErrorActionPreference='Stop'

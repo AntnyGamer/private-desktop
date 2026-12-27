@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 $ErrorActionPreference='Stop'
 $installRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()

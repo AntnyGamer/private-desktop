@@ -1,4 +1,5 @@
-﻿# Embedded local-only controller. Requests are supplied via stdin, not arguments.
+if ($PSVersionTable.PSVersion -lt [version]'7.2') { throw 'PowerShell 7.2 or newer is required.' }
+# Embedded local-only controller. Requests are supplied via stdin, not arguments.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'

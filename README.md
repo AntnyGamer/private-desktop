@@ -153,7 +153,7 @@ The **Connection** tab groups connection and startup controls on one row when sp
 
 To rotate a key, create a restricted replacement in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. This stops active work, updates the DPAPI-encrypted profile and reconnects. Never paste the key into chat. The manager checks the active local tunnel's readiness endpoint. To verify end-to-end connectivity, use a tool such as `get_config` in ChatGPT. TRUST always requires a separate manual, time-limited grant.
 
-For an existing source installation, run [scripts/Build-Private-Desktop-App.ps1](scripts/Build-Private-Desktop-App.ps1) in PowerShell 7 with `-CreateShortcuts`. The app is one executable with embedded controller/validator; backend dependencies remain in the installation directory. A copy of the executable can discover an existing managed installation via its startup task, or you can select its folder. It is not a standalone replacement for the Node/Python server.
+For an existing source installation, run [scripts/Build-Private-Desktop-App.ps1](scripts/Build-Private-Desktop-App.ps1) in PowerShell 7.2 or newer with `-CreateShortcuts`. The app is one executable with embedded controller/validator; backend dependencies remain in the installation directory. A copy of the executable can discover an existing managed installation via its startup task, or you can select its folder. It is not a standalone replacement for the Node/Python server.
 
 ## Connect via command line
 
@@ -242,11 +242,11 @@ Disconnect, close the manager and stop any peer launcher for this installation. 
 
 ## Installation and checks
 
-Use x64 Windows, PowerShell 7, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. Setup installs a checksum-verified private Node.js 26 runtime automatically; no system Node.js installation is required. The CMD setup offers to install missing PowerShell/Python with Windows Package Manager; installations require your explicit consent. Existing registered or per-user Python installations are discovered even without PATH. For guided Python installation from PowerShell, add `-OfferPythonInstall`. Install Excel only if you need native legacy XLS editing.
+Use x64 Windows, PowerShell 7.2 or newer, x64 Python 3.11 or newer with venv support, and Microsoft Edge for browser tools. Setup installs a checksum-verified private Node.js 26 runtime automatically; no system Node.js installation is required. The CMD setup offers to install missing PowerShell/Python with Windows Package Manager; installations require your explicit consent. Existing registered or per-user Python installations are discovered even without PATH. For guided Python installation from PowerShell, add `-OfferPythonInstall`. Install Excel only if you need native legacy XLS editing.
 
 Tool names and routine summaries use plain text. The console marks tunnel readiness with ✅, approval requests with 🔐 and failures with ⚠️. ChatGPT may also show a marker when a deletion, process termination, browser sign-in handoff or disconnect starts. The session log keeps detailed stage events up to its existing event limit.
 
-Clone or download the repository into a dedicated folder, stop any running Private Desktop instance in that folder, and double-click [Setup-Private-Desktop.cmd](Setup-Private-Desktop.cmd), or run from PowerShell 7 as a non-elevated user:
+Clone or download the repository into a dedicated folder, stop any running Private Desktop instance in that folder, and double-click [Setup-Private-Desktop.cmd](Setup-Private-Desktop.cmd), or run from PowerShell 7.2 or newer as a non-elevated user:
 
 ~~~powershell
 .\scripts\Setup-Private-Desktop.ps1

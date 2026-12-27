@@ -333,7 +333,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                         StopController();
                         if (attempt < maxAttempts && !controllerDisposed) continue;
                         throw new InvalidOperationException(controllerDisposed ? "The local manager is closing."
-                            : code != 0 ? "The local manager did not start. Check PowerShell 7 and the installation."
+                            : code != 0 ? "The local manager did not start. Check PowerShell 7.2 or newer and the installation."
                             : "No local status returned.");
                     }
                     var response = Json.Deserialize<Dictionary<string, object>>(result);
@@ -342,7 +342,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 } catch (IOException) {
                     StopController();
                     if (attempt < maxAttempts && !controllerDisposed) continue;
-                    throw new InvalidOperationException("The local manager did not start. Check PowerShell 7 and the installation.");
+                    throw new InvalidOperationException("The local manager did not start. Check PowerShell 7.2 or newer and the installation.");
                 } finally {
                     Array.Clear(bytes, 0, bytes.Length);
                     request.Remove("key");

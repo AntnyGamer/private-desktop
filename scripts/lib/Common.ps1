@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 function Test-ReparsePath([string]$path) {
     try { return (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { return $false }
 }

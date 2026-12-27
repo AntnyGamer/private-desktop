@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 param([switch]$FullTests,[switch]$Audit,[switch]$TypeCheck)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'lib\Common.ps1')

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 $ErrorActionPreference='Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'lib\Common.ps1')
 $installRoot = [IO.Path]::GetFullPath((Split-Path -Parent (Split-Path -Parent $PSScriptRoot))).TrimEnd('\')

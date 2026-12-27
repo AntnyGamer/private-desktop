@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 param([switch]$Desktop,[switch]$Unattended,[switch]$ManualReview,[switch]$TrustedSession,[switch]$UnrestrictedSession)
 $ErrorActionPreference = 'Stop'
 if (($Unattended -and ($ManualReview -or $TrustedSession -or $UnrestrictedSession)) -or ($ManualReview -and ($TrustedSession -or $UnrestrictedSession)) -or ($TrustedSession -and $UnrestrictedSession)){throw 'Choose one launch mode.'}
