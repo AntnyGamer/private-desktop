@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 [CmdletBinding()]
 param(
     [ValidateSet('FixedDrives','AllLocalDrives','Workspace')][string]$Scope,
@@ -19,7 +19,7 @@ if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Pri
     throw 'Run setup as a standard, non-elevated Windows user.'
 }
 if (-not [Environment]::Is64BitProcess -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::X64) {
-    throw 'Private Desktop currently requires x64 Windows and x64 PowerShell 7.'
+    throw 'Private Desktop currently requires x64 Windows and x64 PowerShell 7.2 or newer.'
 }
 
 function Test-IsInstallation([string]$path) {

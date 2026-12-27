@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
@@ -17,6 +17,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$PSStyle.OutputRendering = 'PlainText'
 . (Join-Path $PSScriptRoot 'lib\Common.ps1')
 $repo = 'AntnyGamer/private-desktop'
 $taskName = 'Private PC - reviewed connection'

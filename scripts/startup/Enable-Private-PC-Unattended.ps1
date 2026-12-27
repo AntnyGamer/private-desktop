@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 param([switch]$ManualOnly,[switch]$StartupOnly)
 if($ManualOnly -and $StartupOnly){throw "Choose one setup mode."}
 $ErrorActionPreference='Stop'

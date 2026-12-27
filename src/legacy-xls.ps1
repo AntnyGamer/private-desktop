@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 $ErrorActionPreference='Stop'
 $inputData=[Console]::In.ReadToEnd() | ConvertFrom-Json -Depth 30
 $excel=$null; $book=$null; $sheet=$null; $range=$null

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 param([switch]$Unattended,[switch]$Trusted,[switch]$Routine,[switch]$SshOnly)
 $ErrorActionPreference='Stop'
 if($Trusted -and $Routine){throw 'Choose either -Trusted or -Routine, not both.'}

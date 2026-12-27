@@ -280,12 +280,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         try { if (!proc.HasExited) { try { proc.StandardInput.Close(); } catch {} if (!proc.WaitForExit(400)) proc.Kill(); } } catch {}
         try { proc.Dispose(); } catch {}
     }
+    private static readonly string PowerShellExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
     private Process EnsureController()
     {
         if (controllerProcess != null && !controllerProcess.HasExited) return controllerProcess;
         StopController();
         string command = Controller.Value;
-        var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe"),
+        var psi = new ProcessStartInfo(PowerShellExe,
             "-NoLogo -NoProfile -NonInteractive -Command \"" + command + "\"") {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
@@ -333,7 +334,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                         StopController();
                         if (attempt < maxAttempts && !controllerDisposed) continue;
                         throw new InvalidOperationException(controllerDisposed ? "The local manager is closing."
-                            : code != 0 ? "The local manager did not start. Check PowerShell 7 and the installation."
+                            : code != 0 ? "The local manager did not start. Check PowerShell 7.2 or newer and the installation."
                             : "No local status returned.");
                     }
                     var response = Json.Deserialize<Dictionary<string, object>>(result);
@@ -342,7 +343,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 } catch (IOException) {
                     StopController();
                     if (attempt < maxAttempts && !controllerDisposed) continue;
-                    throw new InvalidOperationException("The local manager did not start. Check PowerShell 7 and the installation.");
+                    throw new InvalidOperationException("The local manager did not start. Check PowerShell 7.2 or newer and the installation.");
                 } finally {
                     Array.Clear(bytes, 0, bytes.Length);
                     request.Remove("key");
@@ -1826,10 +1827,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     }
     private async Task<Dictionary<string, object>> RunUpdaterScriptAsync(string arguments, int timeoutMs)
     {
-        string pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
         string script = Path.Combine(root, @"scripts\Update-Private-Desktop.ps1");
         if (!File.Exists(script)) throw new InvalidOperationException("Update script is missing. Run Setup-Private-Desktop.cmd to repair.");
-        var psi = new ProcessStartInfo(pwsh, "-NoLogo -NoProfile -NonInteractive -File \"" + script + "\" " + arguments + " -Json") {
+        var psi = new ProcessStartInfo(PowerShellExe, "-NoLogo -NoProfile -NonInteractive -File \"" + script + "\" " + arguments + " -Json") {
             WorkingDirectory = root,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -1855,7 +1855,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                     .Select(s => s.Trim()).LastOrDefault(s => s.StartsWith("{", StringComparison.Ordinal));
                 if (proc.ExitCode != 0 || string.IsNullOrEmpty(jsonLine)) {
                     string errLine = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(s => s.Trim()).LastOrDefault();
+                        .Select(s => System.Text.RegularExpressions.Regex.Replace(s, "\x1B\\[[0-?]*[ -/]*[@-~]", "").Trim()).LastOrDefault(s => s.Length > 0);
                     throw new InvalidOperationException(!string.IsNullOrEmpty(errLine) ? errLine : "Could not reach GitHub for updates. Check your internet connection and retry.");
                 }
                 var parsed = Json.Deserialize<Dictionary<string, object>>(jsonLine);
@@ -1906,14 +1906,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private void LaunchUpdater(string arguments)
     {
         if (updateCheckRunning) { ShowError("Wait for the current update check to finish."); return; }
-        string pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
         string script = Path.Combine(root, @"scripts\Update-Private-Desktop.ps1");
         if (!File.Exists(script)) { ShowError("Update script missing. Run Setup-Private-Desktop.cmd to repair."); return; }
         using (var self = Process.GetCurrentProcess()) {
             string fullArgs = "-NoLogo -NoProfile -File \"" + script + "\" " + arguments +
                 " -WaitPid " + self.Id + " -WaitTicks " + self.StartTime.ToUniversalTime().Ticks + " -RelaunchManager" +
                 (managed ? " -Reconnect" : "");
-            Process.Start(new ProcessStartInfo(pwsh, fullArgs) {
+            Process.Start(new ProcessStartInfo(PowerShellExe, fullArgs) {
                 WorkingDirectory = root,
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Normal

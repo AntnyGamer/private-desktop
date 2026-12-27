@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 # Exercise the WinForms app and its real embedded controller with a disposable
 # profile and local health server. Never call the machine's scheduled tasks.
 $ErrorActionPreference = 'Stop'
