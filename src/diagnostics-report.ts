@@ -1,11 +1,34 @@
 // Local-only redacted diagnostic ZIP bundle generator (no cloud upload).
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { arch, freemem, homedir, platform, release, totalmem, uptime } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import pkg from "../package.json" with { type: "json" };
 import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, sha256Hex, tunnelExePath } from "./runtime-config.ts";
 import { redact } from "./local.ts";
+
+function readLogTail(filePath: string): string {
+  const fd = openSync(filePath, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, 256 * 1024);
+    const buffer = Buffer.allocUnsafe(length);
+    let read = 0;
+    while (read < length) {
+      const count = readSync(fd, buffer, read, length - read, size - length + read);
+      if (count === 0) break;
+      read += count;
+    }
+    let text = buffer.toString("utf8", 0, read);
+    if (size > length) {
+      const newline = text.indexOf("\n");
+      text = newline < 0 ? "" : text.slice(newline + 1);
+    }
+    return text.split(/\r?\n/).slice(-300).join("\n");
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function sha256File(filePath: string): string | null {
   try {
@@ -61,9 +84,7 @@ export function buildDiagnosticsReport(appRoot: string): { reportPath: string; s
       .slice(0, 5);
     for (const s of sessions) {
       try {
-        const raw = readFileSync(s.logFile, "utf8");
-        const tail = raw.split(/\r?\n/).slice(-300).join("\n");
-        logs.push({ name: `${s.name}.log`, content: redact(tail) });
+        logs.push({ name: `${s.name}.log`, content: redact(readLogTail(s.logFile)) });
       } catch {}
     }
   } catch {}
