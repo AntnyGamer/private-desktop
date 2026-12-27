@@ -18,7 +18,7 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   await mkdir(dir);
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=folder+"/text.txt";
-  const initial="1234567😀é\n"+"needle\n".repeat(3001);
+  const initial="1234567😀é\n"+"needle\n".repeat(10001);
   const made=await change(file,"create",initial);
   let offset=0,assembled="";
   do {
@@ -30,7 +30,7 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   }while(true);
   assert.equal(assembled,initial);
   await assert.rejects(()=>change(file,"replace","unwanted","0".repeat(64)),/File changed/);
-  assert.equal((await readText(file,0,48000)).sha256,made.sha256);
+  assert.equal((await readText(file,0,Buffer.byteLength(initial))).sha256,made.sha256);
   await writeFile(join(dir,"invalid.txt"),Buffer.from([0xc3,0x28]));
   await assert.rejects(()=>readText(folder+"/invalid.txt",0,100),/Invalid UTF-8/);
   await writeFile(join(dir,"invalid-utf16.txt"),Buffer.from([0xff,0xfe,0xff]));
@@ -47,8 +47,8 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   for(let i=0;i<100&&!page.done;i++){await pause(50);page=searches.page(s.search,0,1);}
   assert.equal(page.done,true);
   assert.equal(page.truncated,true);
-  assert.equal(page.available,3000);
-  assert.equal(searches.page(s.search,2999,1).next,null);
+  assert.equal(page.available,10000);
+  assert.equal(searches.page(s.search,9999,1).next,null);
 });
 
 test("terminal completed timing stable and out-of-range cursor rejected",async t=>{

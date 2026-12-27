@@ -157,7 +157,7 @@ async function main() {
           continue;
         }
 
-        if (d.isDirectory() && /^(?:node-stage-|node-broken-|tunnel-install-|tunnel-broken-|search-install-|search-broken-|update-stage-|legacy-xls-|manager-test-)/.test(d.name)) {
+        if (d.isDirectory() && /^(?:node-stage-|node-broken-|tunnel-install-|tunnel-broken-|search-install-|search-broken-|update-stage-|archive-stage-[0-9a-f-]{36}$|legacy-xls-|manager-test-)/.test(d.name)) {
           if (protectedStage && resolve(full).toLowerCase() === protectedStage) continue;
           if (now - st.mtimeMs > TEMP_GRACE_MS) {
             await rm(full, { recursive: true, force: true }).catch(() => {});

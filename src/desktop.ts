@@ -2,11 +2,12 @@ import pkg from "../package.json" with { type: "json" };
 import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Audit } from "./probe.ts";
-import { policy, redact, Refusal, ApprovalFailure, reject, root, authorizedFolders, closeGuardPool, runWithUnrestricted } from "./local.ts";
-import { readBatch, makeTree, transferBatch, browse, directoryTree, readText, readLines, readLinesBatch, editFiles, replaceInFiles, organize, change, binary, putBinary, copyRegular, removeRegular, removeBatch, removeDirectory, diffFiles, countTextLines, documentExtensions, imageExtensions } from "./files.ts";
+import { policy, redact, Refusal, ApprovalFailure, reject, root, file, authorizedFolders, closeGuardPool, runWithUnrestricted } from "./local.ts";
+import { defaultSearchMiB, maxSearchLimit, bufferedSearchMiB, literalSearchMiB, readBatch, makeTree, transferBatch, browse, directoryTree, readText, readLines, readLinesBatch, editFiles, replaceInFiles, organize, change, binary, putBinary, copyRegular, removeRegular, removeBatch, removeDirectory, diffFiles, countTextLines, documentExtensions, imageExtensions } from "./files.ts";
 import {routineCommand,routineGitHubWrite,savedWorkspaceCommand,Reviews,reviewMs,reviewUI,uuid,type Decision} from "./terminal-review.ts";
-import { Sessions, processes } from "./sessions.ts";
-import { Searches, formatOp, formatInfo, archiveOp, pdfSource, ImageResult, systemInfo, localDriveInfo, processInfo, killReviewedProcess, setLocalLimit, closeFormatWorkers, readSqlite } from "./extras.ts";
+import { Sessions, processes, defaultTerminalChars } from "./sessions.ts";
+import { archiveMaxMiB,archiveMaxFiles,defaultSearchPage,Searches, formatOp, formatInfo, archiveOp, pdfSource, ImageResult, systemInfo, localDriveInfo, processInfo, killReviewedProcess, setLocalLimit, closeFormatWorkers, readSqlite } from "./extras.ts";
+import { sha256Hex } from "./runtime-config.ts";
 import { randomUUID } from "node:crypto";
 import {verifyRipgrep} from "./regex.ts";
 import {extname} from "node:path";
@@ -14,12 +15,17 @@ import { publicUrl } from "./url.ts";
 import { peers, peerRequest, PeerReview } from "./peer.ts";
 import { allowedPeerTool } from "./peer-rpc.ts";
 import { editLegacyXls } from "./legacy-xls.ts";
-import {BrowserSessions,BrowserFailure,browserWaitStates} from "./browser.ts";
+import {BrowserSessions,BrowserFailure,browserWaitStates,isolatedMinutes,attachedMinutes} from "./browser.ts";
 import {serverIcon,toolPresentation,activityRequest,activityResult,localCommandPreview} from "./presentation.ts";
 
+const duration=(m:typeof isolatedMinutes)=>m.idle+" min idle, "+m.max+" min maximum";
+const directoryPageLimit=1000, binaryPageBytes=72000, binaryWriteChars=262144;
 const path=z.string().min(1).max(8192).describe("Authorized path (. for root).");
 const offset=z.int().min(0).default(0);
 const limit=z.int().min(1).max(150).default(50);
+const searchPage=z.int().min(1).max(500).default(defaultSearchPage);
+const defaultTextBytes=24000, defaultDirectoryPage=200;
+const textPageBytes=z.int().min(8).max(96000).default(defaultTextBytes);
 const session=uuid.describe("Session ID.");
 const wait_ms=z.int().min(0).max(60000).default(1500).describe("Max wait ms.");
 const share_text_output=z.boolean().optional().describe("Combine approval for launch/input and output text (default); false reviews output separately.");
@@ -28,7 +34,7 @@ const terminalPage={
   wait_ms,wait_for,
   plain_text:z.boolean().default(false).describe("Strip ANSI; cursors count raw text."),
   idle_ms:z.int().min(100).max(5000).default(350),
-  max_chars:z.int().min(128).max(96000).default(12000).describe("Characters per page (default 12000). Use next for remaining output.")
+  max_chars:z.int().min(128).max(96000).default(defaultTerminalChars).describe("Characters per page. Use next for remaining output.")
 };
 const outputOptions=(a:{plain_text:boolean;idle_ms:number;max_chars:number;filter?:string;invert?:boolean})=>({plain:a.plain_text,idleMs:a.idle_ms,maxChars:a.max_chars,filter:a.filter,invert:a.invert});
 const transferFields={
@@ -36,7 +42,13 @@ const transferFields={
   additional:z.array(z.strictObject({path,destination:path})).max(31).optional()
     .describe("Extra ordered transfers; stops at first error.")
 };
-const hash=z.string().regex(/^[0-9a-f]{64}$/).optional();
+const shaRequired=z.string().regex(/^[0-9a-f]{64}$/);
+const hash=shaRequired.optional();
+const uploadBudget=policy.editMiB*1024*1024;
+const uploadChunk=z.strictObject({
+  id:uuid.optional(),offset:z.int().min(0),total_bytes:z.int().min(1).max(uploadBudget),
+  content_sha256:shaRequired,cancel:z.boolean().default(false)
+});
 const cells=z.array(z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(100)).max(1000);
 const sheetsSchema=z.record(z.string().min(1).max(31),cells);
 const regularFormat=z.enum(["auto","text","docx","xlsx","xls"]).default("auto");
@@ -49,9 +61,9 @@ function detectFormat(path:string,format:string,images=false){
 }
 const docPagination={
   document_offset:offset,
-  document_limit:z.int().min(1).max(5).default(2),
+  document_limit:z.int().min(1).max(10).default(2),
   text_offset:z.int().min(0).default(0),
-  text_limit:z.int().min(100).max(12000).default(12000),
+  text_limit:z.int().min(100).max(24000).default(12000),
   table_row_offset:offset,table_row_limit:z.int().min(1).max(100).default(20),
   table_column_offset:offset,table_column_limit:z.int().min(1).max(50).default(10)
 };
@@ -75,7 +87,7 @@ export function isExecutableBinary(filePath:string,base64:string):boolean{
   return prefix.length>=2&&prefix[0]===0x23&&prefix[1]===0x21;
 }
 // Routine tools never authorize a general shell. The two narrow local command checks run separately.
-const routineTools=new Set(["file_info","read_files","read_file","read_file_lines","list_directory","diff_files","archive_files","read_sqlite","start_search","get_more_search_results","stop_search","write_file","edit_files","replace_in_files","create_directory","transfer_file","read_docx_xml","edit_docx","write_pdf","edit_spreadsheet","list_active","stop_process","resize_terminal","list_processes","list_devices","list_local_drives","browser_close","browser_snapshot","browser_wait","browser_scroll","browser_navigate","get_config","list_remote_tool_calls","get_local_help"]);
+const routineTools=new Set(["file_job","file_info","read_files","read_file","read_file_lines","list_directory","diff_files","archive_files","read_sqlite","start_search","get_more_search_results","stop_search","write_file","edit_files","replace_in_files","create_directory","transfer_file","read_docx_xml","edit_docx","write_pdf","edit_spreadsheet","list_active","stop_process","resize_terminal","list_processes","list_devices","list_local_drives","browser_close","browser_snapshot","browser_wait","browser_scroll","browser_navigate","get_config","list_remote_tool_calls","get_local_help"]);
 export function needsReview(name:string,trusted:boolean,routine:boolean,alwaysReview:boolean,external:boolean) {
   return alwaysReview || (!trusted && !(!external && (readOnlyMetaTools.has(name) || reviewExemptTools.has(name))) && !(routine && !external && routineTools.has(name)));
 }
@@ -106,6 +118,42 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
   const reviews=new Reviews();
   // Keep sensitive deliveries in memory briefly so a lost response is recoverable.
   const deliveries=new Map<string,{text:string;image?:ImageResult;expires:number}>();
+  // Keep incomplete uploads private to this host. Only the verified final buffer reaches putBinary.
+  const uploads=new Map<string,{path:string;expected?:string;digest:string;data:Buffer;next:number;expires:number}>();
+  async function writeBinary(path:string,base64:string,expected:string|undefined,chunk:z.output<typeof uploadChunk>|undefined,signal:AbortSignal){
+    const bytes=Buffer.from(base64,"base64");
+    if(!chunk)return putBinary(path,bytes,expected,signal);
+    pruneResults();
+    const {id,offset,total_bytes,content_sha256,cancel}=chunk;
+    const pending=id?uploads.get(id):undefined;
+    if(id&&!pending)reject("Unknown or expired upload.");
+    if(pending&&(pending.path!==path||pending.expected!==expected||pending.digest!==content_sha256||pending.data.length!==total_bytes))
+      reject("Upload path, size or digest changed.");
+    if(cancel){
+      if(!id||bytes.length)reject("Cancellation requires an upload id and empty base64.");
+      uploads.delete(id);
+      return {cancelled:true};
+    }
+    if(!bytes.length||offset!==(pending?.next??0)||offset+bytes.length>total_bytes)
+      reject("Expected a nonempty chunk at the next byte offset within the declared size.");
+    if(!pending){
+      file(path); // Validate scope before reserving the upload buffer.
+      let reserved=0;
+      for(const upload of uploads.values())reserved+=upload.data.length;
+      if(uploads.size>=4||total_bytes>uploadBudget-reserved)reject("Pending uploads exceed the shared editing budget. Finish or cancel another upload.");
+    }
+    const data=pending?.data??Buffer.alloc(total_bytes);
+    bytes.copy(data,offset);
+    const next=offset+bytes.length;
+    if(next<total_bytes){
+      const upload=id??randomUUID(),expires=Date.now()+reviewMs;
+      uploads.set(upload,{path,expected,digest:content_sha256,data,next,expires});
+      return {upload,next,complete:false,expires:new Date(expires).toISOString()};
+    }
+    if(id)uploads.delete(id);
+    if(sha256Hex(data)!==content_sha256)reject("Upload digest mismatch. Discarded without writing.");
+    return {...await putBinary(path,data,expected,signal),complete:true,next:null};
+  }
   const sessions=new Sessions();
   const searches=new Searches();
   const started=Date.now();
@@ -119,15 +167,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
   let resultBytes=0;
   function pruneResults() {
     const now=Date.now();
+    for(const [id,j] of jobs)if(j.finished!==undefined&&j.finished+30*60000<=now)jobs.delete(id);
+    for(const [id,item] of uploads)if(item.expires<=now)uploads.delete(id);
     for(const [id,item] of deliveries)if(item.expires<=now)deliveries.delete(id);
     for(const [id,result] of results) if(result.expires<=now) {
       resultBytes-=result.bytes;results.delete(id);
     }
   }
-  const cleanup=setInterval(pruneResults,30000);cleanup.unref();
   function remember(id:string,text:string,bytes=Buffer.byteLength(text)) {
     pruneResults();
-    if(bytes>512000||text.length>125000)return;
+    if(text.length>125000)return;
     while(results.size>=80 || resultBytes+bytes>8*1024*1024) {
       const oldest=results.keys().next().value;
       if(!oldest)break;
@@ -136,6 +185,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     results.set(id,{text,bytes,expires:Date.now()+30*60*1000});resultBytes+=bytes;
   }
   const shutdown=new AbortController();
+  type FileJob={id:string;kind:string;created:number;controller:AbortController;finished?:number;
+    state:"running"|"completed"|"cancelled"|"timed_out"|"failed";result?:unknown;error?:string};
+  const jobs=new Map<string,FileJob>();
+  const cleanup=setInterval(pruneResults,30000);cleanup.unref();
+  const jobInfo=(j:FileJob)=>({job:j.id,kind:j.kind,state:j.state,elapsedMs:(j.finished??Date.now())-j.created,
+    cancellationRequested:j.controller.signal.aborted});
+  const background=z.boolean().default(false).describe("Return a job ID immediately. Poll or cancel via file_job. A running job holds the file write queue until it finishes.");
   let shutdownTimer:ReturnType<typeof setTimeout>|undefined;
   let writes=Promise.resolve();
   // Reuse compiled Zod schemas and presentation metadata across stateless HTTP POSTs.
@@ -189,8 +245,9 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           const verifiedDelete=routine&&name==="delete_file"&&policy.writable&&policy.autoDeleteVerifiedFiles;
           const autoPreview=routine&&policy.autoPreviewAuthorizedFiles&&isReadPreview;
           const autoBrowser=routine&&policy.autoBrowserActions&&name==="browser_action";
+          const largeArchive=name==="archive_files"&&(args.max_mib>128||args.max_files>1000);
           const autoBinaryRead=routine&&name==="read_binary";
-          const autoBinaryWrite=routine&&name==="write_binary"&&typeof args.path==="string"&&typeof args.base64==="string"&&!isExecutableBinary(args.path,args.base64);
+          const autoBinaryWrite=routine&&name==="write_binary"&&!args.upload&&typeof args.path==="string"&&typeof args.base64==="string"&&!isExecutableBinary(args.path,args.base64);
           const autoPublicFetch=routine&&name==="read_url"&&args.share_text_output!==false;
           const autoPeerStatus=routine&&name==="device_status"&&args.share_text_output!==false;
           const autoBrowserOpen=routine&&name==="browser_open";
@@ -265,7 +322,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               if(name==="browser_open")browserSessions.validateOpen(args.url,args.additional_origins,args.headless,args.manual_sign_in);
               if(name==="browser_attach"){
                 if(args.list_tabs){if(args.url!==undefined)reject("Omit url when list_tabs=true.");}
-                else{if(!args.url)reject("Provide url to attach, or set list_tabs=true.");browserSessions.validateAttach(args.url,args.match);}
+                else{if(args.offset)reject("offset requires list_tabs=true.");if(!args.url)reject("Provide url to attach, or set list_tabs=true.");browserSessions.validateAttach(args.url,args.match);}
               }
               const resumeScope=name==="browser_resume"?browserSessions.validateResume(args.browser):undefined;
               if(name==="browser_action"){
@@ -342,16 +399,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               }else if(automatic){
                 totals.automaticDiagnostics++;
                 event("approval.not_required","phase=request | scope=local_diagnostic");
-              }else if(!outputOnly && !sharedSession && !statusOnly && needsReview(name,trusted,routine,alwaysReview||spreadsheetAlwaysReview,external)){
+              }else if(!outputOnly && !sharedSession && !statusOnly && needsReview(name,trusted,routine,alwaysReview||spreadsheetAlwaysReview||largeArchive||args.background===true,external)){
                 const action=(publicFetchCombined?"REQUEST AND SHARE URL   ":peerStatusCombined?"REQUEST AND SHARE DEVICE STATUS   ":previewCombined?"REQUEST AND SHARE PREVIEW   ":combined?"REQUEST AND SHARE TEXT   ":"REQUEST   ")+name;
                 const details={workspace:root,devices:approvedPeers,arguments:combinedStart||combinedInput?{...args,share_text_output:combined}:args,
                   ...(name==="browser_attach"?{consent:args.list_tabs
                     ?"List only HTTPS origins and redacted titles of open tabs in your existing "+args.engine+" browser, then disconnect immediately. No paths, query strings, fragments, cookies, or page bodies are read. The browser may show its own permission prompt."
-                    :"Connect to your existing signed-in "+args.engine+" browser tab "+(args.match==="origin"?"at the explicitly approved HTTPS origin, regardless of path, only if exactly one tab matches.":"at the exact requested HTTPS address.")+" The browser may show its own permission prompt. In ROUTINE mode, visible page inspection and same-site navigation"+(policy.autoBrowserActions?" and ordinary non-credential clicks/fills":"")+" are allowed for up to 20 minutes"+(policy.autoBrowserActions?".":"; clicks and edits require review in ChatGPT.")+" "+(routine&&args.share_screenshots?"This approval also authorizes screenshot sharing for this single signed-in tab until the session closes or expires. Screenshots may contain private information. ":"Each screenshot requires separate approval. ")+"This tab retains its normal network and login state. Private Desktop does not provide raw DevTools commands, passwords, cookies or session tokens."}:{}),
+                    :"Connect to your existing signed-in "+args.engine+" browser tab "+(args.match==="origin"?"at the explicitly approved HTTPS origin, regardless of path, only if exactly one tab matches.":"at the exact requested HTTPS address.")+" The browser may show its own permission prompt. In ROUTINE mode, visible page inspection and same-site navigation"+(policy.autoBrowserActions?" and ordinary non-credential clicks/fills":"")+" are allowed ("+duration(attachedMinutes)+", including recovery)"+(policy.autoBrowserActions?".":"; clicks and edits require review in ChatGPT.")+" "+(routine&&args.share_screenshots?"This approval also authorizes screenshot sharing for this single signed-in tab until the session closes or expires. Screenshots may contain private information. ":"Each screenshot requires separate approval. ")+"This tab retains its normal network and login state. Private Desktop does not provide raw DevTools commands, passwords, cookies or session tokens."}:{}),
                   ...(spreadsheetExt==="xls"?{consent:"Edit values in an existing legacy XLS workbook using locally installed Microsoft Excel on a temporary copy. Macros and external links are refused."}:{}),
                   ...(spreadsheetExt==="xlsm"?{consent:"Edit an existing XLSM range without executing macros. Existing VBA is retained where supported; advanced workbook fidelity is not guaranteed."}:{}),
                   ...(resumeScope?{consent:"Only approve after completing sign-in yourself and checking the visible page. This resumes ChatGPT page inspection and approved interactions on "+resumeScope.origin+". Authenticated page text can contain private information. "+(resumeScope.shareScreenshots?"This also authorizes screenshot sharing for this session.":"Each screenshot requires separate approval.")}:{}),
-                  ...(name==="browser_open"?{consent:args.manual_sign_in?"Open a visible temporary Edge window for you to sign in locally. Same-origin sign-in requests are enabled during handoff; ChatGPT cannot read, capture or interact with the page until you separately approve browser_resume. The existing browser profile is not accessed.":"Open an isolated Edge window. In ROUTINE mode, allow ChatGPT to navigate and read visible webpage text, element labels and ordinary same-site link destinations on this exact website for up to 20 minutes. Page text can contain private information. Additional listed origins are for resources only. "+(policy.autoBrowserActions?"Ordinary non-credential clicks and fills on this origin run automatically. ":"Clicks and form edits require separate approval. ")+(routine&&args.share_screenshots?"This also authorizes sharing screenshots of this isolated session until it closes or expires. Screenshots can contain private information despite best-effort masking. ":"Each screenshot requires separate approval. ")+"Your existing browser profile is not accessed."}:{}),
+                  ...(name==="browser_open"?{consent:args.manual_sign_in?"Open a visible temporary Edge window for you to sign in locally. Same-origin sign-in requests are enabled during handoff; ChatGPT cannot read, capture or interact with the page until you separately approve browser_resume. The existing browser profile is not accessed. Session duration is "+duration(isolatedMinutes)+".":"Open an isolated Edge window. In ROUTINE mode, allow ChatGPT to navigate and read visible webpage text, element labels and ordinary same-site link destinations on this exact website ("+duration(isolatedMinutes)+"). Page text can contain private information. Additional listed origins are for resources only. "+(policy.autoBrowserActions?"Ordinary non-credential clicks and fills on this origin run automatically. ":"Clicks and form edits require separate approval. ")+(routine&&args.share_screenshots?"This also authorizes sharing screenshots of this isolated session until it closes or expires. Screenshots can contain private information despite best-effort masking. ":"Each screenshot requires separate approval. ")+"Your existing browser profile is not accessed."}:{}),
                   ...(peerStatusCombined?{consent:"Authorize checking connectivity and sharing the requested device status (including tool inventory when requested) for the exact registered peer IDs listed. No remote filesystem or terminal commands are requested."}:{}),
                   ...(previewCombined?{consent:"Authorize this exact read-only preview request AND sharing its resulting content with ChatGPT. The contents are not known in advance and may contain private information. Deny if you do not want the requested preview shared."}:{}),
                   ...(publicFetchCombined?{consent:"Approve this exact unauthenticated public HTTPS fetch, including validated public redirects, AND sharing the resulting text with ChatGPT. The response is not known in advance. Deny if the URL or content may be private."}:{}),
@@ -404,7 +461,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               signal=requestSignal;
               const image=data instanceof ImageResult?data:undefined;
               const text=JSON.stringify(image?image.metadata:data,(_key,value)=>typeof value==="string"?redact(value):value);
-              if(text.length>130000 || Buffer.byteLength(text)>512000) reject("Result too large. Use a smaller page.");
+              if(text.length>130000) reject("Result too large. Use a smaller page.");
               // Recheck the grant after a long poll; approved interactive input can revoke it concurrently.
               const returnedFrom=data&&typeof data==="object"&&"returnedFrom" in data&&typeof data.returnedFrom==="number"?data.returnedFrom:undefined;
               const outputGrant=returnedFrom!==undefined&&((combined&&!!recoverSession&&sessions.canShare(recoverSession,returnedFrom))||(sharedSession&&sessions.canShare(args.session,returnedFrom)));
@@ -465,7 +522,35 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         return await Promise.race([run,cancelled.promise]);
       } finally {signal.removeEventListener("abort",abort);}
     }
-    tool("file_info","Inspect up to 64 authorized paths. Returns timestamps, size, change stamps, optional SHA-256, text lineCount (<2 MiB), and format-aware metadata (PDF title/author/pages, DOCX counts, Excel sheet dimensions).",{
+    // Explicit background jobs outlive a single HTTP request, never host shutdown.
+    async function fileWork(kind:string,detach:boolean,signal:AbortSignal,operation:(s:AbortSignal)=>Promise<unknown>){
+      if(!detach)return modify(signal,()=>operation(signal));
+      signal.throwIfAborted();
+      if(!fullAccess&&!policy.writable)reject("File edits are disabled in local settings.");
+      if(Array.from(jobs.values()).some(j=>j.state==="running"))reject("Another background file job is active.");
+      if(jobs.size>=16)jobs.delete(jobs.keys().next().value!);
+      const job:FileJob={id:randomUUID(),kind,created:Date.now(),controller:new AbortController(),state:"running"};
+      jobs.set(job.id,job);
+      const timeout=AbortSignal.timeout((policy.processMinutes??policy.sessionMinutes)*60000);
+      const work=AbortSignal.any([timeout,shutdown.signal,job.controller.signal]);
+      void modify(work,()=>operation(work)).then(result=>{
+        job.state="completed";
+        job.result=result;
+      },err=>{
+        job.state=timeout.aborted?"timed_out":work.aborted?"cancelled":"failed";
+        job.error=err instanceof Refusal?err.message:"Check the destination before retrying. Files already committed are retained.";
+      }).finally(()=>{job.finished=Date.now();});
+      return jobInfo(job);
+    }
+    tool("file_job","Check a background copy or archive job. Set cancel=true to request cancellation. Committed files remain in place. Check the final state before retrying.",{
+      job:uuid,cancel:z.boolean().default(false)
+    },false,async a=>{
+      pruneResults();
+      const j=jobs.get(a.job)??reject("Unknown or expired file job.");
+      if(a.cancel&&j.state==="running")j.controller.abort();
+      return {...jobInfo(j),result:j.result,error:j.error};
+    });
+    tool("file_info","Inspect up to 64 authorized paths. Returns timestamps, size, change stamps, optional SHA-256, text lineCount (≤2 MiB), and format-aware metadata (PDF title/author/pages, DOCX counts, Excel sheet dimensions).",{
       paths:z.array(path).min(1).max(64),include_sha256:z.boolean().default(false),include_format_info:z.boolean().default(true),continue_on_error:z.boolean().default(false)
     },true,async(a,s)=>{
       const rows=await readBatch(a.paths,s,a.continue_on_error,undefined,a.include_sha256) as Record<string,unknown>[];
@@ -477,11 +562,11 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           const rowPath=row.path;
           const ext=extname(rowPath).toLowerCase();
           if(documentExtensions.has(ext)){
-            if(formatTasks.length>=16)continue;
-            formatTasks.push(async()=>{try{const meta=await formatInfo(rowPath,s);if(meta)row.formatInfo=meta;}catch{}});
-          }else if(lineTasks.length<32&&typeof row.bytes==="number"&&row.bytes<=2*1024*1024){
-            lineTasks.push(async()=>{try{const lc=await countTextLines(rowPath,s);if(lc!==undefined)row.lineCount=lc;}catch{}});
-          }
+            if(formatTasks.length>=16){row.formatInfoSkipped="Batch limit. Request this file in a smaller batch.";continue;}
+            formatTasks.push(async()=>{try{const meta=await formatInfo(rowPath,s);if(meta)row.formatInfo=meta;else row.formatInfoSkipped="Unavailable";}catch{row.formatInfoSkipped="Unreadable or exceeds format limits";}});
+          }else if(typeof row.bytes==="number"&&row.bytes<=2*1024*1024){
+            lineTasks.push(async()=>{try{const lc=await countTextLines(rowPath,s);if(lc!==undefined)row.lineCount=lc;else row.lineCountSkipped="Not text";}catch{row.lineCountSkipped="Unreadable";}});
+          }else row.lineCountSkipped="Exceeds 2 MiB";
         }
         const runBatched=async(tasks:(()=>Promise<void>)[],width:number)=>{
           for(let i=0;i<tasks.length;i+=width){
@@ -493,16 +578,16 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       }
       return rows;
     });
-    tool("read_files","Read up to 32 text files (UTF-8 or UTF-16 BOM) sharing a dynamic 48 KiB byte budget so tiny files leave headroom for larger ones. Use next per file. Negative byte offset reads tail; known_stamp skips unchanged single files.",{
-      paths:z.array(path).min(1).max(32),byte_offset:z.int().default(0),bytes:z.int().min(8).max(96000).default(12000),
+    tool("read_files","Read up to 32 text files (UTF-8 or UTF-16 BOM) sharing a dynamic 48,000 byte budget so tiny files leave headroom for larger ones. Use next per file. Negative byte offset reads tail; known_stamp skips unchanged single files.",{
+      paths:z.array(path).min(1).max(32),byte_offset:z.int().default(0),bytes:textPageBytes,
       known_stamp:z.string().optional(),continue_on_error:z.boolean().default(false)
     },true,(a,s)=>{
       if(a.known_stamp!==undefined&&a.paths.length!==1)reject("known_stamp requires exactly one file.");
       const size=a.paths.length===1?a.bytes:Math.min(a.bytes,48000);
       return readBatch(a.paths,s,a.continue_on_error,{offset:a.byte_offset,length:size,stamp:a.known_stamp,totalBudget:48000});
     });
-    tool("list_directory","List files/directories with metadata, or set format=tree for a compact indented summary (skips node_modules/.git/dist/build/__pycache__ by default).",{path:path.default("."),offset,limit:z.int().min(1).max(500).optional(),recursive:z.boolean().default(false),depth:z.int().min(1).max(128).optional(),format:z.enum(["list","tree"]).default("list"),exclude_directories:z.array(z.string().min(1).max(128)).max(64).optional()},true,
-      (a,s)=>a.format==="tree"?directoryTree(a.path,a.depth??3,a.limit??500,a.exclude_directories,s):browse(a.path,undefined,false,a.recursive,a.offset,a.limit??100,s,a.depth,a.exclude_directories));
+    tool("list_directory","List files/directories with metadata, or set format=tree for a compact indented summary (skips node_modules/.git/dist/build/__pycache__ by default).",{path:path.default("."),offset,limit:z.int().min(1).max(directoryPageLimit).optional(),recursive:z.boolean().default(false),depth:z.int().min(1).max(128).optional(),format:z.enum(["list","tree"]).default("list"),exclude_directories:z.array(z.string().min(1).max(128)).max(64).optional()},true,
+      (a,s)=>a.format==="tree"?directoryTree(a.path,a.depth??3,a.limit??500,a.exclude_directories,s,a.offset):browse(a.path,undefined,false,a.recursive,a.offset,a.limit??defaultDirectoryPage,s,a.depth,a.exclude_directories));
     tool("write_file","Create, append or replace a UTF-8 text file. Auto-detect DOCX text creation and XLSX/XLS workbook creation from named-sheet JSON (use write_pdf for PDFs). Documents cannot be appended; XLSM creation is refused. Replacement requires full SHA-256.",{
       path,format:regularFormat,mode:z.enum(["create","append","replace"]),content:z.string(),sha256:hash
     },false,(a,s)=>modify(s,async()=>{
@@ -540,25 +625,35 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       apply:z.boolean().default(false),
       expected_files:z.array(z.strictObject({path,sha256:z.string().regex(/^[0-9a-f]{64}$/)})).min(1).max(50).optional()
     },false,(a,s)=>a.apply?modify(s,()=>replaceInFiles(a,s)):replaceInFiles(a,s));
-    tool("read_sqlite","Inspect an authorized .sqlite/.sqlite3/.db/.db3 database read-only (tables, schema, or bounded SELECT/WITH/EXPLAIN query enforced by SQLite's C authorizer and a 3-second deadline).",{
+    tool("read_sqlite","Inspect an authorized .sqlite/.sqlite3/.db/.db3 database read-only (tables, schema, or bounded SELECT/WITH/EXPLAIN query enforced by SQLite's C authorizer and a 3-second deadline). Use offset and next for tables/schema. Use SQL ORDER BY and LIMIT for query pages.",{
       path,action:z.enum(["tables","schema","query"]).default("tables"),
       table:z.string().max(200).optional(),query:z.string().max(8000).optional(),
-      limit:z.int().min(1).max(500).default(100),include_internal:z.boolean().default(false)
-    },true,(a,s)=>readSqlite(a.path,{action:a.action,table:a.table,query:a.query,limit:a.limit,include_internal:a.include_internal},s));
+      offset,limit:z.int().min(1).max(500).optional(),include_internal:z.boolean().default(false)
+    },true,(a,s)=>readSqlite(a.path,{action:a.action,table:a.table,query:a.query,offset:a.offset,limit:a.limit,include_internal:a.include_internal},s));
     tool("diff_files","Compute a bounded Myers unified diff between two authorized text files (other_path) or between a file and proposed content.",{
       path,other_path:path.optional(),content:z.string().max(500000).optional(),context_lines:z.int().min(0).max(10).default(3)
     },true,(a,s)=>diffFiles(a.path,a.other_path,a.content,a.context_lines,s));
-    tool("archive_files","List, create, or safely extract .zip, .tar, .tar.gz, or .tgz archives (supports directories in entries on create; no encryption, symlinks, traversal, or overwrites; up to 1000 files / 128 MiB).", {
-      action:z.enum(["list","create","extract"]),path,
+    tool("archive_files","List, create, or safely extract .zip, .tar, .tar.gz, or .tgz archives (supports directories in entries on create; no encryption, symlinks, traversal, or overwrites; defaults to 1000 files / 128 MiB. Larger operations use private temporary disk space).", {
+      action:z.enum(["list","create","extract"]),path,background,
       target:path.optional().describe("Extraction directory (extract)."),
-      entries:z.array(path).min(1).max(200).optional().describe("Files or directories to add (create)."),
-      offset,limit:z.int().min(1).max(200).default(100),sha256:hash
-    },false,(a,s)=>a.action==="list"?archiveOp("list",a.path,{offset:a.offset,limit:a.limit},s):modify(s,()=>archiveOp(a.action,a.path,{target:a.target,entries:a.entries,sha256:a.sha256},s)));
+      max_mib:z.int().min(1).max(archiveMaxMiB).default(128),max_files:z.int().min(1).max(archiveMaxFiles).default(1000),
+      entries:z.array(path).min(1).max(1000).optional().describe("Files or directories to add (create)."),
+      offset,limit:z.int().min(1).max(500).default(100),sha256:hash
+    },false,async(a,s)=>{
+      if(a.action==="list"){
+        if(a.background)reject("Use foreground pagination for archive lists.");
+        return archiveOp("list",a.path,a,s);
+      }
+      return fileWork("archive_"+a.action,a.background,s,work=>archiveOp(a.action,a.path,a,work));
+    });
     tool("create_directory","Create a directory. Set recursive to create missing parents and accept existing folders.",{
       path,recursive:z.boolean().default(false)
     },false,(a,s)=>modify(s,()=>a.recursive?makeTree(a.path,s):organize(a.path,undefined,s)));
-    tool("transfer_file","Copy (streaming, SHA-256, up to 1 GiB each) or move/rename up to 32 items without overwriting. Directory moves stay on one drive.",{mode:z.enum(["copy","move"]),...transferFields},false,
-      (a,s)=>modify(s,()=>a.additional?.length?transferBatch([a,...a.additional],a.mode==="move",s):a.mode==="move"?organize(a.path,a.destination,s):copyRegular(a.path,a.destination,s)));
+    tool("transfer_file","Copy (streaming, SHA-256, limited by available space and call deadline) or move/rename up to 32 items without overwriting. Directory moves stay on one drive.",{mode:z.enum(["copy","move"]),background,...transferFields},false,
+      async(a,s)=>{
+        if(a.background&&(a.mode!=="copy"||a.additional?.length))reject("Only single-file copies support background transfer.");
+        return fileWork("copy",a.background,s,work=>a.additional?.length?transferBatch([a,...a.additional],a.mode==="move",work):a.mode==="move"?organize(a.path,a.destination,work):copyRegular(a.path,a.destination,work));
+      });
     tool("start_process","Start PowerShell, cmd or SSH. Omit command for a persistent shell; use terminal=native for ConPTY. Local pipe commands wait for exit by default; native and SSH sessions wait for a prompt hint. Override wait_for as needed. UNRESTRICTED runs all commands/SSH automatically. ROUTINE runs recognized safe read-only diagnostics, gh/git reads (including safe compound chains) and owner-saved workspace commands automatically (plus supported GitHub CLI mutations if locally enabled); other commands need ChatGPT review. SSH uses an existing OpenSSH host or user@host without credentials.",{
       shell:z.enum(["powershell","cmd","ssh"]),command:z.string().optional(),host:z.string().optional(),cwd:path.optional().describe("Local working directory (default: workspace)."),terminal:z.enum(["pipe","native"]).default("pipe"),columns:z.int().min(20).max(300).default(120),rows:z.int().min(5).max(100).default(30),...terminalPage,wait_for:z.enum(["output","exit","prompt","idle"]).optional().describe("Default: exit for local pipe commands, prompt for native/SSH, output otherwise."),share_text_output
     },false,(a,s,_p,hardened)=>sessions.start(a.shell,a.command,a.host,a.wait_ms,s,a.wait_for??(a.terminal==="native"||a.shell==="ssh"?"prompt":a.command?"exit":"output"),fullAccess?true:!trusted&&a.share_text_output,a.cwd,a.terminal,a.columns,a.rows,outputOptions(a),hardened),true);
@@ -576,11 +671,12 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       share_text_output
     },false,(a,s)=>sessions.input(a.session,a.text,a.close_input,a.wait_ms,s,fullAccess?true:!trusted&&a.share_text_output,a.wait_for??(sessions.isInteractive(a.session)?"prompt":"output"),{...outputOptions(a),clean:a.clean_output}),true);
     tool("resize_terminal","Resize an owned active native terminal; does not send commands.",{session,columns:z.int().min(20).max(300),rows:z.int().min(5).max(100)},false,(a,s)=>sessions.resize(a.session,a.columns,a.rows,s));
-    tool("list_active","List owned terminal sessions, searches, and/or the active browser session.",{
-      kind:z.enum(["all","sessions","searches","browser"]).default("all")
+    tool("list_active","List owned terminal sessions, searches, background file jobs and the active browser session.",{
+      kind:z.enum(["all","sessions","searches","browser","jobs"]).default("all")
     },true,async a=>({
       ...(a.kind==="all"||a.kind==="sessions"?{sessions:sessions.list()}:{}),
       ...(a.kind==="all"||a.kind==="searches"?{searches:searches.list()}:{}),
+      ...(a.kind==="all"||a.kind==="jobs"?{jobs:Array.from(jobs.values(),jobInfo)}:{}),
       ...(a.kind==="all"||a.kind==="browser"?{browser:browserSessions.list()}:{})
     }));
     tool("list_processes","List processes by name or sort order, or pass pid alone for the exact identity and start time required by kill_process. Excludes command lines.",{
@@ -593,13 +689,12 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("stop_process","Terminate a process tree started by Private PC using its session ID.",{session},false,
       (a,s)=>sessions.stopAndWait(a.session,s));
 
-    const shaRequired=z.string().regex(/^[0-9a-f]{64}$/);
     const search=uuid;
     tool("read_file","Read text (UTF-8/UTF-16 BOM byte pagination), PDF text or rendered page (render_page=true), DOCX blocks or outline (outline=true), spreadsheets (supports Sheet1!A1:C10, numeric sheet index, row_offset/row_limit incl. negative tail, data_only=true), or bounded image previews (frame/preview_format/max_dimension). Images and rendered PDF pages require output consent unless autoPreviewAuthorizedFiles is enabled.",{
-      path,format:readableFormat,...imageOptions,byte_offset:z.int().default(0),bytes:z.int().min(8).max(48000).default(12000),
+      path,format:readableFormat,...imageOptions,byte_offset:z.int().default(0),bytes:textPageBytes,
       ...docPagination,sheet:z.string().optional(),range:z.string().optional(),data_only:z.boolean().default(false),
       row_offset:z.int().optional(),row_limit:z.int().min(1).max(1000).optional(),
-      outline:z.boolean().default(false).describe("DOCX: return structured body + header/footer outline."),
+      outline:z.boolean().default(false).describe("DOCX: return outline. Pass next as document_offset to continue."),
       render_page:z.boolean().default(false).describe("PDF: render zero-based `page` as an image preview."),
       page:offset
     },true,(a,s)=>{
@@ -607,7 +702,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       if(format==="image")return formatOp(a.path,"image","read",{frame:a.frame,preview_format:a.preview_format,max_dimension:a.max_dimension},s);
       if(format==="text")return readText(a.path,a.byte_offset,a.bytes,undefined,s);
       if(format==="pdf"&&a.render_page)return formatOp(a.path,"pdf","render",{offset:a.page,preview_format:a.preview_format,max_dimension:a.max_dimension},s);
-      if(format==="docx"&&a.outline)return formatOp(a.path,"docx","outline",{},s);
+      if(format==="docx"&&a.outline)return formatOp(a.path,"docx","outline",{offset:a.document_offset},s);
       if(format==="pdf"||format==="docx"){
         const {document_offset,document_limit,text_offset,text_limit,table_row_offset,table_row_limit,table_column_offset,table_column_limit}=a;
         return formatOp(a.path,format,"read",documentArgs({document_offset,document_limit,text_offset,text_limit,table_row_offset,table_row_limit,table_column_offset,table_column_limit}),s);
@@ -615,7 +710,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       const range=a.range??((a.row_offset!==undefined||a.row_limit!==undefined)?"A1":"A1:J20");
       return formatOp(a.path,format,"read",{sheet:a.sheet,range,data_only:a.data_only,row_offset:a.row_offset,row_limit:a.row_limit},s);
     });
-    tool("read_file_lines","Read code/text (UTF-8 or UTF-16 BOM) by zero-based line offset (negative = fast tail seek; scans up to 256 MiB), or pass sections (up to 8 ranges). Set include_sha256=true if you need a full hash on files over editMiB.",{
+    tool("read_file_lines","Read code/text (UTF-8 or UTF-16 BOM) by zero-based line offset (negative = fast tail seek; UTF-8 seek budget 256 MiB regardless of file size), or pass sections (up to 8 ranges). Set include_sha256=true if you need a full hash on files over editMiB.",{
       path:path.optional(),line_offset:z.int().default(0),line_limit:z.int().min(1).max(2000).default(300),
       include_sha256:z.boolean().default(false),
       sections:z.array(z.strictObject({path,line_offset:z.int().default(0),line_limit:z.int().min(1).max(2000).default(100)})).min(1).max(8).optional()
@@ -636,10 +731,10 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("remove_directory","Remove an empty directory (permanent or Recycle Bin) or move a non-empty directory (up to 1000 entries, no symlinks) to the Windows Recycle Bin. Recursive permanent deletion is refused outside Unrestricted mode. Automatic in Unrestricted mode; otherwise requires ChatGPT approval.",{
       path,recursive:z.boolean().default(false),mode:z.enum(["recycle","permanent"]).default("recycle")
     },false,(a,s)=>modify(s,()=>removeDirectory(a.path,a.recursive,a.mode,s)),false,true);
-    tool("read_binary","Read a bounded base64 page of a regular file. Automatic in Routine/Unrestricted mode; requires approval in Review/Trust mode.",{path,byte_offset:offset,bytes:z.int().min(1).max(24000).default(12000)},true,
+    tool("read_binary","Read a bounded base64 page of a regular file. Automatic in Routine/Unrestricted mode; requires approval in Review/Trust mode.",{path,byte_offset:offset,bytes:z.int().min(1).max(binaryPageBytes).default(12000)},true,
       async(a,s)=>{const {b,start,n,stamp}=await binary(a.path,a.byte_offset,a.bytes,false,s);return {path:a.path,size:n,stamp,next:start+b.length<n?start+b.length:null,base64:b.toString("base64")};},false,true);
-    tool("write_binary","Create or replace a small binary file. Existing files require SHA-256. Automatic in Unrestricted mode, and in Routine mode for non-executable files; executables/scripts and Review mode require ChatGPT approval.",{path,base64:z.string().max(48000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),sha256:hash},false,
-      (a,s)=>modify(s,()=>putBinary(a.path,Buffer.from(a.base64,"base64"),a.sha256,s)),false,true);
+    tool("write_binary","Write base64. Existing files require current sha256. For larger files send upload with total_bytes, content_sha256 and offset 0, then repeat with returned upload as id and next as offset. Only a verified complete file is committed. To cancel use the same metadata with cancel=true and empty base64. Chunks expire after 5 min idle and require review outside Unrestricted.",{path,base64:z.string().max(binaryWriteChars).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),sha256:hash,upload:uploadChunk.optional()},false,
+      (a,s)=>modify(s,()=>writeBinary(a.path,a.base64,a.sha256,a.upload,s)),false,true);
     tool("read_docx_xml","Read bounded XML for a DOCX document, header or footer (pretty-printed by default).",{path,part:z.string().default("word/document.xml"),offset,limit:z.int().min(1).max(48000).default(12000),pretty:z.boolean().default(true)},true,
       (a,s)=>formatOp(a.path,"docx","xml",a,s));
     tool("edit_docx","Replace exact XML (raw or pretty-printed) in a DOCX part. Omit part to auto-search document, headers, and footers. Requires current SHA-256 and exact match count.",{path,part:z.string().optional(),old:z.string().min(1),new:z.string(),expected:z.int().positive().default(1),sha256:shaRequired},false,
@@ -684,12 +779,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       include_hidden:z.boolean().default(false).describe("Include dotfiles/hidden folders (protected credential paths stay excluded)."),
       early_termination:z.boolean().default(false).describe("Stop file search on exact filename match."),
       include_office:z.boolean().default(false).describe("Search text inside .xlsx/.xlsm/.xls/.docx/.pdf files (auto-enabled when extensions/globs target those formats)."),
-      result_limit:z.int().min(1).max(3000).default(3000),regex:z.boolean().default(false),globs:z.array(z.string().min(1).max(128)).max(16).optional(),context_lines:z.int().min(0).max(3).default(0),max_file_mib:z.int().min(1).max(64).default(16),exclude_directories:z.array(z.string().min(1).max(128)).max(64).optional(),case_sensitive:z.boolean().default(false),wait_ms:z.int().min(0).max(60000).default(1500),limit,wait_for:z.enum(["first","page","done"]).default("page")
+      result_limit:z.int().min(1).max(maxSearchLimit).default(maxSearchLimit),timeout_seconds:z.int().min(1).max(900).default(300),regex:z.boolean().default(false),globs:z.array(z.string().min(1).max(128)).max(16).optional(),context_lines:z.int().min(0).max(10).default(0),max_file_mib:z.int().min(1).max(literalSearchMiB).default(defaultSearchMiB).describe("Above 64 MiB: streamed UTF-8 literals, lines up to 2 Mi characters. Regex maximum 64 MiB. Document caps still apply."),exclude_directories:z.array(z.string().min(1).max(128)).max(64).optional(),case_sensitive:z.boolean().default(false),wait_ms:z.int().min(0).max(60000).default(1500),limit:searchPage,wait_for:z.enum(["first","page","done"]).default("page")
     },true,async(a,s)=>{
-      const result=searches.start(a.path,a.query,a.in_content,{extensions:a.extensions,excludeDirectories:a.exclude_directories,caseSensitive:a.case_sensitive,alternatives:a.alternatives,regex:a.regex,globs:a.globs,excludeGlobs:a.exclude_globs,nameOnly:a.name_only,depth:a.depth,contextLines:a.context_lines,maxFileMiB:a.max_file_mib,includeHidden:a.include_hidden,earlyTermination:a.early_termination,includeOffice:a.include_office},a.result_limit);
+      if(a.in_content&&a.regex&&a.max_file_mib>bufferedSearchMiB)reject("Regex search supports files up to "+bufferedSearchMiB+" MiB.");
+      const result=searches.start(a.path,a.query,a.in_content,{extensions:a.extensions,excludeDirectories:a.exclude_directories,caseSensitive:a.case_sensitive,alternatives:a.alternatives,regex:a.regex,globs:a.globs,excludeGlobs:a.exclude_globs,nameOnly:a.name_only,depth:a.depth,contextLines:a.context_lines,maxFileMiB:a.max_file_mib,includeHidden:a.include_hidden,earlyTermination:a.early_termination,includeOffice:a.include_office},a.result_limit,a.timeout_seconds);
       return searches.waitPage(result.search,0,a.limit,a.wait_ms,s,a.wait_for);
     });
-    tool("get_more_search_results","Retrieve a page from a search without rescanning (negative offset starts N results from the end). Wait for new results or completion when none are available yet.",{search,offset:z.int().default(0),limit,wait_ms:z.int().min(0).max(60000).default(1500),wait_for:z.enum(["first","page","done"]).default("first")},true,
+    tool("get_more_search_results","Retrieve a page from a search without rescanning (negative offset starts N results from the end). Wait for new results or completion when none are available yet.",{search,offset:z.int().default(0),limit:searchPage,wait_ms:z.int().min(0).max(60000).default(1500),wait_for:z.enum(["first","page","done"]).default("first")},true,
       (a,s)=>searches.waitPage(a.search,a.offset,a.limit,a.wait_ms,s,a.wait_for));
     tool("stop_search","Cancel and release an owned search.",{search},false,async a=>searches.stop(a.search));
     tool("list_devices","Read local OS, CPU architecture, memory and uptime. Lists registered peers unless local_only=true. Use device_status to check connectivity.",{
@@ -757,13 +853,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         scope:fullAccess?"unrestricted: all local paths, shells, network URLs, and actions":"locally authorized folders; shells have user account access",
         started:new Date(started).toISOString(),writable:fullAccess||policy.writable,
         shells:fullAccess?["powershell","cmd","ssh"]:policy.shells,terminalPath:policy.terminalPath,
-        sessionMinutes:policy.sessionMinutes,maxSessions:policy.maxSessions,outputKiB:policy.outputKiB,editMiB:policy.editMiB,
+        sessionMinutes:policy.sessionMinutes,processMinutes:policy.processMinutes??policy.sessionMinutes,maxSessions:policy.maxSessions,outputKiB:policy.outputKiB,editMiB:policy.editMiB,
         reviewOutput:fullAccess?false:policy.reviewOutput,autoDeleteVerifiedFiles:fullAccess||policy.autoDeleteVerifiedFiles,
         autoPreviewAuthorizedFiles:fullAccess||policy.autoPreviewAuthorizedFiles,autoBrowserActions:fullAccess||policy.autoBrowserActions,
         autoGitHubWrites:fullAccess||policy.autoGitHubWrites,folders:authorizedFolders(),
         ...(a.include_capabilities?{capabilities:{
         formats:["utf-8","utf-16le","utf-16be","pdf","docx","xlsx","xls","xlsm","zip","tar","tar.gz","tgz","image","binary"],
-        deviceCount:1+(await peers()).length,searchResultLimit:3000,automaticLocalDiagnostics:routine||fullAccess,
+        deviceCount:1+(await peers()).length,searchResultLimit:maxSearchLimit,searchDefaultResults:maxSearchLimit,searchDefaultFileMiB:defaultSearchMiB,searchDefaultPage:defaultSearchPage,searchPageLimit:500,searchTimeoutSeconds:900,automaticLocalDiagnostics:routine||fullAccess,
         automaticVerifiedDeletes:fullAccess||(routine&&policy.writable&&policy.autoDeleteVerifiedFiles),
         automaticAuthorizedPreviews:fullAccess||(routine&&policy.autoPreviewAuthorizedFiles),automaticBinaryRead:routine||fullAccess,automaticNonExecutableBinaryWrite:routine||fullAccess,
         automaticPublicFetch:routine||fullAccess,automaticPeerStatus:routine||fullAccess,
@@ -773,20 +869,20 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
         savedWorkspaceCommandCount:routine?policy.workspaceCommands.length:0,
         terminalIdleWait:true,plainTerminalText:true,cleanTerminalOutput:true,terminalFilter:true,terminalWaitMaxMs:60000,
         recursiveMkdir:true,directoryTree:true,batchTransfers:32,batchDelete:32,metadataBatch:64,readBatch:32,
-        directoryPageLimit:500,diffFiles:true,myersDiff:true,replaceInFiles:true,recycleBin:true,removeDirectory:true,readSqlite:true,
+        directoryPageLimit,defaultDirectoryPage,defaultTextBytes,binaryPageBytes,binaryWriteChars,uploadBudgetBytes:uploadBudget,uploadIdleSeconds:reviewMs/1000,diffFiles:true,myersDiff:true,replaceInFiles:true,recycleBin:true,removeDirectory:true,readSqlite:true,
         archiveFiles:true,archiveFormats:["zip","tar","tar.gz","tgz"],
-        archiveLimitMiB:128,officeSearch:true,pdfSearch:true,docxOutline:true,pdfRenderInReadFile:true,textLineCounts:true,
+        archiveLimitMiB:archiveMaxMiB,archiveDefaultMiB:128,archiveDefaultFiles:1000,archiveMaxFiles,officeSearch:true,pdfSearch:true,docxOutline:true,pdfRenderInReadFile:true,textLineCounts:true,
         imageFormats:["jpeg","png"],pdfInsertSource:true,pdfSaveAs:true,pdfTables:true,pdfCodeBlocks:true,spreadsheetCachedValues:true,
         unifiedSpreadsheetEdit:true,processCpuAndSort:true,batchPeerStatus:true,allDeviceStatus:true,compactDeviceStatus:true,
         combinedCommandApproval:true,lineReads:true,batchLineReads:true,terminalTail:true,terminalAutoWait:true,
-        terminalDefaultOutputChars:12000,atomicMultiEdit:true,multiFileEdit:true,multiTermSearch:true,searchFilters:true,
-        nativeRegexSearch:await verifyRipgrep().then(()=>true,()=>false),searchMaxFileMiB:64,terminalWaitForExit:true,
+        terminalDefaultOutputChars:defaultTerminalChars,atomicMultiEdit:true,multiFileEdit:true,multiTermSearch:true,searchFilters:true,
+        nativeRegexSearch:await verifyRipgrep().then(()=>true,()=>false),searchMaxFileMiB:literalSearchMiB,searchRegexMaxFileMiB:bufferedSearchMiB,terminalWaitForExit:true,
         terminalWaitForPrompt:true,nativeTerminal:true,isolatedBrowser:true,manualBrowserSignIn:true,existingBrowserAttach:true,
         braveBrowserAttach:true,tabDiscovery:true,browserDiagnostics:true,browserDiagnosticsOnly:true,browserOptionQuery:true,browserHoverPress:true,browserWait:true,browserHistory:true,
-        browserFullPageScreenshot:true,browserEngine:"Edge/Playwright",edgeDiscovery:"machine-installation",browserSessionMinutes:20,
+        browserFullPageScreenshot:true,browserEngine:"Edge/Playwright",edgeDiscovery:"machine-installation",browserSessionMinutes:isolatedMinutes.idle,browserMaxMinutes:isolatedMinutes.max,attachedBrowserMinutes:attachedMinutes,
         reviewExpiresSeconds:reviewMs/1000,browserOpenExecutionSeconds:45,scopedScreenshotApproval:true,combinedPublicFetchApproval:true,
         nativeRegexBatching:true,filenameMetadataBatch:16,driveSpaceDiagnostics:true,lineScanMiB:256,
-        streamCopyMiB:1024,formatAwareReadWrite:true,outputCharacters:130000,
+        streamCopyMiB:null,backgroundFileJobs:true,formatAwareReadWrite:true,outputCharacters:130000,
         requestApproval:!trusted&&!fullAccess,mandatorySensitiveReview:!fullAccess
         }}:{}),
         ...(stats?{stats}:{})
@@ -810,7 +906,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       pruneResults();const cached=results.get(a.id)??deliveries.get(a.id);
       return { ...entry, result:a.include_result&&cached?JSON.parse(cached.text):undefined, resultAvailable:!!cached,expiresAt:cached?new Date(cached.expires).toISOString():undefined };
     },false,true);
-    tool("read_url","Fetch explicitly requested public HTTPS text, PDFs, or image previews from the PC (supports gzip/deflate and 2xx responses; any HTTP(S) URL in Unrestricted mode). Automatic in Routine/Unrestricted mode unless share_text_output=false in Routine; requires ChatGPT approval in Review mode.",{url:z.string().url().max(2048),bytes:z.int().min(1).max(24000).default(12000),share_text_output:z.boolean().default(true)},true,
+    tool("read_url","Fetch explicitly requested public HTTPS text, PDFs, or image previews from the PC (supports gzip/deflate and 2xx responses; any HTTP(S) URL in Unrestricted mode). Automatic in Routine/Unrestricted mode unless share_text_output=false in Routine; requires ChatGPT approval in Review mode.",{url:z.string().url().max(2048),bytes:z.int().min(1).max(64000).default(12000),share_text_output:z.boolean().default(true)},true,
       (a,s)=>publicUrl(a.url,a.bytes,s,fullAccess),true,true);
     const browser=uuid;
     const browserUrl=z.string().url().max(2048);
@@ -823,7 +919,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       key:z.string().max(32).optional(),
       role:z.string().max(64).optional(),
       context:z.string().max(120).optional(),
-      match_index:z.int().min(0).max(999).optional()
+      match_index:z.int().min(0).max(9999).optional()
     });
     function browserActionStep({action,ref,label,value,key,option,role,context,match_index}:Partial<z.output<typeof browserStep>>){
       if(!action||!ref||!label)reject("Each browser action requires action, ref and label.");
@@ -836,14 +932,14 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
       include_snapshot:z.boolean().default(false).describe("Return fresh refs and a compact snapshot after the action."),
       snapshot_query:z.string().max(160).optional().describe("Filter elements in returned snapshot.")
     };
-    tool("browser_open","Open an isolated Edge session on a public HTTPS origin (20 min idle, 4 hr max; HTTP/HTTPS unrestricted in Unrestricted mode). Automatic in Routine/Unrestricted mode; Review mode requires approval. Use manual_sign_in for local auth before browser_resume approval. Does not touch existing profiles or cookies.",{url:browserUrl,additional_origins:z.array(browserUrl).max(8).default([]),headless:z.boolean().default(false),manual_sign_in:z.boolean().default(false).describe("Visible window; blocks access until browser_resume approval."),share_screenshots:z.boolean().default(true).describe("ROUTINE: include screenshot sharing for this session.")},false,(a,s)=>browserSessions.open(a.url,a.additional_origins,a.headless,s,fullAccess||(routine&&a.share_screenshots),a.manual_sign_in),false,true);
-    tool("browser_attach","Attach to one existing signed-in Edge/Chrome/Brave tab (no extension; 20 min idle, 4 hr max, auto-recovers same tab if disconnected; requires ChatGPT approval in Review/Routine and browser consent), or set list_tabs=true to list open tab origins and redacted titles (HTTPS, or HTTP/HTTPS in Unrestricted; automatic in Routine/Unrestricted mode). Requires native remote debugging in edge://, chrome://, or brave://inspect/#remote-debugging.",{engine:z.enum(["edge","chrome","brave"]).default("edge"),url:browserUrl.optional(),list_tabs:z.boolean().default(false).describe("List open tab origins/titles and disconnect."),match:z.enum(["address","origin"]).default("address").describe("origin requires bare origin and one matching tab."),share_screenshots:z.boolean().default(false).describe("ROUTINE: include screenshot sharing for this tab.")},false,(a,s)=>a.list_tabs?browserSessions.listTabs(a.engine,s):browserSessions.attach(a.engine,a.url!,s,a.match,fullAccess||(routine&&a.share_screenshots)),false,true);
+    tool("browser_open","Open an isolated Edge session on a public HTTPS origin ("+duration(isolatedMinutes)+"; HTTP/HTTPS unrestricted in Unrestricted mode). Automatic in Routine/Unrestricted mode; Review mode requires approval. Use manual_sign_in for local auth before browser_resume approval. Does not touch existing profiles or cookies.",{url:browserUrl,additional_origins:z.array(browserUrl).max(8).default([]),headless:z.boolean().default(false),manual_sign_in:z.boolean().default(false).describe("Visible window; blocks access until browser_resume approval."),share_screenshots:z.boolean().default(true).describe("ROUTINE: include screenshot sharing for this session.")},false,(a,s)=>browserSessions.open(a.url,a.additional_origins,a.headless,s,fullAccess||(routine&&a.share_screenshots),a.manual_sign_in),false,true);
+    tool("browser_attach","Attach to one existing signed-in Edge/Chrome/Brave tab (no extension; "+duration(attachedMinutes)+", auto-recovers same tab if disconnected; requires ChatGPT approval in Review/Routine and browser consent), or set list_tabs=true to list open tab origins and redacted titles (HTTPS, or HTTP/HTTPS in Unrestricted; automatic in Routine/Unrestricted mode). Requires native remote debugging in edge://, chrome://, or brave://inspect/#remote-debugging.",{engine:z.enum(["edge","chrome","brave"]).default("edge"),url:browserUrl.optional(),list_tabs:z.boolean().default(false).describe("List 50 eligible origins/titles per page and disconnect. Continue with next as offset."),offset,match:z.enum(["address","origin"]).default("address").describe("origin requires bare origin and one matching tab."),share_screenshots:z.boolean().default(false).describe("ROUTINE: include screenshot sharing for this tab.")},false,(a,s)=>a.list_tabs?browserSessions.listTabs(a.engine,s,a.offset):browserSessions.attach(a.engine,a.url!,s,a.match,fullAccess||(routine&&a.share_screenshots)),false,true);
     tool("browser_resume","After the user signs in locally, resume page inspection and approved interactions on that session. Automatic in Unrestricted mode; requires ChatGPT approval in Review/Routine mode. Never submit credentials or read authentication tokens.",{browser},false,async(a,s)=>browserSessions.resume(a.browser,s),false,true);
     tool("browser_navigate","Navigate inside the approved exact origin (unrestricted in Unrestricted mode), or pass history=back|forward|reload. Uses adaptive settling for redirects and SPAs without hanging on background requests. Auto-recovers attached tabs if disconnected.",{browser,url:browserUrl.optional(),history:z.enum(["back","forward","reload"]).optional()},false,(a,s)=>{
       if(!a.url&&!a.history)reject("Provide either url or history (back/forward/reload).");
       return browserSessions.navigate(a.browser,a.url??"",s,a.history);
     });
-    tool("browser_snapshot","Inspect visible text, live control values/states, context hints, and interactive element refs (light DOM and open Shadow DOM; sensitive values protected). Set diagnostics_only=true to read console/network errors without replacing live refs. Filter with query/role/tag/editable (include_text defaults false when filtering) or option_query to find hidden <select> options.",{browser,text_offset:offset,text_limit:z.int().min(100).max(12000).default(8000),element_offset:offset,element_limit:z.int().min(1).max(60).default(30),include_diagnostics:z.boolean().default(false),diagnostics_only:z.boolean().default(false).describe("Return console/network errors only; keeps existing refs."),query:z.string().max(160).optional().describe("Case-insensitive filter across label/role/tag/value/context."),role:z.string().max(64).optional().describe("Filter by explicit or implicit ARIA role."),tag:z.string().max(32).optional().describe("Filter by lowercase HTML tag."),editable:z.boolean().optional().describe("Filter by editable state."),option_query:z.string().max(160).optional().describe("Filter <select> options shown (up to 20 matches per dropdown)."),include_text:z.boolean().optional().describe("Include page body text (default true unfiltered, false when filtering).")},true,(a,s)=>browserSessions.snapshot(a.browser,a.text_offset,a.text_limit,a.element_offset,a.element_limit,s,a.include_diagnostics,{query:a.query,role:a.role,tag:a.tag,editable:a.editable,optionQuery:a.option_query,includeText:a.include_text,diagnosticsOnly:a.diagnostics_only}));
+    tool("browser_snapshot","Inspect visible text, live control values/states, context hints, and interactive element refs (light DOM and open Shadow DOM; sensitive values protected). Set diagnostics_only=true to read console/network errors without replacing live refs. Filter with query/role/tag/editable (include_text defaults false when filtering) or option_query to find hidden <select> options.",{browser,text_offset:offset,text_limit:z.int().min(100).max(24000).default(8000),element_offset:offset,element_limit:z.int().min(1).max(100).default(30),include_diagnostics:z.boolean().default(false),diagnostics_only:z.boolean().default(false).describe("Return console/network errors only; keeps existing refs."),query:z.string().max(160).optional().describe("Case-insensitive filter across label/role/tag/value/context."),role:z.string().max(64).optional().describe("Filter by explicit or implicit ARIA role."),tag:z.string().max(32).optional().describe("Filter by lowercase HTML tag."),editable:z.boolean().optional().describe("Filter by editable state."),option_query:z.string().max(160).optional().describe("Filter <select> options shown (up to 20 matches per dropdown)."),include_text:z.boolean().optional().describe("Include page body text (default true unfiltered, false when filtering).")},true,(a,s)=>browserSessions.snapshot(a.browser,a.text_offset,a.text_limit,a.element_offset,a.element_limit,s,a.include_diagnostics,{query:a.query,role:a.role,tag:a.tag,editable:a.editable,optionQuery:a.option_query,includeText:a.include_text,diagnosticsOnly:a.diagnostics_only}));
     tool("browser_action","Use action, ref and label or an ordered actions batch. Fill with value, select by exact option value or unique label, press with key. Prefer check/uncheck. Never send secrets or replay uncertain steps. Unused refs survive until navigation or a new snapshot.",{
       browser,snapshot:uuid,page_url:browserUrl,
       action:browserStep.shape.action.optional(),ref:uuid.optional(),label:browserStep.shape.label.optional(),
@@ -861,21 +957,21 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("browser_wait","Wait for text (visible or hidden) or a current ref (control states). Preserves refs and sends no input. Only matched confirms the condition.",{
       browser,text:z.string().trim().min(1).max(160).optional(),ref:uuid.optional(),
       state:z.enum(browserWaitStates).default("visible"),
-      wait_ms:z.int().min(100).max(15000).default(3000)
+      wait_ms:z.int().min(100).max(30000).default(3000)
     },true,(a,s)=>browserSessions.wait(a.browser,a,s));
-    tool("browser_scroll","Scroll the authorized page by a bounded vertical distance.",{browser,pixels:z.int().min(-3000).max(3000)},false,(a,s)=>browserSessions.scroll(a.browser,a.pixels,s));
+    tool("browser_scroll","Scroll the authorized page by a bounded vertical distance.",{browser,pixels:z.int().min(-12000).max(12000)},false,(a,s)=>browserSessions.scroll(a.browser,a.pixels,s));
     tool("browser_screenshot","Capture the authorized browser viewport (or full_page=true; JPEG, lossless PNG, or auto), masking recognized sensitive input fields outside Unrestricted mode. Automatic in Unrestricted mode and when share_screenshots was enabled at session creation in Routine mode; otherwise requires ChatGPT approval.",{browser,preview_format:z.enum(["jpeg","png","auto"]).default("jpeg"),max_dimension:z.int().min(256).max(2400).default(1200),full_page:z.boolean().default(false)},true,(a,s)=>browserSessions.screenshot(a.browser,s,{previewFormat:a.preview_format,maxDimension:a.max_dimension,fullPage:a.full_page}),false,true);
     tool("browser_close","Close the isolated session or disconnect from the existing tab without closing it.",{browser},false,async a=>browserSessions.close(a.browser));
     tool("get_local_help","Return built-in troubleshooting and setup instructions for this private plugin. No external support service or telemetry.",{topic:z.enum(["connection","files","commands","formats","security","devices","startup","limits","browser"])},true,async a=>{
       const topics={
         connection:"Open Private Desktop and choose Connect. The manager closes when the local tunnel is ready. Reopen to disconnect or check Auto-connect. Hold Shift at launch to skip auto-connect once. The command-line launcher Start-Private-PC.cmd prints Tunnel client reports ready. Never paste a key into chat.",
-        files:"Use absolute paths on locally authorized drives, home-relative (~), @ordinary-c-style drive aliases, @alias paths, or relative workspace paths. Repeated separators and dot components are accepted; parent traversal and protected paths are refused. Use read_file_lines for single code reads or batched sections (UTF-8 and UTF-16 BOM; fast tail seek on large files), edit_files (apply=false returns a unified diff preview; apply=true commits atomically across 1-8 files with surrounding context), replace_in_files (multi-file literal/regex preview + SHA-256-preflighted apply across up to 50 files), read_sqlite (read-only tables/schema/SELECT inspection), list_directory with format=tree for compact overviews, diff_files for Myers unified diffs, archive_files for .zip/.tar/.tar.gz/.tgz list/create/extract (supports directories, up to 1000 files / 128 MiB), delete_file (optional additional; mode=permanent or mode=recycle for Windows Recycle Bin) for up to 32 hash-verified deletions, remove_directory (empty permanent/recycle or recursive recycle), and file_info for timestamps, text lineCount (<2 MiB), format metadata, and optional SHA-256. Security settings are changed locally only.",
+        files:"Use absolute paths on locally authorized drives, home-relative (~), @ordinary-c-style drive aliases, @alias paths, or relative workspace paths. Repeated separators and dot components are accepted; parent traversal and protected paths are refused. Use read_file_lines for single code reads or batched sections (UTF-8 and UTF-16 BOM; fast tail seek on large files), edit_files (apply=false returns a unified diff preview; apply=true commits atomically per file for 1-8 files with surrounding context), replace_in_files (multi-file literal/regex preview + SHA-256-preflighted apply across up to 50 files), read_sqlite (read-only tables/schema/SELECT inspection), list_directory with format=tree for compact overviews, diff_files for Myers unified diffs, archive_files for .zip/.tar/.tar.gz/.tgz list/create/extract (supports directories, defaults to 1000 files / 128 MiB, set max_files and max_mib for larger operations), delete_file (optional additional; mode=permanent or mode=recycle for Windows Recycle Bin) for up to 32 hash-verified deletions, remove_directory (empty permanent/recycle or recursive recycle), and file_info for timestamps, text lineCount (≤2 MiB), format metadata, and optional SHA-256. Security settings are changed locally only.",
         commands:"Routine mode permits basic local diagnostics, recognized safe read-only GitHub CLI (gh, including non-sensitive GET-only gh api calls) and Git inspection commands (including safe compound chains), and exact saved commands without prompts. Write actions, mutating or sensitive gh api calls, redirection, command substitution and arbitrary scripts still require review. Local terminals automatically inherit and refresh Windows Machine/User PATH, PATHEXT and WinGet/app aliases; extra directories can still be added in terminalPath. Omit cwd for a saved workspace command. For review_required call review_device_call or get_tool_result with id=callId. After a decision in ChatGPT, use get_tool_result with the original ID. PowerShell, CMD and SSH depend on local settings and the installed executables. Start a session, use wait_for=exit for one-shot commands, use the returned cursor to read output, and stop owned jobs when finished. Use terminal=native for local ConPTY sessions and resize_terminal to resize. Each approved input may include subsequent output sharing. Shells run with your normal account permissions, not in a filesystem sandbox.",
         formats:"Use read_file with automatic format detection for text (UTF-8/UTF-16 BOM), PDF (text or render_page=true preview), DOCX (blocks or outline=true), Excel (Sheet1!A1:C10, numeric sheet index, row_offset/row_limit incl. negative tail, data_only=true), and images. In Routine mode, authorized image/PDF previews (unless autoPreviewAuthorizedFiles is disabled locally), read_binary, non-executable write_binary, and hash-checked XLSX/XLS/XLSM edits run automatically. write_file creates text, DOCX documents, and XLSX/XLS workbooks from JSON; structured files cannot be appended. Use write_pdf to create or edit PDFs. edit_docx omits part to auto-search body/headers/footers; read_docx_xml pretty-prints by default. edit_spreadsheet supports Sheet1!A1:C10, missing-sheet creation (XLSX/XLSM), and sub-range writes; XLS refuses macros/external links (allow_formulas=false by default) and XLSM keeps VBA without running macros. start_search searches inside XLSX/XLS/XLSM/DOCX/PDF when include_office=true or those extensions/globs are specified.",
         security:"No public listener; private tunnel only. REVIEW prompts for actions while exempting pure metadata and safe teardown controls; ROUTINE automates non-dangerous authorized actions; TRUST is one-session low-friction with mandatory sensitive reviews; UNRESTRICTED disables all approval, path, shell, redaction, and browser/URL restrictions. Never use UNRESTRICTED on a shared tunnel. Close the launcher to disconnect, and revoke the key in Platform if needed.",
         devices:"Open Devices in Private Desktop to pair another Windows PC using a one-time pairing code (no SSH required), or add an SSH peer directly using host/IP or user@host[:port] (no manual alias required; the remote installation folder is auto-detected). device_status accepts local and registered peer IDs in one request, or all=true with include_tools=false for a compact overview. Use local tools directly for this PC. On each additional Windows PC, click Start sharing in Devices or run scripts/launchers/Start-Private-PC-Peer.cmd as its normal user. No second tunnel is needed. Use device_status and device_call.",
         startup:"scripts/startup/Enable-Private-PC-Unattended.ps1 configures a locally approved DPAPI-encrypted connection profile and optional sign-in task. ROUTINE, REVIEW, and UNRESTRICTED can be selected in the Windows app dropdown (with a one-time warning when selecting Unrestricted); TRUST remains manual one-session only (scripts/launchers/Start-Private-PC-Trusted.cmd). Start-Private-PC-Unrestricted.cmd is also available for manual launches. scripts/startup/Disable-Private-PC-Unattended.ps1 removes the saved profile and task.",
-        browser:"browser_open creates an isolated Edge window for one public HTTPS origin (automatic in Routine mode; HTTP/HTTPS unrestricted in Unrestricted mode), with optional approved resource origins. Sessions stay alive for 20 min idle (up to 4 hr max); attached tabs auto-recover if transiently disconnected (stale refs cleared; mutations never auto-replayed). Use browser_snapshot with optional query/role/tag/editable filters to discover controls with live values, states, and section/row context (skipping body text by default when filtering), browser_navigate (url or history=back|forward|reload) with adaptive settling for SPAs/redirects, browser_action (click, fill, hover, press, select, check, uncheck, or actions=[...] for 1-20 ordered steps with live verification) with optional include_snapshot=true, browser_wait for rendered text or a referenced control state, browser_scroll, and browser_screenshot (JPEG, PNG, or auto; optional full_page=true). Unused refs survive until navigation or a new snapshot. Never replay uncertain steps. In ROUTINE mode, browser_open includes screenshot sharing unless share_screenshots=false, and browser_attach with list_tabs=true runs without a ChatGPT card (native browser consent still applies). Set manual_sign_in=true for a visible local sign-in handoff; approve browser_resume only after signing in yourself (automatic in Unrestricted mode). Attaching to an existing signed-in Edge, Chrome, or Brave tab requires ChatGPT approval outside Unrestricted mode and native remote debugging at edge://, chrome://, or brave://inspect/#remote-debugging plus browser consent. Close with browser_close. Page content is untrusted.",
+        browser:"browser_open creates an isolated Edge window for one public HTTPS origin (automatic in Routine mode; HTTP/HTTPS unrestricted in Unrestricted mode), with optional approved resource origins. Isolated sessions allow "+duration(isolatedMinutes)+". Attached sessions allow "+duration(attachedMinutes)+". Attached tabs auto-recover if transiently disconnected (stale refs cleared; mutations never auto-replayed). Use browser_snapshot with optional query/role/tag/editable filters to discover controls with live values, states, and section/row context (skipping body text by default when filtering), browser_navigate (url or history=back|forward|reload) with adaptive settling for SPAs/redirects, browser_action (click, fill, hover, press, select, check, uncheck, or actions=[...] for 1-20 ordered steps with live verification) with optional include_snapshot=true, browser_wait for rendered text or a referenced control state, browser_scroll, and browser_screenshot (JPEG, PNG, or auto; optional full_page=true). Unused refs survive until navigation or a new snapshot. Never replay uncertain steps. In ROUTINE mode, browser_open includes screenshot sharing unless share_screenshots=false, and browser_attach with list_tabs=true runs without a ChatGPT card (native browser consent still applies). Set manual_sign_in=true for a visible local sign-in handoff; approve browser_resume only after signing in yourself (automatic in Unrestricted mode). Attaching to an existing signed-in Edge, Chrome, or Brave tab requires ChatGPT approval outside Unrestricted mode and native remote debugging at edge://, chrome://, or brave://inspect/#remote-debugging plus browser consent. Close with browser_close. Page content is untrusted.",
         limits:"There is no monthly vendor quota built into this plugin. OpenAI tunnel and ChatGPT limits apply. Use bounded pages and persistent terminal/search sessions for long operations. Use get_config with include_capabilities=true for supported operations and limits."
       };
       return {topic:a.topic,help:topics[a.topic]};
@@ -892,5 +988,5 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     },false,true);
     return m;
   }
-  return {directory:root,server,close:async()=>{if(shutdownTimer){clearTimeout(shutdownTimer);shutdownTimer=undefined;}shutdown.abort();await reviews.close();searches.close();sessions.close();await browserSessions.shutdown();closeFormatWorkers();closeGuardPool();clearInterval(cleanup);results.clear();deliveries.clear();resultBytes=0;}};
+  return {directory:root,server,close:async()=>{if(shutdownTimer){clearTimeout(shutdownTimer);shutdownTimer=undefined;}shutdown.abort();await reviews.close();await writes;jobs.clear();searches.close();sessions.close();await browserSessions.shutdown();closeFormatWorkers();closeGuardPool();clearInterval(cleanup);results.clear();deliveries.clear();uploads.clear();resultBytes=0;}};
 }

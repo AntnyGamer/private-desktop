@@ -2,7 +2,7 @@
 // Keep the exact-match branch, with no fuzzy substitutions or telemetry.
 import { analyzeLineEndings, normalizeLineEndings } from "./lineEndingHandler.ts";
 
-export function replaceExact(content: string, search: string, replacement: string, expected: number, limit: number) {
+export function replaceExact(content: string, search: string, replacement: string, expected: number, limit: number, encoding: "utf-8" | "utf-16le" | "utf-16be" = "utf-8") {
   const analysis = analyzeLineEndings(content);
   const style = analysis.style;
   const countOccurrences = (haystack: string, needle: string) => {
@@ -29,10 +29,13 @@ export function replaceExact(content: string, search: string, replacement: strin
     }
   }
   if (count !== expected || count === 0) return { count };
+  // Bound expansion before allocating the result. Both UTF-16 forms store a two-byte BOM.
+  const units = content.length + (value.length - needle.length) * count;
+  if (encoding === "utf-8" ? units > limit : 2 + units * 2 > limit) return { count };
   const firstIndex = content.indexOf(needle);
   const next = expected === 1
     ? content.slice(0, firstIndex) + value + content.slice(firstIndex + needle.length)
-    : content.split(needle).join(value);
-  if (Buffer.byteLength(next, "utf8") > limit) return { count };
+    : content.replaceAll(needle, () => value);
+  if (encoding === "utf-8" && Buffer.byteLength(next, "utf8") > limit) return { count };
   return { count, next };
 }

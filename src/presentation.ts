@@ -3,6 +3,7 @@ import {readFileSync} from "node:fs";
 const icon=readFileSync(new URL("../windows/assets/private-desktop.png",import.meta.url)).toString("base64");
 export const serverIcon={src:"data:image/png;base64,"+icon,mimeType:"image/png",sizes:["128x128"]};
 const presentation:Record<string,[string,string]>={
+  file_job:["Background file job","Checking background file job"],
   file_info:["File information","Inspecting file information"],
   read_files:["Read files","Reading files"],
   list_directory:["List directory","Listing directory"],

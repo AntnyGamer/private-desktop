@@ -297,12 +297,14 @@ export function pinnedPost(
   headers: Record<string, string>,
   signal: AbortSignal,
   timeoutMs = 5000,
-  maxBytes = PEER_MAX_RESPONSE_BYTES
+  maxBytes = PEER_MAX_RESPONSE_BYTES,
+  connectMs?: number
 ): Promise<{ status: number; body: string }> {
   const { host, port } = splitEndpoint(endpoint);
   const expectedPin = certPin.trim();
   const bodyBuf = Buffer.from(JSON.stringify(payload), "utf8");
   const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const connecting = connectMs === undefined ? undefined : AbortSignal.timeout(connectMs);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -313,6 +315,7 @@ export function pinnedPost(
       if (settled) return;
       settled = true;
       combined.removeEventListener("abort", onAbort);
+      connecting?.removeEventListener("abort", onAbort);
       try { activeReq?.destroy(); } catch {}
       try { tlsSocket?.destroy(); } catch {}
       reject(err);
@@ -321,6 +324,7 @@ export function pinnedPost(
       if (settled) return;
       settled = true;
       combined.removeEventListener("abort", onAbort);
+      connecting?.removeEventListener("abort", onAbort);
       resolve({ status, body });
     };
 
@@ -336,6 +340,7 @@ export function pinnedPost(
     };
     if (combined.aborted) { onAbort(); return; }
     combined.addEventListener("abort", onAbort, { once: true });
+    connecting?.addEventListener("abort", onAbort, { once: true });
 
     const onSocketError = (err: NodeJS.ErrnoException) => {
       const code = err?.code ?? "";
@@ -380,6 +385,8 @@ export function pinnedPost(
         return;
       }
 
+      // Only DNS and the pinned TLS handshake share the short failover window.
+      connecting?.removeEventListener("abort", onAbort);
       const verifiedSocket = tlsSocket;
       const verifiedAgent = {
         addRequest(req: any) {
@@ -473,6 +480,9 @@ export async function pairDirectPeer(
         4000,
         16_384
       );
+      if (resp.status === 409) {
+        throw new DirectPeerError("pairing_failed", "The other PC has 32 controllers. Revoke an old controller there before generating a new code.", true, 409);
+      }
       if (resp.status === 410) {
         throw new DirectPeerError("pairing_expired", "This pairing code has expired or was already used. Click New code on the other PC and try again.", true, 410);
       }
@@ -513,7 +523,7 @@ export async function exchangeDirectPeer(
   signal: AbortSignal
 ): Promise<string> {
   const status = "status" in request;
-  const perHostTimeout = status ? 4000 : 92_000;
+  const deadline = performance.now() + 92_000;
   const preferred = preferredEndpointByPin.get(peer.certPin);
   const endpoints = preferred && peer.endpoints.includes(preferred)
     ? [preferred, ...peer.endpoints.filter(e => e !== preferred)]
@@ -522,6 +532,7 @@ export async function exchangeDirectPeer(
   for (let i = 0; i < endpoints.length; i++) {
     const endpoint = endpoints[i]!;
     signal.throwIfAborted();
+    if (!status && performance.now() >= deadline) throw new DirectPeerError("timeout", "Peer action deadline expired.", false);
     try {
       const resp = await pinnedPost(
         endpoint,
@@ -530,8 +541,9 @@ export async function exchangeDirectPeer(
         request,
         { Authorization: "Bearer " + token },
         signal,
-        status ? perHostTimeout : (i < endpoints.length - 1 ? 6000 : perHostTimeout),
-        PEER_MAX_RESPONSE_BYTES
+        status ? 4000 : Math.max(1, Math.floor(deadline - performance.now())),
+        PEER_MAX_RESPONSE_BYTES,
+        !status && i < endpoints.length - 1 ? 6000 : undefined
       );
       if (resp.status === 401 || resp.status === 403) {
         throw new DirectPeerError("peer_auth_failed", "This PC is no longer paired with " + peer.name + ". Click New code on " + peer.name + " and pair again.", true, resp.status);
@@ -723,7 +735,12 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         sendJson(res, 410, { code: "pairing_expired", error: "No active pairing code. Click New code on this PC." });
         return;
       }
+      const pairing = activePairing;
       const raw = await readBody(req, 4096);
+      if (activePairing !== pairing || Date.now() >= pairing.expiresAt) {
+        sendJson(res, 410, { code: "pairing_expired", error: "Pairing code expired or already used." });
+        return;
+      }
       let parsed: z.infer<typeof pairBodySchema>;
       try {
         parsed = pairBodySchema.parse(JSON.parse(raw));
@@ -752,7 +769,11 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         tokenHash: sha256Base64Url(token),
         pairedAt: new Date().toISOString()
       };
-      controllers = [...controllers.slice(-31), record];
+      if (controllers.length >= 32) {
+        sendJson(res, 409, { code: "controller_limit", error: "Controller capacity reached." });
+        return;
+      }
+      controllers.push(record);
       await persistControllers();
       sendJson(res, 200, {
         version: options.version,

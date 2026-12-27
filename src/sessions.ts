@@ -14,6 +14,7 @@ type Session={
   text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; limitTimer?:ReturnType<typeof setTimeout>; pruneTimer?:ReturnType<typeof setTimeout>; changed:EventEmitter;
   streams:{stdout:StreamTail;stderr:StreamTail}; lastInput?:string; lastInputAtPrompt?:boolean;
 };
+export const defaultTerminalChars=24000;
 const capacity=policy.outputKiB*1024;
 const trimSlack=Math.min(1024*1024,Math.max(32768,Math.floor(capacity/4)));
 const completedRetentionMs=30*60000;
@@ -222,7 +223,7 @@ export class Sessions {
     child.stdin.on("error",()=>{});
     if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows,bin})+"\n");
     child.on("error",()=>{record.launchFailed=true;append("[Launch failed]");});
-    const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},policy.sessionMinutes*60000);
+    const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},(policy.processMinutes??policy.sessionMinutes)*60000);
     timer.unref();
     record.limitTimer=timer;
     let launchTimedOut=false;
@@ -259,7 +260,7 @@ export class Sessions {
     try { return await this.output(s.id,0,wait,signal,waitFor,options.maxChars,undefined,false,options); }
     catch(e) { if(!s.done){s.stopReason="cancelled";s.child.kill();} throw e; }
   }
-  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=12000,tailChars?:number,requireFreshPrompt=false,options:OutputOptions={}) {
+  async output(id:string,cursor:number,wait:number,signal:AbortSignal,waitFor:WaitFor="output",maxChars=defaultTerminalChars,tailChars?:number,requireFreshPrompt=false,options:OutputOptions={}) {
     const s=this.get(id);
     const {waitMs}=getProcessWaitLimit(wait,60000);
     const began=performance.now();
@@ -331,12 +332,16 @@ export class Sessions {
     };
     let output=render();
     // Escaped control characters can make a JSON response much larger than its source text.
-    while(output.length>15000 && JSON.stringify(output).length>110000 && end>from+2){
+    while(output.length>15000 && end>from+2){
+      const encoded=JSON.stringify(output).length;
+      if(encoded<=110000)break;
+      // Fit ordinary uniformly escaped text in a single pass while bounding retries for uneven data.
+      const take=Math.max(1,Math.floor((end-from)*Math.min(0.95,109998/encoded)));
       if(tailChars!==undefined){
-        from=end-Math.floor((end-from)/2);
+        from=end-take;
         if(s.text.charCodeAt(from)>=0xDC00 && s.text.charCodeAt(from)<=0xDFFF)from++;
       }else{
-        end=from+Math.floor((end-from)/2);
+        end=from+take;
         if(s.text.charCodeAt(end)>=0xDC00 && s.text.charCodeAt(end)<=0xDFFF)end--;
       }
       output=render();

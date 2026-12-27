@@ -9,7 +9,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {stat} from "node:fs/promises";
 import {join,parse,isAbsolute} from "node:path";
 import {homedir} from "node:os";
-import {env,reject,Refusal,redact} from "./local.ts";
+import {env,reject,Refusal,redact,policy} from "./local.ts";
 import {ImageResult,downscaleImage} from "./extras.ts";
 
 // Defer loading playwright-core until a browser tool is actually used.
@@ -18,8 +18,13 @@ async function loadPlaywright(){
   return (playwrightModule??=await import("playwright-core"));
 }
 const sensitive="input[type=password],input[type=file],input[autocomplete*=password i],input[autocomplete*=one-time-code i],input[autocomplete*=cc- i]";
-const IDLE_TIMEOUT_MS=20*60*1000;
-const MAX_LIFETIME_MS=4*60*60*1000;
+const MAX_LIFETIME_MS=policy.browserMaxMinutes*60000;
+const IDLE_TIMEOUT_MS=Math.min(policy.browserIdleMinutes*60000,MAX_LIFETIME_MS);
+// Never silently lengthen access to an existing signed-in profile.
+const ATTACH_MAX_MS=Math.min(MAX_LIFETIME_MS,4*60*60*1000);
+const idleMs=(attached:boolean)=>attached?Math.min(IDLE_TIMEOUT_MS,20*60000):IDLE_TIMEOUT_MS;
+export const isolatedMinutes={idle:IDLE_TIMEOUT_MS/60000,max:MAX_LIFETIME_MS/60000};
+export const attachedMinutes={idle:idleMs(true)/60000,max:ATTACH_MAX_MS/60000};
 const ranges=new BlockList();
 for(const [network,bits] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const)ranges.addSubnet(network,bits,"ipv4");
 const globalV6=new BlockList();globalV6.addSubnet("2000::",3,"ipv6");
@@ -369,7 +374,7 @@ export class BrowserSessions{
   private touchSession(e:Entry){
     const now=Date.now();
     if(now>=e.maxExpires)return false;
-    e.expires=Math.min(e.maxExpires,now+IDLE_TIMEOUT_MS);
+    e.expires=Math.min(e.maxExpires,now+idleMs(!!e.attached));
     clearTimeout(e.timer);
     e.timer=setTimeout(()=>{void this.close(e.id,false).catch(()=>{});},Math.max(0,e.expires-now));
     e.timer.unref();
@@ -385,11 +390,11 @@ export class BrowserSessions{
   list(){
     const e=this.entry;
     if(e&&!this.opening&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()){
-      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots),...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{})}];
+      return [{browser:e.id,origin:e.origin,url:e.manualSignIn?e.origin:this.shownUrl(e.page.url()),expires:new Date(e.expires).toISOString(),maxExpires:new Date(e.maxExpires).toISOString(),idleMinutes:idleMs(!!e.attached)/60000,busy:e.busy,attached:!!e.attached,engine:e.engine,manualSignIn:e.manualSignIn,shareScreenshots:!e.manualSignIn&&(this.unrestricted||e.shareScreenshots),...(e.pendingDialog?{pendingDialog:e.pendingDialog}:{})}];
     }
     const saved=this.lastAttach;
     if(saved&&!this.opening&&!this.closing&&Date.now()<saved.maxExpires){
-      return [{browser:saved.id,origin:saved.origin,url:this.shownUrl(saved.url),expires:new Date(saved.maxExpires).toISOString(),maxExpires:new Date(saved.maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,busy:false,attached:true,engine:saved.engine,manualSignIn:false,shareScreenshots:this.unrestricted||saved.shareScreenshots,disconnected:true,recoverable:true}];
+      return [{browser:saved.id,origin:saved.origin,url:this.shownUrl(saved.url),expires:new Date(saved.maxExpires).toISOString(),maxExpires:new Date(saved.maxExpires).toISOString(),idleMinutes:attachedMinutes.idle,busy:false,attached:true,engine:saved.engine,manualSignIn:false,shareScreenshots:this.unrestricted||saved.shareScreenshots,disconnected:true,recoverable:true}];
     }
     return [];
   }
@@ -572,7 +577,7 @@ export class BrowserSessions{
     if(match==="origin"&&u.pathname!=="/")reject(this.unrestricted?"Origin matching requires the bare origin without a path.":"Origin matching requires the HTTPS origin without a path.");
     return u;
   }
-  async listTabs(engine:NativeEngine,signal:AbortSignal){
+  async listTabs(engine:NativeEngine,signal:AbortSignal,offset=0){
     signal.throwIfAborted();
     let browser:Browser|undefined;
     try{
@@ -593,12 +598,14 @@ export class BrowserSessions{
           ]);
         }finally{clearTimeout(timeout);signal.removeEventListener("abort",onAbort);}
       };
+      let seen=0;
       const eligible:{page:Page;origin:string}[]=[];
       for(const page of pages){
         signal.throwIfAborted();
         let origin:string|undefined;
         try{origin=safeOrigin(page.url());}catch{continue;}
         if(!origin||(!origin.startsWith("https://")&&!(this.unrestricted&&origin.startsWith("http://"))))continue;
+        if(seen++<offset)continue;
         if(eligible.length>=50){truncated=true;break;}
         eligible.push({page,origin});
       }
@@ -610,7 +617,7 @@ export class BrowserSessions{
           tabs.push({origin:batch[j]!.origin,title:titles[j]!});
         }
       }
-      return {engine,count:tabs.length,truncated,tabs,
+      return {engine,count:tabs.length,offset,next:truncated?offset+tabs.length:null,truncated,tabs,
         note:this.unrestricted?"Origins and redacted titles only (HTTP/HTTPS in unrestricted mode; no paths, query strings, fragments, cookies, or tokens). Disconnected immediately; call browser_attach with the desired origin or address to attach.":"Origins and redacted titles only (no paths, query strings, fragments, cookies, or tokens). Disconnected immediately; call browser_attach with the desired HTTPS origin or address to attach."};
     }catch(error){
       signal.throwIfAborted();
@@ -652,7 +659,7 @@ export class BrowserSessions{
         "Native browser connection succeeded, but no open tab matches the approved "+match+"."+(match==="address"?" Check trailing slashes, retry with match='origin' and the bare "+schemeLabel+" origin, or call browser_attach with list_tabs=true to discover open "+schemeLabel+" tab origins.":" Open the intended website in the existing browser (or use list_tabs=true to check open origins) and retry."));
       if(matches.length>1)throw new BrowserFailure("attach","multiple_matching_tabs","local_refusal",
         "Native browser connection succeeded, but "+matches.length+" open tabs match the approved "+match+". Leave only the intended matching tab open and retry.");
-      const page=matches[0]!,context=page.context(),id=reuseId??randomUUID(),now=Date.now(),maxExpires=keepMaxExpires??(now+MAX_LIFETIME_MS),expires=Math.min(maxExpires,now+IDLE_TIMEOUT_MS);
+      const page=matches[0]!,context=page.context(),id=reuseId??randomUUID(),now=Date.now(),maxExpires=keepMaxExpires??(now+ATTACH_MAX_MS),expires=Math.min(maxExpires,now+idleMs(true));
       if(!browser.isConnected()||!matchesAddress(page)||this.closing)throw new BrowserFailure("attach","tab_changed","local_refusal","The chosen tab changed or the service is closing.");
       const origin=this.unrestricted?(safeOrigin(page.url())??primary.origin):primary.origin;
       const timer=setTimeout(()=>{void this.close(id,false).catch(()=>{});},Math.max(0,expires-now));timer.unref();
@@ -689,7 +696,7 @@ export class BrowserSessions{
           }
         }
       });
-      return {browser:id,origin:e.origin,url:this.shownUrl(page.url()),attached:true,engine,isolated:false,expires:new Date(expires).toISOString(),maxExpires:new Date(maxExpires).toISOString(),idleMinutes:IDLE_TIMEOUT_MS/60000,shareScreenshots,...(reuseId?{recovered:true}:{}),
+      return {browser:id,origin:e.origin,url:this.shownUrl(page.url()),attached:true,engine,isolated:false,expires:new Date(expires).toISOString(),maxExpires:new Date(maxExpires).toISOString(),idleMinutes:attachedMinutes.idle,shareScreenshots,...(reuseId?{recovered:true}:{}),
         note:"Connected to the existing signed-in tab. Closing this Private Desktop session disconnects automation without closing your browser or tab. The normal browser network policy applies."};
     }catch(error){
       if(this.entry?.browser===browser&&this.entry)await this.close(this.entry.id,false).catch(()=>{});
@@ -730,13 +737,13 @@ export class BrowserSessions{
       await this.checkPendingDialog(e);
       await this.clearTargets(e);
       let response:import("playwright-core").Response|null=null;
-      if(history==="back")response=await e.page.goBack({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
-      else if(history==="forward")response=await e.page.goForward({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
-      else if(history==="reload")response=await e.page.reload({waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+      if(history==="back")response=await e.page.goBack({waitUntil:"commit",timeout:30000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="forward")response=await e.page.goForward({waitUntil:"commit",timeout:30000}).catch(error=>{throw browserFailure("navigation",error);});
+      else if(history==="reload")response=await e.page.reload({waitUntil:"commit",timeout:30000}).catch(error=>{throw browserFailure("navigation",error);});
       else{
         const u=this.fixture&&safeOrigin(url)===this.fixture.origin?new URL(url):checkedUrl(url,this.unrestricted);
         if(!this.unrestricted&&u.origin!==e.origin)reject("Navigation outside the authorized website requires a new session.");
-        response=await e.page.goto(u.href,{waitUntil:"commit",timeout:15000}).catch(error=>{throw browserFailure("navigation",error);});
+        response=await e.page.goto(u.href,{waitUntil:"commit",timeout:30000}).catch(error=>{throw browserFailure("navigation",error);});
       }
       const settled=await this.waitForPageSettle(e,signal);
       this.ensureScope(e);

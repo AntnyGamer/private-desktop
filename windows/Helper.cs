@@ -276,7 +276,7 @@ class Helper {
                 if (diagnosticConsole) ConsoleCommands();
             });
             p.WaitForExit();
-            try { System.Threading.Tasks.Task.WaitAll(new [] {output, error}, 1500); } catch {}
+            try { System.Threading.Tasks.Task.WaitAll(new [] {output, error}, 5000); } catch {}
             return p.ExitCode;
         }
     }

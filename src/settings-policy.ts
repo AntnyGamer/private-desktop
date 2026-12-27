@@ -9,6 +9,10 @@ export const policySchema = z.strictObject({
   terminalPath: z.array(z.string().max(1024).regex(/^[A-Za-z]:\\[^;\r\n\0]*$/)).max(32).default([]),
   sessionMinutes: z.int().min(1).max(30000), maxSessions: z.int().min(1).max(64),
   outputKiB: z.int().min(16).max(65536), editMiB: z.int().min(1).max(64),
+  // Owner-only overrides. Omitting processMinutes preserves the host's existing policy.
+  processMinutes:z.int().min(1).max(30000).optional(),
+  browserIdleMinutes:z.int().min(1).max(120).default(20),
+  browserMaxMinutes:z.int().min(1).max(1440).default(240),
   // Exact workspace commands entered by the owner in the Windows app.
   // No pattern matching, shell-independent substitutions or remote setter.
   workspaceCommands:z.array(z.string().max(1024).regex(/^(?:cmd|powershell) \S.*$/)
@@ -51,7 +55,7 @@ export function validateSettings(base:string, input:unknown) {
   // Extra roots are configured locally in settings.json, never by a remote tool.
   const roots=new Map<string,string>([["workspace",root]]);
   for(const [alias,configured] of Object.entries(policy.additionalRoots)){
-    if(alias==="workspace"||roots.size>=9)throw new Error("Invalid or excessive additional roots.");
+    if(alias==="workspace"||roots.size>=33)throw new Error("Invalid or excessive additional roots.");
     if(!/^[a-z]:\\/i.test(configured))throw new Error("Additional root must be an absolute local path.");
     const value=resolve(configured),lower=value.toLowerCase();
     // Explicit local authorization permits hidden project ancestors, not protected names.

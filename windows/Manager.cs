@@ -22,6 +22,9 @@ internal sealed class PrivateDesktopManager : Form
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int SetWindowLong(IntPtr window, int index, int value);
     [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
     private const int WM_SETREDRAW = 0x000B;
     private const uint RDW_INVALIDATE = 0x0001;
@@ -429,12 +432,13 @@ internal sealed class PrivateDesktopManager : Form
             using (var pen = new Pen(border, stroke)) {
                 e.Graphics.FillPath(brush, shape); e.Graphics.DrawPath(pen, shape);
             }
-            TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Inflate(ClientRectangle,-4,-2), text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Inflate(ClientRectangle,-4,-2), text, CenteredText);
             if (Focused && ShowFocusCues && Enabled) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle,-4,-4), text, fill);
         }
     }
 
+    private const TextFormatFlags CenteredText = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+        TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
     private Button ButtonOf(string text, Action click, bool primary = false)
     {
         var b = new ManagerButton(primary) { Text = text, AccessibleName = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -696,17 +700,13 @@ internal sealed class PrivateDesktopManager : Form
                     ? (active ? SystemColors.Highlight : !enabled ? SystemColors.GrayText : SystemColors.ControlText)
                     : (!enabled ? Color.FromArgb(148, 163, 184) : active ? Accent : Muted);
                 Font tf = UiFont(9.5f, active ? FontStyle.Bold : FontStyle.Regular);
-                {
-                    Size measured = TextRenderer.MeasureText(g, text, tf);
-                    int textOffset = dirtyDot ? -5 : 0;
-                    Rectangle tr = new Rectangle(r.X + textOffset, r.Y, r.Width, r.Height);
-                    TextRenderer.DrawText(g, text, tf, tr, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                    if (dirtyDot && !hc) {
-                        int dotX = r.X + (r.Width + measured.Width) / 2 - 2;
-                        int dotY = r.Y + r.Height / 2 - 3;
-                        using (var db = new SolidBrush(Color.FromArgb(217, 119, 6))) {
-                            g.FillEllipse(db, dotX, dotY, 6, 6);
-                        }
+                TextRenderer.DrawText(g, text, tf, r, fg, CenteredText);
+                if (dirtyDot && !hc) {
+                    int width = TextRenderer.MeasureText(g, text, tf, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
+                    int dotX = Math.Min(r.Right - 7, r.X + (r.Width + width) / 2 + 4);
+                    int dotY = r.Y + r.Height / 2 - 3;
+                    using (var db = new SolidBrush(Color.FromArgb(217, 119, 6))) {
+                        g.FillEllipse(db, dotX, dotY, 6, 6);
                     }
                 }
                 if (active && !hc) {
@@ -748,25 +748,38 @@ internal sealed class PrivateDesktopManager : Form
     private static TableLayoutPanel Page(TabControl tabs, string title)
     {
         var page = new BufferedTabPage(title) { BackColor = Background, UseVisualStyleBackColor = false, Padding = new Padding(18, 10, 18, 10), AutoScroll = true };
-        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, Padding = new Padding(0, 0, 0, 18), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        var table = new BufferedTable { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Top, BackColor = Background, Padding = new Padding(0, 0, 0, 12), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); page.Controls.Add(table); tabs.TabPages.Add(page); return table;
     }
     private static void Add(TableLayoutPanel table, Control control)
     {
-        int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize)); control.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var label = control as Label;
+        if (label != null) label.TextAlign = ContentAlignment.MiddleCenter;
+        control.Anchor = label != null || control is CheckBox ? AnchorStyles.Top : AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         table.Controls.Add(control, 0, i);
     }
     private sealed class InputFrame : Panel
     {
         private bool focused;
-        public InputFrame(Control inner, bool multiline = false)
+        public InputFrame(TextBox inner)
         {
+            bool multiline = inner.Multiline;
             BackColor = Surface;
             Padding = new Padding(9, multiline ? 6 : 5, 9, multiline ? 6 : 5);
             Margin = new Padding(0, 0, 0, 6);
             Height = multiline ? 74 : 32;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            inner.Dock = DockStyle.Fill;
+            if (multiline) {
+                inner.Dock = DockStyle.Fill;
+            } else {
+                inner.TextAlign = HorizontalAlignment.Center;
+                // Use the native edit height so the caret and text stay together at any DPI.
+                Layout += delegate {
+                    inner.SetBounds(Padding.Left, Math.Max(0, (ClientSize.Height - inner.Height) / 2),
+                        Math.Max(0, ClientSize.Width - Padding.Horizontal), inner.Height);
+                };
+            }
             inner.GotFocus += delegate { focused = true; Invalidate(); };
             inner.LostFocus += delegate { focused = false; Invalidate(); };
             inner.EnabledChanged += delegate { BackColor = inner.Enabled ? Surface : Color.FromArgb(248, 250, 252); Invalidate(); };
@@ -801,16 +814,37 @@ internal sealed class PrivateDesktopManager : Form
         Add(table, LabelOf(label, true));
         TextBox tb = control as TextBox;
         if (tb != null) {
-            bool multi = tb.Multiline;
             tb.BorderStyle = BorderStyle.None;
             tb.BackColor = tb.ReadOnly ? Color.FromArgb(248, 250, 252) : Surface;
-            var frame = new InputFrame(tb, multi);
+            var frame = new InputFrame(tb);
             if (tb.ReadOnly) frame.BackColor = Color.FromArgb(248, 250, 252);
             Add(table, frame);
             return;
         }
+        var combo = control as ComboBox;
+        if (combo != null) CenterCombo(combo);
         control.Margin = new Padding(0, 0, 0, 8);
         Add(table, control);
+    }
+    private static void CenterCombo(ComboBox box)
+    {
+        box.DrawMode = DrawMode.OwnerDrawFixed;
+        box.ItemHeight = box.Font.Height + 2;
+        box.DrawItem += delegate(object sender, DrawItemEventArgs e) {
+            e.DrawBackground();
+            if (e.Index >= 0 && e.Index < box.Items.Count)
+                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, e.Bounds,
+                    box.Enabled ? e.ForeColor : SystemColors.GrayText, CenteredText);
+            e.DrawFocusRectangle();
+        };
+        if (box.DropDownStyle == ComboBoxStyle.DropDownList) return;
+        // Windows paints the editable portion separately from the drop-down items.
+        box.HandleCreated += delegate {
+            const int GWL_STYLE = -16, ES_CENTER = 1, ES_RIGHT = 2;
+            IntPtr editHandle = FindWindowEx(box.Handle, IntPtr.Zero, "Edit", null);
+            if (editHandle != IntPtr.Zero)
+                SetWindowLong(editHandle, GWL_STYLE, (GetWindowLong(editHandle, GWL_STYLE) & ~ES_RIGHT) | ES_CENTER);
+        };
     }
     private static void LineBox(TextBox box)
     {
@@ -822,6 +856,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
+        box.TextAlign = HorizontalAlignment.Center;
         box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 0, 6);
     }
     private static Control LimitField(string text, NumericUpDown box)
@@ -834,6 +869,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Check(CheckBox box, string text)
     {
+        box.TextAlign = ContentAlignment.MiddleCenter;
         box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.BackColor = Color.Transparent;
         box.ForeColor = Ink; box.Font = UiFont(9.5f); box.Cursor = Cursors.Hand; box.Margin = new Padding(0, 3, 18, 5);
     }
@@ -874,8 +910,7 @@ internal sealed class PrivateDesktopManager : Form
                 e.Graphics.FillPath(br, shape);
                 e.Graphics.DrawPath(pen, shape);
             }
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, SystemInformation.HighContrast ? SystemColors.ControlText : ink,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, SystemInformation.HighContrast ? SystemColors.ControlText : ink, CenteredText);
         }
     }
     private readonly PillLabel versionPill = new PillLabel();
@@ -939,6 +974,7 @@ internal sealed class PrivateDesktopManager : Form
             using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
         };
         notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Top; notice.MaximumSize = new Size(740, 0);
+        notice.TextAlign = ContentAlignment.MiddleCenter;
         noticeBar.Controls.Add(notice);
         notice.TextChanged += delegate { noticeBar.Visible = !string.IsNullOrWhiteSpace(notice.Text); };
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
@@ -958,11 +994,16 @@ internal sealed class PrivateDesktopManager : Form
             using (var halo = new SolidBrush(statusHaloColor)) pe.Graphics.FillEllipse(halo, 0, 0, 21, 21);
             using (var brush = new SolidBrush(statusDotColor)) pe.Graphics.FillEllipse(brush, 6, 6, 9, 9);
         };
-        var stateRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 2) };
-        stateRow.Controls.Add(statusDot); stateRow.Controls.Add(state);
-        Add(statusCard, stateRow);
+        var stateRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
+        stateRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        stateRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        state.Margin = new Padding(0, 0, 0, 2);
         detail.AutoSize = true; detail.ForeColor = Muted; detail.BackColor = Color.Transparent; detail.Font = UiFont(9.5f); detail.MaximumSize = new Size(660, 0);
-        detail.Margin = new Padding(32, 0, 3, 10); wrappingLabels.Add(detail); Add(statusCard, detail);
+        detail.Margin = new Padding(0, 0, 0, 10); wrappingLabels.Add(detail);
+        stateRow.Controls.Add(statusDot, 0, 0);
+        stateRow.Controls.Add(state, 1, 0);
+        stateRow.Controls.Add(detail, 1, 1);
+        Add(statusCard, stateRow);
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -979,7 +1020,6 @@ internal sealed class PrivateDesktopManager : Form
         connectOnOpen.AccessibleName = "Connect when I open Private Desktop";
         connectOnOpen.AutoCheck = false;
         connectOnOpen.CheckAlign = ContentAlignment.MiddleLeft;
-        connectOnOpen.TextAlign = ContentAlignment.MiddleLeft;
         connectOnOpen.MinimumSize = new Size(0, 36);
         connectOnOpen.Margin = new Padding(4, 0, 0, 5);
         connectOnOpen.Click += async delegate {
@@ -1005,6 +1045,7 @@ internal sealed class PrivateDesktopManager : Form
         Field(profileCard, "Tunnel ID", tunnel);
         Field(profileCard, "New API key", key);
         showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Margin = new Padding(0, 2, 14, 6);
+        showKey.TextAlign = ContentAlignment.MiddleCenter;
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(profileCard, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
@@ -1037,6 +1078,7 @@ internal sealed class PrivateDesktopManager : Form
         var general = Page(tabs, "Settings");
         var activityCard = CardOf("Activity display");
         Check(detailedActivity, "Detailed activity messages");
+        detailedActivity.Margin = new Padding(0, 3, 0, 5);
         detailedActivity.AutoCheck = false;
         detailedActivity.Checked = true;
         detailedActivity.Click += async delegate {
@@ -1135,7 +1177,9 @@ internal sealed class PrivateDesktopManager : Form
 
         Add(advanced, LabelOf("Changes apply on the next connection.", false, wrappingLabels));
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
-        Add(advanced, Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings())));
+        var advancedSaveRow = Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings()));
+        advancedSaveRow.Margin = saveRow.Margin;
+        Add(advanced, advancedSaveRow);
 
         var diagnosticsCard = CardOf("Diagnostics");
         Add(diagnosticsCard, Row(viewLog, exportReportBtn));
@@ -1145,9 +1189,9 @@ internal sealed class PrivateDesktopManager : Form
         var addPeerCard = CardOf("Add another PC");
         Add(addPeerCard, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));
         LineBox(pairCode);
-        pairCode.MaxLength = 1024;
+        pairCode.MaxLength = 4096;
         pairCode.AccessibleName = "Pairing code";
-        var pairFrame = new InputFrame(pairCode, false) { Margin = new Padding(0, 0, 8, 0) };
+        var pairFrame = new InputFrame(pairCode) { Margin = new Padding(0, 0, 8, 0) };
         pairBtn = ButtonOf("Pair", async () => await PairWithCode(), true);
         pairBtn.AutoSize = false;
         pairBtn.MinimumSize = new Size(76, 32);
@@ -1221,6 +1265,7 @@ internal sealed class PrivateDesktopManager : Form
         devices.DefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.DefaultCellStyle.SelectionForeColor = Ink;
         devices.DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+        devices.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
         devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
         devices.AlternatingRowsDefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.AlternatingRowsDefaultCellStyle.SelectionForeColor = Ink;
@@ -1231,8 +1276,25 @@ internal sealed class PrivateDesktopManager : Form
         devices.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
         devices.ColumnHeadersDefaultCellStyle.Font = UiFont(8.5f, FontStyle.Bold);
         devices.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+        devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
         devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         devices.AdvancedColumnHeadersBorderStyle.Bottom = DataGridViewAdvancedCellBorderStyle.Single;
+        // Native sortable headers reserve space on one side even with no sort arrow.
+        devices.CellPainting += delegate(object sender, DataGridViewCellPaintingEventArgs e) {
+            if (e.RowIndex != -1 || e.ColumnIndex < 0 || SystemInformation.HighContrast) return;
+            var column = devices.Columns[e.ColumnIndex];
+            var sort = column.HeaderCell.SortGlyphDirection;
+            var style = e.CellStyle;
+            int inset = sort == SortOrder.None ? 3 : style.Font.Height;
+            if (e.CellBounds.Width <= 2 * inset) return;
+            e.Paint(e.ClipBounds, e.PaintParts & ~(DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ContentBackground));
+            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, CenteredText);
+            if (sort != SortOrder.None) {
+                var arrow = new Rectangle(e.CellBounds.Right - inset, e.CellBounds.Top, inset, e.CellBounds.Height);
+                TextRenderer.DrawText(e.Graphics, sort == SortOrder.Ascending ? "\u25B2" : "\u25BC", style.Font, arrow, style.ForeColor, CenteredText);
+            }
+            e.Handled = true;
+        };
         devices.RowTemplate.Height = 34;
         devices.RowHeadersVisible = false;
         devices.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
@@ -1247,14 +1309,14 @@ internal sealed class PrivateDesktopManager : Form
         devices.Columns[colName].FillWeight = 105;
         var colType = devices.Columns.Add("transport", "Type");
         devices.Columns[colType].ReadOnly = true;
-        devices.Columns[colType].FillWeight = 50;
+        devices.Columns[colType].FillWeight = 65;
         var colTarget = devices.Columns.Add("target", "Host / endpoint");
         devices.Columns[colTarget].FillWeight = 145;
         var colInstall = devices.Columns.Add("install", "Install folder (SSH)");
-        devices.Columns[colInstall].FillWeight = 135;
+        devices.Columns[colInstall].FillWeight = 145;
         var colStatus = devices.Columns.Add("status", "Status");
         devices.Columns[colStatus].ReadOnly = true;
-        devices.Columns[colStatus].FillWeight = 140;
+        devices.Columns[colStatus].FillWeight = 115;
         devices.SelectionChanged += delegate { if (!updating) UpdateButtons(); };
         devices.CurrentCellDirtyStateChanged += delegate { if (!updating && devices.IsCurrentCellDirty) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
         devices.CellValueChanged += delegate { if (!updating) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
@@ -1294,8 +1356,8 @@ internal sealed class PrivateDesktopManager : Form
         sharingCodeBox.Font = MonoFont(9.5f);
         sharingCodeBox.BackColor = Color.FromArgb(248, 250, 252);
         sharingCodeBox.AccessibleName = "Pairing code for this PC";
-        var sharingCodeWrap = new InputFrame(sharingCodeBox, false) { BackColor = Color.FromArgb(248, 250, 252), Visible = false };
-        sharingCodeBox.VisibleChanged += delegate { sharingCodeWrap.Visible = sharingCodeBox.Visible; };
+        var sharingCodeWrap = new InputFrame(sharingCodeBox) { BackColor = Color.FromArgb(248, 250, 252), Visible = false };
+        sharingCodeBox.TextChanged += delegate { sharingCodeWrap.Visible = sharingCodeBox.TextLength > 0; };
         Add(shareCard, sharingCodeWrap);
         shareToggleBtn = ButtonOf("Start sharing", async () => await ToggleSharing(), true);
         newCodeBtn = ButtonOf("New code", async () => await SharingAction("sharingNewCode"));
@@ -1995,7 +2057,6 @@ internal sealed class PrivateDesktopManager : Form
             sharingStateLabel.ForeColor = Ink;
             sharingDetailLabel.Text = "Start sharing to generate a one-time pairing code for another PC. Private network or VPN only.";
             sharingCodeBox.Text = "";
-            sharingCodeBox.Visible = false;
             return;
         }
         sharingRunning = true;
@@ -2015,7 +2076,6 @@ internal sealed class PrivateDesktopManager : Form
         }
         sharingDetailLabel.Text = pairedText + extra + expiryText + ". If Windows Firewall asks, allow Private networks only.";
         sharingCodeBox.Text = code;
-        sharingCodeBox.Visible = code.Length > 0;
     }
     private void PopulateDevices(string raw)
     {
