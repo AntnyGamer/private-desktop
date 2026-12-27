@@ -1,10 +1,11 @@
 // Local-only redacted diagnostic ZIP bundle generator (no cloud upload).
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { arch, freemem, homedir, platform, release, totalmem, uptime } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import pkg from "../package.json" with { type: "json" };
-import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, sha256Hex, tunnelExePath } from "./runtime-config.ts";
+import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, tunnelExePath } from "./runtime-config.ts";
 import { redact } from "./local.ts";
 
 function readLogTail(filePath: string): string {
@@ -31,19 +32,36 @@ function readLogTail(filePath: string): string {
 }
 
 function sha256File(filePath: string): string | null {
+  let fd: number | undefined;
   try {
     const st = lstatSync(filePath);
     if (!st.isFile() || st.isSymbolicLink() || st.size > 128 * 1024 * 1024) return null;
-    return sha256Hex(readFileSync(filePath));
+    fd = openSync(filePath, "r");
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size > 128 * 1024 * 1024) return null;
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (offset < opened.size) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, opened.size - offset), offset);
+      if (count === 0) return null;
+      hash.update(buffer.subarray(0, count));
+      offset += count;
+    }
+    return hash.digest("hex");
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
 export function buildDiagnosticsReport(appRoot: string): { reportPath: string; summary: Record<string, unknown> } {
   const runtimeDir = join(appRoot, ".runtime");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const reportPath = join(homedir(), `private-desktop-report-${stamp}.zip`);
+  const reportPath = join(homedir(), `private-desktop-report-${stamp}-${randomUUID()}.zip`);
 
   let settingsSummary: Record<string, unknown> = { available: false };
   try {
