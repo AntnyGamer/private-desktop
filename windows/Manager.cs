@@ -1309,14 +1309,14 @@ internal sealed class PrivateDesktopManager : Form
         devices.Columns[colName].FillWeight = 105;
         var colType = devices.Columns.Add("transport", "Type");
         devices.Columns[colType].ReadOnly = true;
-        devices.Columns[colType].FillWeight = 50;
+        devices.Columns[colType].FillWeight = 65;
         var colTarget = devices.Columns.Add("target", "Host / endpoint");
         devices.Columns[colTarget].FillWeight = 145;
         var colInstall = devices.Columns.Add("install", "Install folder (SSH)");
-        devices.Columns[colInstall].FillWeight = 135;
+        devices.Columns[colInstall].FillWeight = 145;
         var colStatus = devices.Columns.Add("status", "Status");
         devices.Columns[colStatus].ReadOnly = true;
-        devices.Columns[colStatus].FillWeight = 140;
+        devices.Columns[colStatus].FillWeight = 115;
         devices.SelectionChanged += delegate { if (!updating) UpdateButtons(); };
         devices.CurrentCellDirtyStateChanged += delegate { if (!updating && devices.IsCurrentCellDirty) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
         devices.CellValueChanged += delegate { if (!updating) { devicesEdited = true; UpdateTabTitles(); UpdateButtons(); } };
