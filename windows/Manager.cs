@@ -1855,7 +1855,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                     .Select(s => s.Trim()).LastOrDefault(s => s.StartsWith("{", StringComparison.Ordinal));
                 if (proc.ExitCode != 0 || string.IsNullOrEmpty(jsonLine)) {
                     string errLine = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(s => s.Trim()).LastOrDefault();
+                        .Select(s => System.Text.RegularExpressions.Regex.Replace(s, "\x1B\\[[0-?]*[ -/]*[@-~]", "").Trim()).LastOrDefault(s => s.Length > 0);
                     throw new InvalidOperationException(!string.IsNullOrEmpty(errLine) ? errLine : "Could not reach GitHub for updates. Check your internet connection and retry.");
                 }
                 var parsed = Json.Deserialize<Dictionary<string, object>>(jsonLine);
