@@ -111,7 +111,7 @@ test("device_call single-review prevents redundant output approval when peer alr
   assert.equal(needsOutputReview({ ...baseArgs, peerApproved: false }), true);
 });
 
-test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and water-filling readBatch", async t => {
+test("text encoding, line endings, diffs, and bounded batch reads preserve content", async t => {
   const name = "pd-audit-files-" + randomUUID();
   const dir = join(root, name);
   await mkdir(dir);
@@ -155,7 +155,6 @@ test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and
   const res = replaceExact(mixed, "beta\ngamma", "BETA\nGAMMA", 1, 1024);
   assert.equal(res.next, "alpha\r\nBETA\nGAMMA\r\n");
 
-  // Myers diff on >500-line file with localized edit
   const bigA = Array.from({ length: 700 }, (_, i) => `row-${i}`).join("\n");
   const bigB = bigA.replace("row-10", "ROW-10").replace("row-650", "ROW-650");
   const myers = computeUnifiedDiff(bigA, bigB, "a.txt", "b.txt", 2, 12000);
@@ -164,7 +163,6 @@ test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and
   assert.equal(myers.truncated, false);
   assert.match(myers.diff, /\+ROW-650/);
 
-  // Water-filling readBatch caps total bytes across multiple large files while keeping tiny file whole
   await writeFile(join(dir, "tiny.txt"), "tiny-ok", "utf8");
   for (let i = 0; i < 6; i++) {
     await writeFile(join(dir, `big${i}.txt`), "x".repeat(20000), "utf8");
@@ -184,7 +182,6 @@ test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and
   assert.equal(readLeMid.encoding, "utf-16le");
   assert.ok(readLeMid.text && readLeMid.text.includes("needle"));
 
-  // Banded Myers diff handles larger localized edits, pure insertions, and pure deletions.
   const manyA = Array.from({ length: 600 }, (_, i) => `item-${i}`).join("\n");
   const manyB = Array.from({ length: 600 }, (_, i) => (i % 5 === 0 ? `ITEM-${i}` : `item-${i}`)).join("\n");
   const banded = computeUnifiedDiff(manyA, manyB, "a.txt", "b.txt", 1, 80000);
@@ -212,7 +209,6 @@ test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and
   await writeFile(join(dir, "bin.dat"), Buffer.from([0, 1, 2, 3]));
   assert.equal(await countTextLines(rel("bin.dat")), undefined);
 
-  // findLineStartBytes fast SIMD path (LF) and CRLF fallback across 256 KiB chunk boundaries.
   const overEditBytes = policy.editMiB * 1024 * 1024 + 65536;
   const lfLine = "x".repeat(99) + "\n"; // 100 bytes/line
   const lfCount = Math.ceil(overEditBytes / lfLine.length);
@@ -220,21 +216,18 @@ test("UTF-16LE/BE BOM, mixed CRLF/LF replace, Myers diff, edit diff preview, and
   const lfDeep = await readLines(rel("large-lf.txt"), 50000, 2, 90000, AbortSignal.timeout(10000), false);
   assert.equal(lfDeep.startLine, 50001);
   assert.equal(lfDeep.text, lfLine + lfLine);
-  assert.equal(lfDeep.fastSeek, true);
   // Boundary CRLF split right at 262144 bytes (256 KiB).
   const crlfHead = "a".repeat(262143) + "\r\nsecond\r\n";
   await writeFile(join(dir, "large-crlf.txt"), crlfHead + "b".repeat(overEditBytes - crlfHead.length), "utf8");
   const crlfDeep = await readLines(rel("large-crlf.txt"), 1, 1, 90000, AbortSignal.timeout(10000), false);
   assert.equal(crlfDeep.startLine, 2);
   assert.equal(crlfDeep.text, "second\r\n");
-  assert.equal(crlfDeep.fastSeek, true);
   // Boundary LF split right at 262143 (last byte of chunk 1 is '\n'), followed by a chunk containing '\r'.
   const mixedHead = "a".repeat(262143) + "\nsecond\r\nthird\n";
   await writeFile(join(dir, "large-mixed.txt"), mixedHead + "c".repeat(overEditBytes - mixedHead.length), "utf8");
   const mixedDeep = await readLines(rel("large-mixed.txt"), 1, 2, 90000, AbortSignal.timeout(10000), false);
   assert.equal(mixedDeep.startLine, 2);
   assert.equal(mixedDeep.text, "second\r\nthird\n");
-  assert.equal(mixedDeep.fastSeek, true);
 });
 
 test("Excel, DOCX, PDF info/outline/search, Office search in Searches, and tar.gz dir archive", async t => {

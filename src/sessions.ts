@@ -8,11 +8,11 @@ import {join} from "node:path";
 import { getProcessWaitLimit } from "./vendor/desktop-commander/wait.ts";
 
 type Mode="powershell"|"cmd"|"ssh";
-type StreamTail={text:string;chars:number;turn:number};
+type StreamTail={text:string;turn:number};
 type Session={
   id:string; mode:Mode; child:ChildProcessWithoutNullStreams; created:number;
   text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; limitTimer?:ReturnType<typeof setTimeout>; pruneTimer?:ReturnType<typeof setTimeout>; changed:EventEmitter;
-  streams:{stdout:StreamTail;stderr:StreamTail}; lastInput?:string; lastInputAtPrompt?:boolean;
+  streams:{stdout:StreamTail;stderr:StreamTail}; lastInput?:string;
 };
 export const defaultTerminalChars=24000;
 const capacity=policy.outputKiB*1024;
@@ -193,14 +193,13 @@ export class Sessions {
     changed.setMaxListeners(0);
     const record:Session={id:randomUUID(),mode,child,created:began,text:"",dropped:0,
       done:false,status:null,native,inputRevision:0,shareFrom:0,shareOutput:isUnrestricted()?shareOutput:shareOutput&&mode!=="ssh",changed,
-      streams:{stdout:{text:"",chars:0,turn:0},stderr:{text:"",chars:0,turn:0}}};
+      streams:{stdout:{text:"",turn:0},stderr:{text:"",turn:0}}};
     this.entries.set(record.id,record);
     const append=(data:string,stream:"stdout"|"stderr"="stdout")=>{
       record.firstOutput??=Date.now();record.lastOutput=Date.now();
       record.text+=data;
       const tail=record.streams[stream];
       tail.text=(data.length>=4096?data:tail.text+data).slice(-4096);
-      tail.chars+=data.length;
       tail.turn=this.currentTurn();
       const over=record.text.length-capacity;
       if(over>trimSlack){
@@ -381,7 +380,6 @@ export class Sessions {
     const s=this.validateInput(id,text,end);
     signal.throwIfAborted();
     const cursor=s.dropped+s.text.length;
-    s.lastInputAtPrompt=detectPrompt(s.text)!==undefined;
     s.lastInput=text;
     s.shareOutput=false;
     s.inputBusy=true;

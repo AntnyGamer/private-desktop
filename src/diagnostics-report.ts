@@ -1,26 +1,74 @@
 // Local-only redacted diagnostic ZIP bundle generator (no cloud upload).
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { arch, freemem, homedir, platform, release, totalmem, uptime } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import pkg from "../package.json" with { type: "json" };
-import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, sha256Hex, tunnelExePath } from "./runtime-config.ts";
+import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, tunnelExePath } from "./runtime-config.ts";
 import { redact } from "./local.ts";
 
+function readLogTail(filePath: string): string {
+  const original = lstatSync(filePath);
+  if (!original.isFile() || original.isSymbolicLink()) return "";
+  const fd = openSync(filePath, "r");
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== original.dev || opened.ino !== original.ino) return "";
+    const size = opened.size;
+    const length = Math.min(size, 256 * 1024);
+    const buffer = Buffer.allocUnsafe(length);
+    let read = 0;
+    while (read < length) {
+      const count = readSync(fd, buffer, read, length - read, size - length + read);
+      if (count === 0) break;
+      read += count;
+    }
+    let text = buffer.toString("utf8", 0, read);
+    if (size > length) {
+      const newline = text.indexOf("\n");
+      // Never emit a partial line: its secret label may be before the read window,
+      // leaving a credential value that the redactor can no longer recognize.
+      if (newline < 0 || newline === text.length - 1) return "[oversized log line omitted]";
+      text = text.slice(newline + 1);
+    }
+    return text.split(/\r?\n/).slice(-300).join("\n");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function sha256File(filePath: string): string | null {
+  let fd: number | undefined;
   try {
     const st = lstatSync(filePath);
     if (!st.isFile() || st.isSymbolicLink() || st.size > 128 * 1024 * 1024) return null;
-    return sha256Hex(readFileSync(filePath));
+    fd = openSync(filePath, "r");
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size > 128 * 1024 * 1024) return null;
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (offset < opened.size) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, opened.size - offset), offset);
+      if (count === 0) return null;
+      hash.update(buffer.subarray(0, count));
+      offset += count;
+    }
+    return hash.digest("hex");
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
 export function buildDiagnosticsReport(appRoot: string): { reportPath: string; summary: Record<string, unknown> } {
   const runtimeDir = join(appRoot, ".runtime");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const reportPath = join(homedir(), `private-desktop-report-${stamp}.zip`);
+  const reportPath = join(homedir(), `private-desktop-report-${stamp}-${randomUUID()}.zip`);
 
   let settingsSummary: Record<string, unknown> = { available: false };
   try {
@@ -53,7 +101,11 @@ export function buildDiagnosticsReport(appRoot: string): { reportPath: string; s
       .filter(d => d.isDirectory() && /^(?:session|local)-/.test(d.name))
       .map(d => {
         const logFile = join(runtimeDir, d.name, "events.log");
-        const mtime = existsSync(logFile) ? statSync(logFile).mtimeMs : 0;
+        let mtime = 0;
+        try {
+          const st = lstatSync(logFile);
+          if (st.isFile() && !st.isSymbolicLink()) mtime = st.mtimeMs;
+        } catch {}
         return { name: d.name, logFile, mtime };
       })
       .filter(x => x.mtime > 0)
@@ -61,9 +113,7 @@ export function buildDiagnosticsReport(appRoot: string): { reportPath: string; s
       .slice(0, 5);
     for (const s of sessions) {
       try {
-        const raw = readFileSync(s.logFile, "utf8");
-        const tail = raw.split(/\r?\n/).slice(-300).join("\n");
-        logs.push({ name: `${s.name}.log`, content: redact(tail) });
+        logs.push({ name: `${s.name}.log`, content: redact(readLogTail(s.logFile)) });
       } catch {}
     }
   } catch {}
