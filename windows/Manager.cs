@@ -773,8 +773,9 @@ internal sealed class PrivateDesktopManager : Form
         int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var label = control as Label;
         if (label != null) label.TextAlign = ContentAlignment.MiddleCenter;
-        if (control is Button || control is CheckBox) control = Row(control);
-        control.Anchor = label != null ? AnchorStyles.Top : AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        if (label != null || control is Button || control is CheckBox || control is NumericUpDown)
+            control = Row(control);
+        control.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         table.Controls.Add(control, 0, i);
     }
     private sealed class ManagerTextBox : TextBox
@@ -1741,13 +1742,13 @@ internal sealed class PrivateDesktopManager : Form
             timer.Interval = ConnectingPoll;
         }
         if (!connecting.IsRunning) return;
-        if (Flag(data,"failed") || (!managed && connecting.Elapsed.TotalSeconds >= 8)) {
+        if (Flag(data,"failed") || (!managed && !Flag(data,"ready") && TextValue(data,"state") != "Manual connection running" && connecting.Elapsed.TotalSeconds >= 8)) {
             EndWait();
             ShowError("The connection stopped. Check your network and saved profile, then try again.");
         } else if (connecting.Elapsed.TotalSeconds >= 60) {
             EndWait();
             ShowError("The tunnel took longer than expected. This window will stay open while you check its status.");
-        } else if (managed && Flag(data,"ready")) {
+        } else if ((managed || running) && Flag(data,"ready")) {
             EndWait();
             if (!HasEdits()) { Close(); return; }
             notice.Text = "Connected. This window stayed open because you have unsaved changes.";

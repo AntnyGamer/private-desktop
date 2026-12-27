@@ -198,11 +198,14 @@ internal static class ManagerTests
             Open();
             Check(!File.Exists(Started) && !Field<CheckBox>("connectOnOpen").Checked,"Opt-out was lost.");
             if (action == "unsaved") Field<TextBox>("drives").Text = "D";
+            healthy = false;
             Field<Button>(action == "saveReconnect" ? action : "connect").PerformClick();
             Until(() => File.Exists(Started) && Field<Stopwatch>("connecting").IsRunning,"No manual start.");
             if (action == "failed") {
                 healthy = false;
                 File.AppendAllText(Path.Combine(Session,"events.log"),"2026-01-01T00:00:01Z doctor.failed\n");
+            } else {
+                healthy = true;
             }
             using (var lease = new Mutex(true,name)) {
                 Until(() => app.IsDisposed || !Field<Stopwatch>("connecting").IsRunning,"Manager never settled.");

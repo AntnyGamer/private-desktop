@@ -322,9 +322,9 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         elseif ($mode -eq 'unavailable') { 'The saved profile could not be opened. Enter a new runtime key.' }
         elseif (-not $valid) { 'The tunnel ID changed. Save the correct profile before connecting.' }
         else { 'Connect with your saved profile. This window closes when the tunnel is ready.' }
-    if ($taskRunning -and $t.State -eq 'Running' -and $running -and $helpers.Count -eq 1) {
+    if (($running -or ($taskRunning -and $t.State -eq "Running")) -and $helpers.Count -eq 1) {
         # A log entry can outlive a connection or be stale after the log fills.
-        # Use only a session created by this run, and verify its live health.
+        # Verify the live health endpoint for both scheduled and manually launched hosts.
         $since = $helpers[0].StartTime.ToUniversalTime()
         $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
             Where-Object { $_.CreationTimeUtc -ge $since -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
