@@ -64,13 +64,13 @@ function Get-CurrentVersion {
 }
 function Parse-SemVer([string]$raw) {
     $clean = $raw.Trim().TrimStart('v','V')
-    if ($clean -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$') { return $null }
-    return [pscustomobject]@{ Major=[int]$Matches[1]; Minor=[int]$Matches[2]; Patch=[int]$Matches[3]; Pre=[string]$Matches[4]; Raw=$clean }
+    if ($clean -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$') { return $null }
+    return [pscustomobject]@{ Major=[int]$Matches[1]; Minor=[int]$Matches[2]; Patch=[int]$Matches[3]; Revision=[int]$Matches[4]; Pre=[string]$Matches[5]; Raw=$clean }
 }
 function Compare-SemVer([string]$a, [string]$b) {
     $va = Parse-SemVer $a; $vb = Parse-SemVer $b
     if (-not $va -or -not $vb) { return [string]::Compare($a, $b, [StringComparison]::OrdinalIgnoreCase) }
-    foreach ($k in @('Major','Minor','Patch')) {
+    foreach ($k in @('Major','Minor','Patch','Revision')) {
         if ($va.$k -ne $vb.$k) { return $va.$k.CompareTo($vb.$k) }
     }
     if (-not $va.Pre -and $vb.Pre) { return 1 }

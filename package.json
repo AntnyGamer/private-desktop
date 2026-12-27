@@ -1,6 +1,6 @@
 {
   "name": "private-desktop",
-  "version": "1.4.2",
+  "version": "1.4.1.1",
   "private": true,
   "type": "module",
   "description": "Private desktop management through an authorized ChatGPT tunnel",
@@ -23,7 +23,6 @@
     "@types/node": "26.6.12",
     "typescript": "7.1.2"
   },
-  "displayVersion": "1.4.1.1",
   "allowScripts": {
     "node-pty@1.1.0": true
   }
