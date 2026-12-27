@@ -150,46 +150,33 @@ internal static class ManagerTests
             Check(File.ReadAllText(Started) == "x","Status recovery launched a duplicate connection.");
             Open();
             Check(!app.IsDisposed && Field<Button>("disconnect").Enabled && File.ReadAllText(Started) == "x","Reopening lost controls or connected twice.");
-            Check(Field<Label>("state").Text == "Tunnel ready","Baseline was not ready before transient-poll test: " + Field<Label>("state").Text);
-            var applyStatus = app.GetType().GetMethod("ApplyStatus",BindingFlags.NonPublic | BindingFlags.Instance);
-            applyStatus.Invoke(app,new object[]{new System.Collections.Generic.Dictionary<string,object> {
-                {"running",true},{"managed",true},{"ready",false},{"failed",false},{"autoConnect",Field<CheckBox>("connectOnOpen").Checked},
-                {"state","Tunnel unavailable"},{"detail","The local tunnel health check is failing. Check the connection and runtime log."}
-            },false,false});
-            Check(Field<Label>("state").Text == "Tunnel unavailable","The manager masked a failed live tunnel health check.");
+            int beforeFailedPoll = requests;
+            healthy = false;
+            Field<Button>("refresh").PerformClick();
+            Until(() => requests > beforeFailedPoll && !Field<bool>("refreshing"),"Manual refresh did not complete a live health request.");
+            Check(Field<Label>("state").Text == "Tunnel unavailable","A failed live health check was masked while the connection was running.");
+            Check(Field<Button>("disconnect").Enabled,"A transient health failure incorrectly disconnected the running host.");
             Check(Field<Button>("saveSettings").Enabled && Field<Button>("saveAdvanced").Enabled,"Cannot save while connected.");
             Check(Field<CheckBox>("autoDelete").Checked,"Saved choices were lost while connected.");
             tabs = Field<TabControl>("tabs"); // Open() replaced the original manager instance.
             var modeBox = Field<ComboBox>("mode");
             Check(modeBox.Items.Count == 3,"Unrestricted mode missing from dropdown.");
             var warnedField = app.GetType().GetField("unrestrictedWarned",BindingFlags.NonPublic | BindingFlags.Instance);
-            var updateVis = app.GetType().GetMethod("UpdateModeVisibility",BindingFlags.NonPublic | BindingFlags.Instance);
             var restrictions = Field<System.Collections.Generic.List<Control>>("restrictionControls");
             var note = Field<Label>("unrestrictedSettingsNote");
-            var getState = typeof(Control).GetMethod("GetState",BindingFlags.NonPublic | BindingFlags.Instance);
-            Func<Control,bool> selfVisible = c => (bool)getState.Invoke(c,new object[]{2});
+            Func<Control,bool> selfVisible = c => c.Visible;
             int prevMode = modeBox.SelectedIndex;
             tabs.SelectedIndex = 1; Application.DoEvents();
             warnedField.SetValue(app,true);
             modeBox.SelectedIndex = 2; Application.DoEvents();
-            updateVis.Invoke(app,null); Application.DoEvents();
             var restrictedOptions = new[]{"writable","review","autoDelete","autoPreview","autoBrowser","autoGitHub","ps","cmd","ssh"};
-            // The fixture is offscreen. Check visibility up to the Settings tab,
-            // not the effective Visible property of the whole hidden form.
-            Func<Control,bool> settingsVisible = c => {
-                while(c != null && c != tabs.TabPages[1]) {
-                    if(!selfVisible(c))return false;
-                    c=c.Parent;
-                }
-                return c == tabs.TabPages[1];
-            };
+            Func<Control,bool> settingsVisible = c => c.Visible;
             Check(restrictions.Count > 0 && restrictions.TrueForAll(c => !selfVisible(c)) && selfVisible(note) &&
                 Array.TrueForAll(restrictedOptions, optionName => !settingsVisible(Field<CheckBox>(optionName))) && settingsVisible(Field<CheckBox>("detailedActivity")),
                 "Unrestricted mode did not hide restriction checkboxes. mode=" + modeBox.SelectedIndex +
                 " visibleRestrictions=" + restrictions.FindAll(c => selfVisible(c)).Count +
                 " total=" + restrictions.Count + " note=" + selfVisible(note));
             modeBox.SelectedIndex = prevMode; Application.DoEvents();
-            updateVis.Invoke(app,null); Application.DoEvents();
             Check(restrictions.TrueForAll(c => selfVisible(c)) && !selfVisible(note) &&
                 Array.TrueForAll(restrictedOptions, optionName => settingsVisible(Field<CheckBox>(optionName))),"Switching back from Unrestricted did not restore restriction checkboxes.");
             warnedField.SetValue(app,false);

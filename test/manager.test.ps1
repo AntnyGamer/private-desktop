@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $base = Split-Path $PSScriptRoot
 $dir = Join-Path $base ('.runtime\manager-test-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -Type Directory -Path "$dir\.runtime\session-test" -Force
-$sessionCreated = [IO.Directory]::GetCreationTimeUtc("$dir\.runtime\session-test")
+$sessionCreated = [DateTime]::UtcNow.AddMinutes(-1)
+[IO.Directory]::SetCreationTimeUtc("$dir\.runtime\session-test",$sessionCreated)
 $null = New-Item -Type Directory -Path "$dir\.runtime\session-test-new" -Force
 [IO.Directory]::SetCreationTimeUtc("$dir\.runtime\session-test-new",$sessionCreated.AddSeconds(2))
 try {
