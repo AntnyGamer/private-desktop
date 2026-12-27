@@ -247,6 +247,7 @@ internal sealed class PrivateDesktopManager : Form
     private string savedSettingsState, savedAdvancedState;
     private bool running, managed, autoStart, valid, busy, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
     private bool updateAvailable, rollbackAvailable, updateCheckRunning, autoUpdateChecked, updateErrorShown, launchingUpdater;
+    private DateTime lastReadyAt = DateTime.MinValue;
     private Process activeUpdaterProc;
     private Dictionary<string, object> settings;
 
@@ -1089,6 +1090,8 @@ internal sealed class PrivateDesktopManager : Form
         mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
         mode.SelectedIndex = 0; Field(profileCard, "Approval mode", mode);
         mode.Margin = new Padding(0, 0, 0, 10);
+        var connectionPage = connection.Parent as ScrollableControl;
+        if (connectionPage != null) connectionPage.Scroll += delegate { if (mode.DroppedDown) mode.DroppedDown = false; };
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
@@ -1675,6 +1678,16 @@ internal sealed class PrivateDesktopManager : Form
         detailedActivity.Checked = !data.ContainsKey("detailedActivity") || Flag(data,"detailedActivity");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
         bool isReady = Flag(data,"ready"), isFailed = Flag(data,"failed");
+        if (isReady) lastReadyAt = DateTime.UtcNow;
+        else if (isFailed || !running) lastReadyAt = DateTime.MinValue;
+        else if (lastReadyAt != DateTime.MinValue && (DateTime.UtcNow - lastReadyAt).TotalSeconds < 8) {
+            isReady = true;
+            data["ready"] = true;
+            data["state"] = "Tunnel ready";
+            data["detail"] = "You can close this window and stay connected.";
+            state.Text = "Tunnel ready";
+            detail.Text = "You can close this window and stay connected.";
+        }
         statusDotColor = isReady ? Success : isFailed ? Danger : running ? Accent : Color.FromArgb(100,116,139);
         statusHaloColor = isReady ? SuccessSoft : isFailed ? DangerSoft : running ? AccentSoft : Color.FromArgb(241,245,249);
         state.ForeColor = isReady ? Success : isFailed ? Danger : running ? Accent : Ink;
