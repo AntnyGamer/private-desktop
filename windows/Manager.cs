@@ -204,7 +204,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 524288, RecursionLimit = 32 };
     private readonly Label state = new Label(), detail = new Label(), version = new Label(), notice = new Label();
-    private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
+    private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
     private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
@@ -220,7 +220,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Dictionary<string, string> deviceStatuses = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly ToolTip tips = new ToolTip();
     private readonly FlowLayoutPanel connectionActionRow;
-    private readonly TextBox pairCode = new TextBox(), sshNameBox = new TextBox(), sshInstallBox = new TextBox(), sharingCodeBox = new TextBox();
+    private readonly TextBox pairCode = new ManagerTextBox(), sshNameBox = new ManagerTextBox(), sshInstallBox = new ManagerTextBox(), sharingCodeBox = new ManagerTextBox();
     private readonly ComboBox sshHostCombo = new ComboBox();
     private readonly TableLayoutPanel sshPanel = Card(Color.FromArgb(248, 250, 252), CardBorder);
     private readonly Label sshHintLabel = new Label(), sharingStateLabel = new Label(), sharingDetailLabel = new Label();
@@ -230,8 +230,8 @@ internal sealed class PrivateDesktopManager : Form
     private int sharingPairedCount;
     private string pendingOfflineHost = "", pendingOfflineName = "", pendingOfflineInstall = "";
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
-    private readonly TextBox workspaceCommands = new TextBox();
-    private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
+    private readonly TextBox workspaceCommands = new ManagerTextBox();
+    private readonly TextBox roots = new ManagerTextBox(), paths = new ManagerTextBox(), hosts = new ManagerTextBox(), blocked = new ManagerTextBox();
     private readonly Label profileState = new Label();
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
@@ -458,12 +458,29 @@ internal sealed class PrivateDesktopManager : Form
     }
     private sealed class ActionRow : FlowLayoutPanel
     {
+        private bool centering;
         public override Size GetPreferredSize(Size proposedSize)
         {
-            // Measure wrapped buttons at the available card width, not the default 200px panel width.
+            // Measure wrapped actions at the available card width, not the default 200px panel width.
             if (Parent != null && Parent.ClientSize.Width > Parent.Padding.Horizontal + Margin.Horizontal)
                 proposedSize.Width = Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal;
             return base.GetPreferredSize(proposedSize);
+        }
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (centering || ClientSize.Width <= Padding.Horizontal) return;
+            centering = true;
+            try {
+                foreach (var line in Controls.Cast<Control>().Where(c => c.Visible).GroupBy(c => c.Top)) {
+                    int left = line.Min(c => c.Left);
+                    int right = line.Max(c => c.Right);
+                    int shift = Padding.Left + (ClientSize.Width - Padding.Horizontal - (right - left)) / 2 - left;
+                    if (shift == 0) continue;
+                    foreach (Control child in line)
+                        child.Left += shift;
+                }
+            } finally { centering = false; }
         }
     }
     private static FlowLayoutPanel Row(params Control[] children)
@@ -756,8 +773,26 @@ internal sealed class PrivateDesktopManager : Form
         int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var label = control as Label;
         if (label != null) label.TextAlign = ContentAlignment.MiddleCenter;
-        control.Anchor = label != null || control is CheckBox ? AnchorStyles.Top : AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        if (control is Button || control is CheckBox) control = Row(control);
+        control.Anchor = label != null ? AnchorStyles.Top : AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         table.Controls.Add(control, 0, i);
+    }
+    private sealed class ManagerTextBox : TextBox
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEWHEEL && (!Multiline || TextLength == 0)) {
+                for (Control parent = Parent; parent != null; parent = parent.Parent) {
+                    var scroll = parent as ScrollableControl;
+                    if (scroll != null && scroll.AutoScroll) {
+                        PrivateDesktopManager.SendMessage(scroll.Handle, m.Msg, m.WParam, m.LParam);
+                        return;
+                    }
+                }
+            }
+            base.WndProc(ref m);
+        }
     }
     private sealed class InputFrame : Panel
     {
