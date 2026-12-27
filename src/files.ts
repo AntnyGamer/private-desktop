@@ -1,4 +1,4 @@
-import { lstat, stat, open, opendir, realpath, mkdir, unlink, link, rmdir, rm, readdir, type FileHandle } from "node:fs/promises";
+import { lstat, stat, statfs, open, opendir, realpath, mkdir, unlink, link, rmdir, rm, readdir, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, extname, basename, posix } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { replaceExact } from "./vendor/desktop-commander/replace.ts";
@@ -129,9 +129,10 @@ async function readGuarded(p:string,path:string,offset:number,length:number,know
     if(start+end<n)end=boundary(end);
     let text=decode(b.subarray(a,end),encoding,start===0);
     const budget=Math.min(90000,length*2);
-    while(JSON.stringify(text).length>budget && end-a>4){
-      // Four bytes always fit the first complete Unicode scalar.
-      end=boundary(a+Math.max(4,Math.floor((end-a)/2)));
+    while(end-a>4){
+      const encoded=JSON.stringify(text).length;
+      if(encoded<=budget)break;
+      end=boundary(a+Math.max(4,Math.floor((end-a)*Math.min(0.95,(budget-2)/encoded))));
       text=decode(b.subarray(a,end),encoding,start===0);
     }
     const atStart = start === 0;
@@ -157,7 +158,9 @@ async function findLastLinesStartBytes(h: FileHandle, size: number, lineCount: n
   let breaks = 0, nextByte = -1;
   while (pos > 0) {
     signal?.throwIfAborted();
-    const take = Math.min(chunk.length, pos);
+    const remaining=lineScanLimit-(size-pos);
+    if(remaining<=0)reject("Reverse line scan exceeded 256 MiB. Use byte pagination.");
+    const take = Math.min(chunk.length, pos, remaining);
     pos -= take;
     await readAt(h, chunk, pos, take);
     for (let i = take - 1; i >= 0; i--) {
@@ -179,7 +182,8 @@ async function findLineStartBytes(h: FileHandle, size: number, targetLine: numbe
   let breaks = 0;
   while (pos < size) {
     signal?.throwIfAborted();
-    const take = Math.min(chunk.length - 1, size - pos);
+    if(pos>=lineScanLimit)reject("Forward line scan exceeded 256 MiB. Use byte pagination.");
+    const take = Math.min(chunk.length - 1, size - pos, lineScanLimit-pos);
     await readAt(h, chunk, pos, Math.min(take + 1, size - pos));
     const part = chunk.subarray(0, Math.min(take + 1, size - pos));
     if (part.subarray(0, take).includes(0)) reject("Binary file. Only UTF-8 and UTF-16 BOM text are supported.");
@@ -197,7 +201,9 @@ async function findLineStartBytes(h: FileHandle, size: number, targetLine: numbe
 // seeking for deep positive offsets when includeSha256 is false.
 async function largeLineRead(p:string,path:string,offset:number,limit:number,budget:number,signal?:AbortSignal,includeSha256=false){
   const original=await checked(p);
-  if(!original.isFile()||original.size>BigInt(lineScanLimit))reject("Line scanning supports regular files up to 256 MiB; use byte pagination for larger files.");
+  if(!original.isFile()||original.size>BigInt(Number.MAX_SAFE_INTEGER))reject("Expected a regular file with safely addressable offsets.");
+  const fastSeek=!includeSha256 && offset>=-2000;
+  if(!fastSeek&&original.size>BigInt(lineScanLimit))reject("Full scan exceeds 256 MiB. Omit include_sha256 and use a line offset of -2000 or greater, or use byte pagination.");
   const h=await open(p,"r");
   try{
     const now=await h.stat({bigint:true});
@@ -207,7 +213,6 @@ async function largeLineRead(p:string,path:string,offset:number,limit:number,bud
     if(bom.length>0)await readAt(h,bom,0,bom.length);
     const encoding=detectBomEncoding(bom);
     if(encoding!=="utf-8")reject("Large UTF-16 file exceeds the in-memory line limit; use byte pagination.");
-    const fastSeek=!includeSha256 && offset>=-2000;
     let totalLines:number|undefined,sha256:string|undefined;
     let start=offset,startByte:number;
     if(fastSeek && offset<0){
@@ -289,11 +294,11 @@ async function readLinesGuarded(p:string,path:string,offset:number,limit:number,
     const {b,n,stamp}=await bytes(p,0,maxEdit,true,stat,signal);
     const encoding=detectBomEncoding(b);
     const text=decode(b,encoding);
-    // Treat CRLF as one separator and also support standalone CR and LF.
+    // A separate indexOf for each separator rescans the rest of LF-only files per line.
+    const separator=/\r\n?|\n/g;
     const lineEnd=(from:number)=>{
-      const lf=text.indexOf("\n",from),cr=text.indexOf("\r",from);
-      const at=lf<0?cr:cr<0?lf:Math.min(lf,cr);
-      return at<0?text.length:at+(text[at]==="\r"&&text[at+1]==="\n"?2:1);
+      separator.lastIndex=from;
+      return separator.test(text)?separator.lastIndex:text.length;
     };
     let totalLines=0;
     for(let i=0;i<text.length;){totalLines++;const after=lineEnd(i);if(after===text.length)break;i=after;}
@@ -564,7 +569,7 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
         firstEdit=blocks[0];
         for(const [i,block] of blocks.entries()){
           if(!block.old_text)reject("Supply the exact text to replace.");
-          const result=replaceExact(next,block.old_text,block.new_text,block.expected,maxEdit);
+          const result=replaceExact(next,block.old_text,block.new_text,block.expected,maxEdit,encoding);
           if(result.next===undefined){
             const clue=result.count===0?nearMatch(next,block.old_text):"";
             reject("Edit "+(i+1)+": found "+result.count+" matches. Check expected count and editing limit; no edits were saved."+clue);
@@ -798,11 +803,11 @@ export async function browse(path:string, query:string|undefined, contents:boole
   }finally{reader.close();}
 }
 // Compact indented directory tree summary; skips excluded folders without statting their contents.
-export async function directoryTree(path:string,maxDepth:number,maxEntries:number,excludeDirectories:string[]|undefined,signal:AbortSignal){
+export async function directoryTree(path:string,maxDepth:number,maxEntries:number,excludeDirectories:string[]|undefined,signal:AbortSignal,offset=0){
   const initial=file(path,true);
   const excluded=new Set((excludeDirectories??["node_modules",".git","dist","build","__pycache__"]).map(v=>v.toLowerCase()));
   const lines:string[]=[workspacePath(initial)];
-  let skipped=0,scanned=0,truncated=false,cost=lines[0]!.length;
+  let skipped=0,scanned=0,seen=0,truncated=false,scanLimit=false,cost=JSON.stringify(lines[0]).length;
   const deadline=Date.now()+18000;
   const reader=directoryReader(signal);
   async function walk(dir:string,prefix:string,depth:number){
@@ -824,7 +829,7 @@ export async function directoryTree(path:string,maxDepth:number,maxEntries:numbe
       };
       for await (const entry of await opendir(dir,{bufferSize:128})){
         signal.throwIfAborted();
-        if(++scanned>50000||Date.now()>deadline){truncated=true;break;}
+        if(++scanned>50000||Date.now()>deadline){scanLimit=true;truncated=true;break;}
         if(entry.isSymbolicLink()){skipped++;continue;}
         if(entry.isDirectory()&&excluded.has(entry.name.toLowerCase()))continue;
         try{
@@ -843,9 +848,12 @@ export async function directoryTree(path:string,maxDepth:number,maxEntries:numbe
       if(lines.length>=maxEntries+1){truncated=true;break;}
       const last=i===entries.length-1;
       const line=prefix+(last?"└─ ":"├─ ")+item.name+(item.isDir?"/":" ("+formatBytesCompact(item.size)+")");
-      if(cost+line.length+1>85000){truncated=true;break;}
-      cost+=line.length+1;
-      lines.push(line);
+      if(seen++>=offset){
+        const size=JSON.stringify(line).length;
+        if(cost+size>85000){truncated=true;break;}
+        cost+=size;
+        lines.push(line);
+      }
       if(item.isDir&&depth+1<maxDepth){
         await walk(item.full,prefix+(last?"   ":"│  "),depth+1);
         if(truncated)break;
@@ -854,6 +862,8 @@ export async function directoryTree(path:string,maxDepth:number,maxEntries:numbe
   }
   try{await walk(initial,"",0);}finally{reader.close();}
   return {path:workspacePath(initial),tree:lines.join("\n"),entries:lines.length-1,scanned,skipped,truncated,
+    offset,next:truncated&&!scanLimit?offset+lines.length-1:null,
+    ...(scanLimit?{note:"Reached the traversal budget. Narrow the root or exclude folders."}:{}),
     excluded:[...excluded]};
 }
 
@@ -915,12 +925,26 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
   },signal);
 }
 export async function copyRegular(path:string,destination:string,signal?:AbortSignal) {
-  const source=file(path),target=file(destination);
+  return copyResolved(file(path),file(destination),destination,signal);
+}
+// Only pass already-authorized paths or internally generated archive staging files.
+export async function copyResolved(source:string,target:string,destination:string,signal?:AbortSignal,
+  options:{maxBytes?:number;expected?:string;digest?:string}={}){
   return guard([dirname(source),dirname(target)],async()=>{
     signal?.throwIfAborted();
-    if(!(await missing(target)))reject("Destination exists.");
+    let targetStamp:string|undefined;
+    if(options.expected){
+      const current=await hashRegular(target,destination,undefined,signal);
+      if(current.sha256!==options.expected)reject("File changed. Read it again.");
+      targetStamp=current.stamp;
+    }else if(!(await missing(target)))reject("Destination exists.");
     const original=await checked(source);
-    if(!original.isFile()||original.size>1024n*1024n*1024n)reject("Copy supports regular files up to 1 GiB.");
+    if(!original.isFile()||original.size>BigInt(Number.MAX_SAFE_INTEGER))reject("Copy requires a regular file with safely addressable offsets.");
+    if(options.maxBytes!==undefined&&original.size>BigInt(options.maxBytes))reject("Archive size exceeds the remaining byte budget.");
+    if(original.size>128n*1024n*1024n){
+      const volume=await statfs(dirname(target),{bigint:true});
+      if(volume.bavail*volume.bsize<original.size)reject("Not enough free space for the copy.");
+    }
     const input=await open(source,"r");
     const temp=join(dirname(target),".private-pc-"+randomUUID());
     let output:FileHandle|undefined,created=false;
@@ -928,7 +952,7 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
       const now=await input.stat({bigint:true});
       if(stampOf(now)!==stampOf(original)||(!isUnrestricted() && now.nlink!==1n))reject("File changed or linked.");
       output=await open(temp,"wx");created=true;
-      const buffer=Buffer.alloc(1024*1024),hash=createHash("sha256"),size=Number(now.size);
+      const size=Number(now.size),buffer=Buffer.alloc(Math.min(size,1024*1024)),hash=createHash("sha256");
       for(let pos=0;pos<size;){
         signal?.throwIfAborted();
         const length=Math.min(buffer.length,size-pos);
@@ -946,8 +970,14 @@ export async function copyRegular(path:string,destination:string,signal?:AbortSi
       const after=await input.stat({bigint:true});
       if(stampOf(after)!==stampOf(now)||(!isUnrestricted() && after.nlink!==1n))reject("Source changed during copy.");
       signal?.throwIfAborted();
-      await link(temp,target);
-      return {path:destination,bytes:size,sha256:hash.digest("hex")};
+      const sha256=hash.digest("hex");
+      if(options.digest&&sha256!==options.digest)reject("Staged archive data changed.");
+      if(targetStamp){
+        if(stampOf(await checked(target))!==targetStamp)reject("File changed during edit.");
+        signal?.throwIfAborted();
+        await renameWithRetry(temp,target);
+      }else await link(temp,target);
+      return {path:destination,bytes:size,sha256};
     }finally{
       await output?.close().catch(()=>{});
       try{await input.close();}finally{if(created)await unlink(temp).catch(()=>{});}
@@ -1158,7 +1188,7 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
   const scanCap=jsOnlyRegex?Math.min(500,maxFiles*10):maxFiles;
   const complete=await scanMatches(opts.path,jsOnlyRegex?".":opts.query,!jsOnlyRegex,signal,stats,{
     extensions:opts.extensions,globs:opts.globs,excludeGlobs:opts.exclude_globs,excludeDirectories:opts.exclude_directories,
-    caseSensitive,regex:useRegex,includeHidden:opts.include_hidden,maxFileMiB:opts.max_file_mib??2,resultLimit:3000
+    caseSensitive,regex:useRegex,includeHidden:opts.include_hidden,maxFileMiB:opts.max_file_mib??2
   },row=>{
     const hitPath=(row as {path?:string}).path;
     if(typeof hitPath!=="string")return true;
@@ -1356,7 +1386,8 @@ export async function transferBatch(items:Transfer[],move:boolean,signal:AbortSi
   }finally{mover?.close();}
 }
 export type SkipReasons={symlink:number;permissions:number;binary:number;invalidUtf8:number;oversize:number;officeError:number;other:number};
-export type ScanStats={scanned:number;skipped:number;oversize:number;skipReasons?:SkipReasons;regexTruncated?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
+export const maxSearchLimit=10000, defaultSearchMiB=32, bufferedSearchMiB=64, literalSearchMiB=256;
+export type ScanStats={scanned:number;skipped:number;oversize:number;skipReasons?:SkipReasons;regexTruncated?:number;officeTruncated?:number;streamSkipped?:number;encrypted?:number;nativeRuns?:number;nativeBatches?:number;filesRead?:number;bytesRead?:number;directories?:number};
 const knownBinaryExtensions=new Set([
   ".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".tif",".tiff",".avif",".heic",".heif",
   ".mp4",".mkv",".avi",".mov",".wmv",".flv",".webm",".m4v",".mp3",".wav",".flac",".ogg",".aac",".m4a",".wma",
@@ -1418,11 +1449,12 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   stats:ScanStats, filters:{extensions?:string[];excludeDirectories?:string[];caseSensitive?:boolean;alternatives?:string[];regex?:boolean;globs?:string[];excludeGlobs?:string[];nameOnly?:boolean;depth?:number;contextLines?:number;maxFileMiB?:number;resultLimit?:number;includeHidden?:boolean;earlyTermination?:boolean;includeOffice?:boolean;officeSearch?:(name:string,data:Buffer,ext:string,signal:AbortSignal)=>Promise<object[]>}, onMatch:(row:object)=>boolean) {
   const initial=file(path,true),dirs=[initial];
   const needles=[query,...(filters.alternatives??[])];
-  const maxMatches=Math.min(3001,(filters.resultLimit??3000)+1);
+  const maxMatches=(filters.resultLimit??maxSearchLimit)+1;
   const explicitTarget=Boolean(filters.extensions?.length||filters.globs?.length);
   const wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>searchableDocExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
-  const officeCap=Math.min((filters.maxFileMiB??16)*1024*1024,policy.editMiB*1024*1024);
-  const docCap=(ext:string)=>ext===".pdf"?Math.min((filters.maxFileMiB??16)*1024*1024,Math.max(policy.editMiB,32)*1024*1024):officeCap;
+  const requestedMiB=filters.maxFileMiB??defaultSearchMiB;
+  const officeCap=Math.min(requestedMiB,policy.editMiB)*1024*1024;
+  const docCap=(ext:string)=>ext===".pdf"?Math.min(requestedMiB,Math.max(policy.editMiB,32))*1024*1024:officeCap;
   const exactTargets=!contents&&filters.earlyTermination?new Set(needles.map(n=>filters.caseSensitive?n:n.toLowerCase())):undefined;
   // File-wide anchors cannot safely be evaluated on a joined input stream.
   const isolated=needles.some(n=>/\\[Az]/.test(n));
@@ -1434,7 +1466,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     await verifyRipgrep();
     await native(Buffer.alloc(0));
   }
-  const fileCap=(filters.maxFileMiB??16)*1024*1024;
+  const fileCap=Math.min(requestedMiB,filters.regex?bufferedSearchMiB:literalSearchMiB)*1024*1024;
   const context=filters.contextLines??0;
   const glob=(p:string,patterns?:string[])=>{
     if(!patterns?.length)return false;
@@ -1589,6 +1621,69 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     }
     return true;
   }
+  // Large literal searches retain only a partial line, nearby context and bounded matches.
+  // Don't publish anything until strict decoding and the final file identity check succeed.
+  async function streamLiteral(p:string,name:string,st:Awaited<ReturnType<typeof checked>>){
+    const h=await open(p,"r");
+    const rows:string[]=[];
+    try{
+      const original=await h.stat({bigint:true});
+      if(stampOf(original)!==stampOf(st)||(!isUnrestricted()&&original.nlink!==1n))reject("File changed or linked.");
+      const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+      const chunk=Buffer.alloc(256*1024);
+      let partial="",lineNumber=0,cost=0;
+      const before:string[]=[];
+      const pending:{line:number;column:number;text:string;snippetStartColumn:number;before:string[];after:string[]}[]=[];
+      const store=()=>{
+        const hit=pending.shift()!;
+        const encoded=JSON.stringify({path:name,...hit,...(!context?{before:undefined,after:undefined}:{})});
+        cost+=Buffer.byteLength(encoded)+1;
+        rows.push(encoded);
+      };
+      const consume=(line:string)=>{
+        lineNumber++;
+        if(rows.length>=maxMatches||cost>8*1024*1024)return;
+        if(line.endsWith("\r"))line=line.slice(0,-1);
+        if(line.length>2*1024*1024)reject("Large search line exceeds streaming budget.");
+        const excerpt=line.slice(0,350);
+        for(const hit of pending)hit.after.push(excerpt);
+        if(pending.length&&pending[0]!.after.length===context)store();
+        const at=matchAt(line);
+        if(at>=0){
+          const start=Math.max(0,at-100);
+          pending.push({line:lineNumber,column:at+1,text:line.slice(start,start+350),snippetStartColumn:start+1,before:[...before],after:[]});
+          if(!context)store();
+        }
+        if(context){before.push(excerpt);if(before.length>context)before.shift();}
+      };
+      const n=Number(st.size);
+      for(let pos=0;pos<n;){
+        signal.throwIfAborted();
+        const size=Math.min(chunk.length,n-pos);
+        await readAt(h,chunk,pos,size);
+        const part=chunk.subarray(0,size);
+        if(part.includes(0))reject("Binary file. Streaming search requires UTF-8.");
+        pos+=size;
+        let block:string;
+        try{block=partial+decoder.decode(part,{stream:pos<n});}catch{reject("Invalid UTF-8 text.");}
+        let start=0;
+        for(let end=block.indexOf("\n");end!==-1;end=block.indexOf("\n",start)){
+          consume(block.slice(start,end));
+          start=end+1;
+        }
+        partial=block.slice(start);
+        if(partial.length>2*1024*1024)reject("Large search line exceeds streaming budget.");
+      }
+      if(partial)consume(partial);
+      while(pending.length)store();
+      const end=await h.stat({bigint:true});
+      if(stampOf(end)!==stampOf(st)||(!isUnrestricted()&&end.nlink!==1n))reject("File changed during search.");
+      stats.filesRead=(stats.filesRead??0)+1;
+      stats.bytesRead=(stats.bytesRead??0)+n;
+    }finally{await h.close();}
+    for(const row of rows)if(!onMatch(JSON.parse(row)))return false;
+    return true;
+  }
   const batch:SearchFile[]=[];
   let batchBytes=0;
   const maxBatch=4*1024*1024;
@@ -1711,6 +1806,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
                 group.push(next);total+=size;i++;
               }while(i<ready.length);
               type LoadedSearchFile =
+                | { stream:typeof ready[number]; skipped?:undefined }
                 | { skipped: "binary"; name?: undefined; b?: undefined; text?: undefined; officeExt?: undefined }
                 | { name: string; b: Buffer; officeExt: string; skipped?: undefined; text?: undefined }
                 | { name: string; b: Buffer; text: string; skipped?: undefined; officeExt?: undefined };
@@ -1720,6 +1816,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
                   const {b}=await bytes(item.p,0,docCap(ext),true,st,signal,false);
                   return {name:item.name,b,officeExt:ext};
                 }
+                if(!filters.regex&&st.size>BigInt(bufferedSearchMiB*1024*1024))return {stream:{item,st}};
                 let b:Buffer;
                 try{({b}=await bytes(item.p,0,fileCap,true,st,signal,true));}
                 catch(e){if(e instanceof Refusal&&e.message.startsWith("Binary file."))return {skipped:"binary"};throw e;}
@@ -1732,6 +1829,12 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
             const value=res.value;
             if(!value)continue;
+            if("stream" in value){
+              const {item,st}=value.stream;
+              try{if(!await streamLiteral(item.p,item.name,st))return false;}
+              catch(e){signal.throwIfAborted();stats.streamSkipped=(stats.streamSkipped??0)+1;noteSkip(stats,classifySkip(e));}
+              continue;
+            }
             if(value.skipped){noteSkip(stats,value.skipped);continue;}
             stats.filesRead=(stats.filesRead??0)+1;
             stats.bytesRead=(stats.bytesRead??0)+value.b.length;

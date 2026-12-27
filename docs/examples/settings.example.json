@@ -10,7 +10,7 @@
   "sshHosts": [],
   "terminalPath": [],
   "sessionMinutes": 240,
-  "maxSessions": 16,
+  "maxSessions": 24,
   "outputKiB": 16384,
   "editMiB": 32,
   "reviewOutput": true,

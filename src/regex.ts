@@ -18,7 +18,7 @@ export async function verifyRipgrep(){
 }
 // The engine never receives filesystem paths, command fragments or a user-controlled
 // flag. It searches only bytes already read by the guarded filesystem layer.
-export async function regexMatches(data:Buffer,patterns:string[],caseSensitive:boolean,signal:AbortSignal,maxMatches=3001){
+export async function regexMatches(data:Buffer,patterns:string[],caseSensitive:boolean,signal:AbortSignal,maxMatches:number){
   signal.throwIfAborted();
   const args=["--no-config","--engine","default","--json","--text","--color","never","--max-count",String(maxMatches),"--regex-size-limit","2M","--dfa-size-limit","8M",caseSensitive?"--case-sensitive":"--ignore-case"];
   for(const pattern of patterns)args.push("--regexp="+pattern);

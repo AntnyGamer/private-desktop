@@ -31,7 +31,8 @@ def run(req):
     import time
     path = req.get("path", "")
     action = req.get("action", "tables")
-    limit = max(1, min(500, int(req.get("limit", 100))))
+    limit = max(1, min(500, int(req.get("limit", 100 if action == "query" else 200))))
+    offset = max(0, int(req.get("offset", 0)))
     if not path or not os.path.isfile(path):
         raise ValueError("Database file not found.")
     norm = os.path.abspath(path).replace("\\", "/")
@@ -43,28 +44,38 @@ def run(req):
         conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         conn.set_authorizer(authorize)
         cur = conn.cursor()
-        if action == "tables":
-            include_internal = bool(req.get("include_internal", False))
-            sql = "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view')"
-            if not include_internal:
-                sql += " AND name NOT LIKE 'sqlite_%'"
-            sql += " ORDER BY type, name LIMIT 200"
-            rows = cur.execute(sql).fetchall()
-            items = [{"name": r[0], "type": r[1], "sql": (r[2] or "")[:2000]} for r in rows]
-            return {"action": "tables", "count": len(items), "tables": items}
-        if action == "schema":
-            table = req.get("table")
+        if action in ("tables", "schema"):
+            table = req.get("table") if action == "schema" else None
+            sql = "SELECT name, type, sql FROM sqlite_master WHERE "
+            params = []
             if table:
-                rows = cur.execute(
-                    "SELECT name, type, sql FROM sqlite_master WHERE name = ? AND type IN ('table', 'view', 'index', 'trigger')",
-                    (str(table),),
-                ).fetchall()
+                sql += "name = ? AND type IN ('table', 'view', 'index', 'trigger')"
+                params.append(str(table))
             else:
-                rows = cur.execute(
-                    "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 200"
-                ).fetchall()
-            return {"action": "schema", "items": [{"name": r[0], "type": r[1], "sql": (r[2] or "")[:4000]} for r in rows]}
+                sql += "type IN ('table', 'view')"
+                if action == "schema" or not req.get("include_internal"):
+                    sql += " AND name NOT LIKE 'sqlite_%'"
+            sql += " ORDER BY type, name LIMIT ? OFFSET ?" if action == "tables" else " ORDER BY name, type LIMIT ? OFFSET ?"
+            items, used, more = [], 0, False
+            for name, kind, definition in cur.execute(sql, (*params, limit + 1, offset)):
+                full = definition or ""
+                item = {"name": name, "type": kind, "sql": full[:2000 if action == "tables" else 4000]}
+                if len(full) > len(item["sql"]):
+                    item["sqlTruncated"] = True
+                cost = len(json.dumps(item)) + 2
+                if len(items) >= limit or used + cost > MAX_RESULT_BYTES:
+                    if not items:
+                        raise ValueError("Schema entry exceeds response budget.")
+                    more = True
+                    break
+                used += cost
+                items.append(item)
+            return {"action": action, "count": len(items), "offset": offset,
+                    "next": offset + len(items) if more else None, "truncated": more,
+                    ("tables" if action == "tables" else "items"): items}
         if action == "query":
+            if offset:
+                raise ValueError("Use ORDER BY, LIMIT and OFFSET within the query.")
             query = str(req.get("query", "")).strip()
             if not query:
                 raise ValueError("Supply a read-only SQL query.")
@@ -74,11 +85,13 @@ def run(req):
                 raise ValueError("Only read-only SELECT, WITH, or EXPLAIN queries are permitted.")
             cur.execute(query)
             columns = [d[0] for d in (cur.description or [])]
-            fetched = cur.fetchmany(limit + 1)
-            truncated = len(fetched) > limit
+            truncated = False
             rows = []
             used = len(json.dumps(columns))
-            for raw_row in fetched[:limit]:
+            for raw_row in cur:
+                if len(rows) >= limit:
+                    truncated = True
+                    break
                 row = [format_cell(v) for v in raw_row]
                 cost = len(json.dumps(row)) + 2
                 if used + cost > MAX_RESULT_BYTES:

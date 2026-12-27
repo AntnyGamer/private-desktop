@@ -1,7 +1,7 @@
-"""Bounded document conversion worker. Inputs and outputs use stdin/stdout only."""
+"""Bounded format worker. Archives use numbered files in a host-created staging directory."""
 import base64, io, json, re, sys, zipfile
 from xml.sax.saxutils import escape
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 def checked_zip(data, max_entries=2000, max_expanded=128 * 1024 * 1024):
     z = zipfile.ZipFile(io.BytesIO(data))
@@ -13,28 +13,6 @@ def checked_zip(data, max_entries=2000, max_expanded=128 * 1024 * 1024):
     if len(set(x.filename for x in entries)) != len(entries):
         raise ValueError("Duplicate archive entries")
     return z
-
-def checked_tar(data, mode="r:*", max_entries=2000, max_expanded=128 * 1024 * 1024):
-    import tarfile
-    tf = tarfile.open(fileobj=io.BytesIO(data), mode=mode)
-    entries = tf.getmembers()
-    if len(entries) > max_entries or sum(max(0, x.size) for x in entries) > max_expanded:
-        tf.close()
-        raise ValueError("Expanded archive exceeds limits")
-    seen = set()
-    for info in entries:
-        if info.issym() or info.islnk() or info.isdev() or info.isfifo():
-            tf.close()
-            raise ValueError("Archive contains unsupported link or device entry")
-        name = PurePosixPath(info.name.replace("\\", "/")).as_posix()
-        if name.startswith("/") or ".." in PurePosixPath(name).parts:
-            tf.close()
-            raise ValueError("Invalid archive")
-        if name != "." and name in seen:
-            tf.close()
-            raise ValueError("Invalid archive")
-        seen.add(name)
-    return tf
 
 def parse_sheet_and_range(raw_sheet, raw_range, sheet_names):
     """Parse Sheet1!A1:C10, 'My Sheet'!A1, reversed corners, lowercase cols, and 0-based numeric sheet index."""
@@ -58,12 +36,12 @@ def parse_sheet_and_range(raw_sheet, raw_range, sheet_names):
             sheet_ref = sheet_names[idx_num]
     return sheet_ref, cell_range
 
-def spreadsheet_range(value, max_col, max_row, default_end=None):
+def spreadsheet_range(value, max_col, max_row, default_end=None, page=None):
     from openpyxl.utils.cell import column_index_from_string
     if not value:
-        if default_end:
-            return 1, 1, default_end[0], default_end[1]
-        raise ValueError("Invalid cell range.")
+        if not default_end:
+            raise ValueError("Invalid cell range.")
+        value = "A1"
     m = re.fullmatch(r"\s*\$?([A-Za-z]+)\$?(\d+)(?::\$?([A-Za-z]+)\$?(\d+))?\s*", str(value))
     if not m:
         raise ValueError("Invalid cell range. Use forms like A1, A1:C10, or Sheet1!A1:C10.")
@@ -77,7 +55,11 @@ def spreadsheet_range(value, max_col, max_row, default_end=None):
         right, bottom = max(c1, default_end[0]), max(r1, default_end[1])
     else:
         left, right, top, bottom = c1, c1, r1, r1
-    if not (1 <= left <= right <= max_col and 1 <= top <= bottom <= max_row) or (right - left + 1) * (bottom - top + 1) > 10000:
+    if not (1 <= left <= right <= max_col and 1 <= top <= bottom <= max_row):
+        raise ValueError("Range exceeds sheet bounds.")
+    if page is not None:
+        left, top, right, bottom = slice_spreadsheet_rows(left, top, right, bottom, page.get("row_offset"), page.get("row_limit"))
+    if (right - left + 1) * (bottom - top + 1) > 10000:
         raise ValueError("Invalid cell range or range exceeds sheet or 10,000-cell limits.")
     return left, top, right, bottom
 
@@ -92,23 +74,7 @@ def compile_search_queries(a):
     queries = [q for q in a.get("queries", []) if q]
     flags = 0 if a.get("case_sensitive") else re.IGNORECASE
     use_regex = bool(a.get("regex"))
-    return [re.compile(q if use_regex else re.escape(q), flags) for q in queries], min(200, int(a.get("max_results", 50)))
-
-def iter_archive_entries(items):
-    if not 1 <= len(items) <= 1000:
-        raise ValueError("Archive creation supports 1 to 1000 entries.")
-    total = 0
-    seen = set()
-    for item in items:
-        name = item.get("arcname", "")
-        if not name or "\\" in name or PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts or name in seen:
-            raise ValueError("Invalid or duplicate archive entry name.")
-        seen.add(name)
-        blob = base64.b64decode(item["data"], validate=True)
-        total += len(blob)
-        if total > 128 * 1024 * 1024:
-            raise ValueError("Archive content exceeds size limit.")
-        yield name, blob
+    return [re.compile(q if use_regex else re.escape(q), flags) for q in queries], max(1, min(10001, int(a.get("max_results", 50))))
 
 def pretty_print_xml(xml_text):
     parts = re.split(r"(?<=>)(?=<)", xml_text)
@@ -133,7 +99,7 @@ def compact_xml(pretty_xml):
     # Remove only indentation newlines inserted between XML tags; keep text nodes intact.
     return re.sub(r">\n *(?=<)", ">", pretty_xml)
 
-def docx_outline_text(z):
+def docx_outline_text(z, start=0):
     import xml.etree.ElementTree as ET
     if "word/document.xml" not in z.namelist():
         raise ValueError("Invalid DOCX: missing word/document.xml")
@@ -183,8 +149,9 @@ def docx_outline_text(z):
         "imageCount": img_count,
         "wordCount": word_count,
         "headersFooters": hf,
-        "outline": "\n".join(lines[:300]),
-        "truncated": len(lines) > 300,
+        "outline": "\n".join(lines[start:start + 300]),
+        "offset": start, "next": start + 300 if len(lines) > start + 300 else None,
+        "truncated": len(lines) > start + 300,
     }
 
 def preview(image, preview_format="jpeg", max_dimension=1200, **extra):
@@ -393,6 +360,138 @@ def edit_pdf(src, out, operations, page_size, options=None):
         raise ValueError("A PDF must have at least one page")
     writer.write(out)
 
+def archive_request(a):
+    # No caller-supplied filesystem path reaches an archive parser. Member names
+    # are metadata only. The host verifies all destinations before publication.
+    import gzip, hashlib, shutil, tarfile
+    if not re.fullmatch(r"archive-stage-[0-9a-f-]{36}", a["stage"]):
+        raise ValueError("Invalid archive staging directory.")
+    stage = Path(".runtime") / a["stage"]
+    bundle = stage / "bundle"
+    cap, max_files = a["maxBytes"], a["maxFiles"]
+    if not 1 <= cap <= 1024**3 or not 1 <= max_files <= 10000:
+        raise ValueError("Invalid archive bounds.")
+    is_zip = a["format"] == "zip"
+    compression = "gz" if a["format"] == "targz" else ""
+    seen = set()
+    total = metadata = 0
+
+    def validate(name, size):
+        nonlocal total, metadata
+        total += size
+        metadata += len(name.encode("utf-8"))
+        if size < 0 or total > cap or metadata > 4 * 1024**2:
+            raise ValueError("Archive content or metadata exceeds limits.")
+        path = PurePosixPath(name)
+        key = name if is_zip else path.as_posix()
+        if not name or "\x00" in name or "\\" in name or path.is_absolute() or ".." in path.parts or key in seen:
+            raise ValueError("Invalid or duplicate archive entry.")
+        if is_zip or key != ".":
+            seen.add(key)
+
+    def verify(src, expected):
+        if hashlib.file_digest(src, "sha256").hexdigest() != expected:
+            raise ValueError("Staged archive data changed.")
+        src.seek(0)
+
+    class ArchiveReader(io.BufferedReader):
+        # Bound parser allocations before zipfile reads the central directory or
+        # tarfile requests a long-name/PAX record, including after decompression.
+        def read(self, size=-1):
+            limit = 8 * 1024**2
+            if size > limit:
+                raise ValueError("Archive metadata exceeds the parser budget.")
+            block = super().read(limit + 1 if size < 0 else size)
+            if len(block) > limit:
+                raise ValueError("Archive metadata exceeds the parser budget.")
+            return block
+
+    if a["op"] == "create":
+        if not 1 <= len(a["entries"]) <= max_files:
+            raise ValueError("Invalid archive file count.")
+        with bundle.open("xb") as output:
+            with (zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) if is_zip else
+                  tarfile.open(fileobj=output, mode="w:" + compression)) as archive:
+                for i, item in enumerate(a["entries"]):
+                    name = item["arcname"]
+                    validate(name, item["bytes"])
+                    with (stage / str(i)).open("rb") as src:
+                        verify(src, item["sha256"])
+                        if is_zip:
+                            with archive.open(name, "w") as dest:
+                                left = item["bytes"]
+                                while left:
+                                    block = src.read(min(left, 1024**2))
+                                    if not block:
+                                        raise ValueError("Truncated archive input.")
+                                    dest.write(block)
+                                    left -= len(block)
+                        else:
+                            info = tarfile.TarInfo(name=name)
+                            info.size = item["bytes"]
+                            archive.addfile(info, src)
+                    if output.tell() > cap:
+                        raise ValueError("Archive output exceeds limit.")
+            if output.tell() > cap:
+                raise ValueError("Archive output exceeds limit.")
+        with bundle.open("rb") as src:
+            return {"sha256": hashlib.file_digest(src, "sha256").hexdigest()}
+
+    start, count = a.get("offset", 0), a.get("limit", 100)
+    files, page = [], []
+    entries = page_size = 0
+    extracting = a["op"] == "extract"
+    available = shutil.disk_usage(stage).free if extracting else 0
+    with bundle.open("rb", buffering=0) as raw:
+        verify(raw, a["sha256"])
+        with ArchiveReader(gzip.GzipFile(fileobj=raw) if compression else raw) as src, \
+                (zipfile.ZipFile(src) if is_zip else tarfile.open(fileobj=src, mode="r:")) as archive:
+            for info in (archive.infolist() if is_zip else archive):
+                entries += 1
+                if entries > max(2000, max_files):
+                    raise ValueError("Too many archive entries.")
+                if is_zip:
+                    name, size, folder = info.orig_filename, info.file_size, info.is_dir()
+                    if info.flag_bits & 1 or (extracting and (info.external_attr >> 16) & 0o170000 == 0o120000):
+                        raise ValueError("Encrypted or linked archive entry refused.")
+                else:
+                    name, size, folder = info.name.replace("\\", "/"), info.size, info.isdir()
+                    if not (folder or info.isfile()) or info.issym() or info.islnk() or info.isdev() or info.isfifo():
+                        raise ValueError("Unsupported archive entry.")
+                validate(name, size)
+                if not extracting:
+                    if entries == start + len(page) + 1 and len(page) < count:
+                        row = {"name": name, "bytes": size, "directory": folder,
+                               "compressedBytes": info.compress_size if is_zip else None, "encrypted": False}
+                        page_size += len(json.dumps(row)) + 1
+                        if page_size <= 90000:
+                            page.append(row)
+                        elif not page:
+                            raise ValueError("Archive entry exceeds page budget.")
+                    continue
+                if folder:
+                    continue
+                if total > available:
+                    raise ValueError("Not enough temporary disk space for archive extraction.")
+                if len(files) >= max_files:
+                    raise ValueError("Too many files to extract.")
+                digest, written = hashlib.sha256(), 0
+                with (archive.open(info) if is_zip else archive.extractfile(info)) as member:
+                    with (stage / str(len(files))).open("xb") as dest:
+                        while block := member.read(1024**2):
+                            written += len(block)
+                            if written > size:
+                                raise ValueError("Expanded archive exceeds declared size.")
+                            digest.update(block)
+                            dest.write(block)
+                if written != size:
+                    raise ValueError("Truncated archive member.")
+                files.append({"name": name, "sha256": digest.hexdigest()})
+    if extracting:
+        return {"files": files}
+    return {"totalEntries": entries, "totalBytes": total, "offset": start, "entries": page,
+            "next": start + len(page) if start + len(page) < entries else None}
+
 def run(a):
     op, fmt = a["op"], a["format"]
     data = base64.b64decode(a.get("data", ""), validate=True)
@@ -424,8 +523,8 @@ def run(a):
                 for line_idx, line in enumerate(text.splitlines(), 1):
                     if line and any(rx.search(line) for rx in compiled):
                         hits.append({"page": i + 1, "line": line_idx, "text": line[:350]})
-                        if len(hits) >= max_results:
-                            return {"matches": hits, "truncated": True}
+                        if len(hits) > max_results:
+                            return {"matches": hits[:max_results], "truncated": True}
             return {"matches": hits, "truncated": False}
         if op == "render":
             import pypdfium2 as pdfium
@@ -478,7 +577,7 @@ def run(a):
                 return {k: ol[k] for k in ("paragraphCount", "tableCount", "imageCount", "wordCount")}
         if op == "outline":
             with checked_zip(data) as z:
-                return docx_outline_text(z)
+                return docx_outline_text(z, start)
         if op == "search":
             import xml.etree.ElementTree as ET
             compiled, max_results = compile_search_queries(a)
@@ -494,8 +593,8 @@ def run(a):
                             continue
                         if any(rx.search(txt) for rx in compiled):
                             hits.append({"part": part, "line": idx + 1, "text": txt[:350]})
-                            if len(hits) >= max_results:
-                                return {"matches": hits, "truncated": True}
+                            if len(hits) > max_results:
+                                return {"matches": hits[:max_results], "truncated": True}
             return {"matches": hits, "truncated": False}
         if op == "read":
             doc = Document(src)
@@ -637,16 +736,15 @@ def run(a):
                                 s=str(v)
                                 if any(rx.search(s) for rx in compiled):
                                     hits.append({"sheet":name,"cell":f"{get_column_letter(x+1)}{y+1}","line":y+1,"text":s[:350]})
-                                    if len(hits)>=max_results:
-                                        return {"matches":hits,"truncated":True}
+                                    if len(hits) > max_results:
+                                        return {"matches": hits[:max_results], "truncated": True}
                     return {"matches":hits,"truncated":False}
                 sheet_ref, cell_range = parse_sheet_and_range(a.get("sheet"), a.get("range"), names)
                 if sheet_ref and sheet_ref not in names:
                     raise ValueError(f"Sheet not found. Available sheets: {', '.join(names[:20])}.")
                 sheet=book.sheet_by_name(sheet_ref) if sheet_ref else book.sheet_by_index(0)
                 default_end=(max(1,sheet.ncols), max(1,sheet.nrows))
-                left, top, right, bottom=spreadsheet_range(cell_range or "A1",256,65536,default_end if not cell_range or ":" not in str(cell_range) else None)
-                left, top, right, bottom=slice_spreadsheet_rows(left, top, right, bottom, a.get("row_offset"), a.get("row_limit"))
+                left, top, right, bottom=spreadsheet_range(cell_range or "A1",256,65536,default_end if not cell_range or ":" not in str(cell_range) else None, page=a)
                 def cell_value(y, x):
                     if y>=sheet.nrows or x>=sheet.ncols: return None
                     kind=sheet.cell_type(y,x)
@@ -699,12 +797,14 @@ def run(a):
                                 s = str(val)
                                 if any(rx.search(s) for rx in compiled):
                                     hits.append({"sheet":ws.title,"cell":f"{get_column_letter(x)}{y}","line":y,"text":s[:350]})
-                                    if len(hits)>=max_results:
-                                        return {"matches":hits,"truncated":True}
+                                    if len(hits) > max_results:
+                                        return {"matches": hits[:max_results], "truncated": True}
                     return {"matches":hits,"truncated":False}
                 sheet_ref, cell_range = parse_sheet_and_range(a.get("sheet"), a.get("range"), book.sheetnames)
                 if op == "edit" and sheet_ref and sheet_ref not in book.sheetnames:
-                    sheet = book.create_sheet(title=str(sheet_ref)[:31])
+                    if len(str(sheet_ref)) > 31 or str(sheet_ref).casefold() in {s.casefold() for s in book.sheetnames}:
+                        raise ValueError("New sheet name exceeds 31 characters or conflicts with an existing sheet.")
+                    sheet = book.create_sheet(title=str(sheet_ref))
                 elif sheet_ref and sheet_ref not in book.sheetnames:
                     raise ValueError(f"Sheet not found. Available sheets: {', '.join(book.sheetnames[:20])}.")
                 else:
@@ -712,8 +812,7 @@ def run(a):
                 if op == "read":
                     max_r = sheet.max_row or 1
                     max_c = sheet.max_column or 1
-                    left, top, right, bottom = spreadsheet_range(cell_range or "A1", 16384, 1048576, (max_c, max_r) if not cell_range or ":" not in str(cell_range) else None)
-                    left, top, right, bottom = slice_spreadsheet_rows(left, top, right, bottom, a.get("row_offset"), a.get("row_limit"))
+                    left, top, right, bottom = spreadsheet_range(cell_range or "A1", 16384, 1048576, (max_c, max_r) if not cell_range or ":" not in str(cell_range) else None, page=a)
                     def fmt_val(v):
                         if v is None or isinstance(v, (str, int, float, bool)):
                             return v
@@ -743,93 +842,7 @@ def run(a):
             finally:
                 book.close()
     elif fmt in ("zip", "tar", "targz"):
-        if fmt == "zip":
-            if op == "list":
-                with checked_zip(data) as z:
-                    entries = z.infolist()
-                    page = []
-                    for info in entries[start:start + count]:
-                        page.append({
-                            "name": info.filename,
-                            "bytes": info.file_size,
-                            "compressedBytes": info.compress_size,
-                            "directory": info.is_dir(),
-                            "encrypted": bool(info.flag_bits & 1)
-                        })
-                    return {
-                        "totalEntries": len(entries),
-                        "totalBytes": sum(x.file_size for x in entries),
-                        "offset": start,
-                        "entries": page,
-                        "next": start + len(page) if start + len(page) < len(entries) else None
-                    }
-            if op == "create":
-                with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                    for name, blob in iter_archive_entries(a.get("entries") or []):
-                        z.writestr(name, blob)
-            if op == "extract":
-                with checked_zip(data) as z:
-                    files = []
-                    total = 0
-                    for info in z.infolist():
-                        if info.is_dir():
-                            continue
-                        mode = (info.external_attr >> 16) & 0o170000
-                        if mode == 0o120000:
-                            raise ValueError("Symbolic link entries are refused.")
-                        if len(files) >= 1000:
-                            raise ValueError("Archive has more than 1000 files.")
-                        blob = z.read(info)
-                        total += len(blob)
-                        if total > 128 * 1024 * 1024:
-                            raise ValueError("Expanded archive exceeds extraction limit.")
-                        files.append({"name": info.filename, "data": base64.b64encode(blob).decode("ascii")})
-                    return {"files": files}
-        else:
-            import tarfile
-            read_mode = "r:gz" if fmt == "targz" else "r:"
-            write_mode = "w:gz" if fmt == "targz" else "w:"
-            if op == "list":
-                with checked_tar(data, read_mode) as tf:
-                    entries = tf.getmembers()
-                    page = [{
-                        "name": info.name.replace("\\", "/"),
-                        "bytes": max(0, info.size),
-                        "compressedBytes": None,
-                        "directory": info.isdir(),
-                        "encrypted": False,
-                    } for info in entries[start:start + count]]
-                    return {
-                        "totalEntries": len(entries),
-                        "totalBytes": sum(max(0, x.size) for x in entries),
-                        "offset": start,
-                        "entries": page,
-                        "next": start + len(page) if start + len(page) < len(entries) else None,
-                    }
-            if op == "create":
-                with tarfile.open(fileobj=out, mode=write_mode) as tf:
-                    for name, blob in iter_archive_entries(a.get("entries") or []):
-                        ti = tarfile.TarInfo(name=name)
-                        ti.size = len(blob)
-                        tf.addfile(ti, io.BytesIO(blob))
-            if op == "extract":
-                with checked_tar(data, read_mode) as tf:
-                    files = []
-                    total = 0
-                    for info in tf.getmembers():
-                        if info.isdir():
-                            continue
-                        if not info.isfile():
-                            raise ValueError("Archive contains unsupported entry.")
-                        if len(files) >= 1000:
-                            raise ValueError("Archive has more than 1000 files.")
-                        stream = tf.extractfile(info)
-                        blob = stream.read() if stream else b""
-                        total += len(blob)
-                        if total > 128 * 1024 * 1024:
-                            raise ValueError("Expanded archive exceeds extraction limit.")
-                        files.append({"name": info.name.replace("\\", "/"), "data": base64.b64encode(blob).decode("ascii")})
-                    return {"files": files}
+        return archive_request(a)
     elif fmt == "image" and op in ("read", "preview"):
         from PIL import Image, ImageOps
         Image.MAX_IMAGE_PIXELS = 30_000_000

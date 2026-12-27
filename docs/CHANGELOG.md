@@ -1,5 +1,15 @@
 # Changelog
 
+## Version 1.4.0
+
+- Added `file_job` and `list_active(kind="jobs")` to inspect and cancel background copies and archive operations. Streamed copies no longer have a fixed 1 GiB ceiling. Chunked binary uploads verify offsets and the complete SHA-256 before writing.
+- Switched archive processing to temporary files and streamed member data. Defaults remain 128 MiB and 1,000 files. Explicit requests can raise the limits to 1,024 MiB and 10,000 files. Extraction commits one file at a time.
+- Raised search defaults to 10,000 hits, 100 results per page and 32 MiB per file. Added streamed UTF-8 literal searches up to 256 MiB, configurable search duration, more complete Office results and clearer reporting of skipped files. Cached snippets no longer retain the full source text.
+- Increased default text reads to 24,000 bytes, terminal output pages to 24,000 characters and directory listings to 200 entries. Added continuation for directory trees, DOCX outlines, SQLite metadata and browser tab listings. Spreadsheet reads now apply the cell limit to the requested page.
+- Added owner settings for terminal and background job duration, isolated browser idle time and browser lifetime. Existing browser profiles retain the 20-minute idle and four-hour access ceilings. Fresh installations allow 24 terminal sessions. Expanded local folder aliases to 32.
+- Separated direct peer connection timeouts from the shared action deadline. Pairing at capacity now requires explicitly revoking a controller.
+- Reduced bottom padding on all four Windows tabs and added space above Diagnostics. Centered button text, single-line fields, card labels and device table entries. Multiline editors keep their left alignment. The connection status and description now share a left edge.
+
 ## Version 1.3.0
 
 - Refresh the plugin after updating. Eight consolidations (`browser_click`/`browser_fill` → `browser_action`, `system_info` → `list_devices(local_only=true)`, `process_info` → `list_processes(pid=...)`, `get_capabilities`/`get_usage_stats` → `get_config(include_capabilities/include_stats=true)`, `copy_file`/`move_file` → `transfer_file(mode=copy|move)`, `list_sessions`/`list_searches`/`browser_list` → `list_active(kind?)`, and PDF creation consolidated solely into `write_pdf`) plus read-only `browser_wait` bring the model-visible catalog from 62 to 55 tools (plus 2 private review tools). Existing callers need to migrate to the new names and arguments.
