@@ -36,7 +36,8 @@ function Read-Task([string]$name) {
 }
 function Get-Process {
     if (Test-Path "$root\started") {
-        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[DateTime]::Today.AddDays(-1)}
+        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[IO.Directory]::GetCreationTime("$root\.runtime\session-test").AddSeconds(-1)}
+        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[DateTime]::Now.AddMinutes(1)}
     }
 }
 function Start-ScheduledTask { [IO.File]::AppendAllText("$root\started",'x') }

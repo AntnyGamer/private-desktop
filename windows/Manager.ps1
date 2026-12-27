@@ -322,15 +322,31 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         elseif ($mode -eq 'unavailable') { 'The saved profile could not be opened. Enter a new runtime key.' }
         elseif (-not $valid) { 'The tunnel ID changed. Save the correct profile before connecting.' }
         else { 'Connect with your saved profile. This window closes when the tunnel is ready.' }
-    if (($running -or ($taskRunning -and $t.State -eq "Running")) -and $helpers.Count -eq 1) {
-        # A log entry can outlive a connection or be stale after the log fills.
-        # Verify the live health endpoint for both scheduled and manually launched hosts.
-        $since = $helpers[0].StartTime.ToUniversalTime()
-        $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
-            Where-Object { $_.CreationTimeUtc -ge $since -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-            Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+    if (($running -or $taskRunning) -and $helpers.Count -gt 0) {
+        # More than one host process can exist. Match each process to the session it created;
+        # never skip health checks just because an unrelated/starting host is also present.
+        $sessions = @(
+            foreach ($helper in $helpers) {
+                $since = $helper.StartTime.ToUniversalTime()
+                Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.CreationTimeUtc -ge $since.AddSeconds(-5) -and
+                        $_.CreationTimeUtc -le $since.AddSeconds(30) -and
+                        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+                    } |
+                    Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+            }
+        ) | Sort-Object CreationTimeUtc -Descending
+        $session = $null
+        foreach ($candidate in $sessions) {
+            if (Test-LocalReady $candidate.FullName) {
+                $session = $candidate
+                $ready = $true
+                break
+            }
+        }
+        if (-not $session -and $sessions.Count -gt 0) { $session = $sessions[0] }
         if ($session) {
-            $ready = Test-LocalReady $session.FullName
             $log = Join-Path $session.FullName 'events.log'
             if ($ready) {
                 $state = 'Tunnel ready'; $detail = 'You can close this window and stay connected.'
