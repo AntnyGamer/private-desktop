@@ -262,7 +262,7 @@ function Get-AppVersion([string]$pkgPath) {
     $stamp = "$($info.Length):$($info.LastWriteTimeUtc.Ticks)"
     $hit = $script:versionCache[$pkgPath]
     if ($hit -and $hit.stamp -ceq $stamp) { return $hit.version }
-    $ver = ([IO.File]::ReadAllText($pkgPath) | ConvertFrom-Json).version
+    $pkg = [IO.File]::ReadAllText($pkgPath) | ConvertFrom-Json; $ver = if ($pkg.displayVersion) { [string]$pkg.displayVersion } else { [string]$pkg.version }
     $script:versionCache[$pkgPath] = @{stamp=$stamp; version=$ver}
     return $ver
 }

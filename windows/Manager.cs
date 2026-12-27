@@ -17,7 +17,7 @@ using System.Windows.Forms;
 
 // The app is a single native Windows executable, with the local controller and
 // server settings validator embedded as resources. No network listener or web UI.
-internal sealed class PrivateDesktopManager : Form
+internal sealed class PrivateDesktopManager : Form, IMessageFilter
 {
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
@@ -26,6 +26,7 @@ internal sealed class PrivateDesktopManager : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int SetWindowLong(IntPtr window, int index, int value);
     [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+    bool IMessageFilter.PreFilterMessage(ref Message m) { if (m.Msg == 0x020A || m.Msg == 0x020E || m.Msg == 0x0115 || m.Msg == 0x0114) { Control target = Control.FromHandle(m.HWnd); if (mode.DroppedDown && target != null && target != mode && !mode.Contains(target)) mode.DroppedDown = false; } return false; }
     private const int WM_SETREDRAW = 0x000B;
     private const uint RDW_INVALIDATE = 0x0001;
     private const uint RDW_ALLCHILDREN = 0x0080;
@@ -460,29 +461,12 @@ internal sealed class PrivateDesktopManager : Form
     }
     private sealed class ActionRow : FlowLayoutPanel
     {
-        private bool centering;
         public override Size GetPreferredSize(Size proposedSize)
         {
             // Measure wrapped actions at the available card width, not the default 200px panel width.
             if (Parent != null && Parent.ClientSize.Width > Parent.Padding.Horizontal + Margin.Horizontal)
                 proposedSize.Width = Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal;
             return base.GetPreferredSize(proposedSize);
-        }
-        protected override void OnLayout(LayoutEventArgs e)
-        {
-            base.OnLayout(e);
-            if (centering || ClientSize.Width <= Padding.Horizontal || !Controls.Cast<Control>().Any(c => c.Visible && c is Button)) return;
-            centering = true;
-            try {
-                foreach (var line in Controls.Cast<Control>().Where(c => c.Visible).GroupBy(c => c.Top)) {
-                    int left = line.Min(c => c.Left);
-                    int right = line.Max(c => c.Right);
-                    int shift = Padding.Left + (ClientSize.Width - Padding.Horizontal - (right - left)) / 2 - left;
-                    if (shift == 0) continue;
-                    foreach (Control child in line)
-                        child.Left += shift;
-                }
-            } finally { centering = false; }
         }
     }
     private static FlowLayoutPanel Row(params Control[] children)
@@ -1092,8 +1076,6 @@ internal sealed class PrivateDesktopManager : Form
         mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
         mode.SelectedIndex = 0; Field(profileCard, "Approval mode", mode);
         mode.Margin = new Padding(0, 0, 0, 10);
-        var connectionPage = connection.Parent as ScrollableControl;
-        if (connectionPage != null) connectionPage.Scroll += delegate { if (mode.DroppedDown) mode.DroppedDown = false; };
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
@@ -1326,7 +1308,7 @@ internal sealed class PrivateDesktopManager : Form
             var column = devices.Columns[e.ColumnIndex];
             var sort = column.HeaderCell.SortGlyphDirection;
             var style = e.CellStyle;
-            int inset = sort == SortOrder.None ? 3 : style.Font.Height;
+            int inset = e.ColumnIndex == 0 ? 6 : sort == SortOrder.None ? 3 : style.Font.Height;
             if (e.CellBounds.Width <= 2 * inset) return;
             e.Paint(e.ClipBounds, e.PaintParts & ~(DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ContentBackground));
             TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, LeftText);
@@ -1476,8 +1458,9 @@ internal sealed class PrivateDesktopManager : Form
             if (!launchingUpdater && HasEdits() && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
             revision++; key.Clear(); showKey.Checked = false; timer.Stop(); controllerDisposed = true; StopController(); StopActiveUpdater();
         };
-        FormClosed += delegate { controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
+        FormClosed += delegate { Application.RemoveMessageFilter(this); controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
         UpdateButtons();
+        Application.AddMessageFilter(this);
     }
     private void StopActiveUpdater()
     {
