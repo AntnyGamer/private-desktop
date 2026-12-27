@@ -156,6 +156,7 @@ internal static class ManagerTests
                 {"running",true},{"managed",true},{"ready",true},{"failed",false},{"autoConnect",Field<CheckBox>("connectOnOpen").Checked},
                 {"state","Tunnel ready"},{"detail","You can close this window and stay connected."}
             },false,false});
+            app.GetType().GetField("lastReadyAt",BindingFlags.NonPublic | BindingFlags.Instance).SetValue(app,DateTime.UtcNow.AddSeconds(-20));
             applyStatus.Invoke(app,new object[]{new System.Collections.Generic.Dictionary<string,object> {
                 {"running",true},{"managed",true},{"ready",false},{"failed",false},{"autoConnect",Field<CheckBox>("connectOnOpen").Checked},
                 {"state","Connecting."},{"detail","Waiting for the local tunnel."}

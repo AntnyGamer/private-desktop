@@ -1680,7 +1680,7 @@ internal sealed class PrivateDesktopManager : Form
         bool isReady = Flag(data,"ready"), isFailed = Flag(data,"failed");
         if (isReady) lastReadyAt = DateTime.UtcNow;
         else if (isFailed || !running) lastReadyAt = DateTime.MinValue;
-        else if (lastReadyAt != DateTime.MinValue && (DateTime.UtcNow - lastReadyAt).TotalSeconds < 8) {
+        else if (lastReadyAt != DateTime.MinValue && (DateTime.UtcNow - lastReadyAt).TotalSeconds < 36) {
             isReady = true;
             data["ready"] = true;
             data["state"] = "Tunnel ready";
