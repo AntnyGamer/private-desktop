@@ -5,6 +5,9 @@ $ErrorActionPreference = 'Stop'
 $base = Split-Path $PSScriptRoot
 $dir = Join-Path $base ('.runtime\manager-test-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -Type Directory -Path "$dir\.runtime\session-test" -Force
+$sessionCreated = [IO.Directory]::GetCreationTimeUtc("$dir\.runtime\session-test")
+$null = New-Item -Type Directory -Path "$dir\.runtime\session-test-new" -Force
+[IO.Directory]::SetCreationTimeUtc("$dir\.runtime\session-test-new",$sessionCreated.AddSeconds(2))
 try {
     foreach ($name in @('Start-Probe.ps1','.runtime\PrivatePC-v2.exe')) {
         [IO.File]::WriteAllText((Join-Path $dir $name),'')
@@ -37,7 +40,7 @@ function Read-Task([string]$name) {
 function Get-Process {
     if (Test-Path "$root\started") {
         [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[IO.Directory]::GetCreationTime("$root\.runtime\session-test").AddSeconds(-1)}
-        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[DateTime]::Now.AddMinutes(1)}
+        [pscustomobject]@{Path="$root\.runtime\PrivatePC-v2.exe";StartTime=[IO.Directory]::GetCreationTime("$root\.runtime\session-test-new").AddSeconds(-1)}
     }
 }
 function Start-ScheduledTask { [IO.File]::AppendAllText("$root\started",'x') }

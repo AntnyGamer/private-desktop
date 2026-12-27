@@ -325,18 +325,24 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
     if (($running -or $taskRunning) -and $helpers.Count -gt 0) {
         # More than one host process can exist. Match each process to the session it created;
         # never skip health checks just because an unrelated/starting host is also present.
-        $sessions = @(
-            foreach ($helper in $helpers) {
-                $since = $helper.StartTime.ToUniversalTime()
-                Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
-                    Where-Object {
-                        $_.CreationTimeUtc -ge $since.AddSeconds(-5) -and
-                        $_.CreationTimeUtc -le $since.AddSeconds(30) -and
-                        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
-                    } |
-                    Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+        $sessions = @()
+        $usedSessions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sessionDirs = @(Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        foreach ($helper in ($helpers | Sort-Object StartTime)) {
+            $since = $helper.StartTime.ToUniversalTime()
+            $candidate = $sessionDirs | Where-Object {
+                -not $usedSessions.Contains($_.FullName) -and
+                $_.CreationTimeUtc -ge $since.AddSeconds(-5) -and
+                $_.CreationTimeUtc -le $since.AddSeconds(30)
+            } | Sort-Object @{Expression={ [Math]::Abs(($_.CreationTimeUtc - $since).TotalSeconds) }}, CreationTimeUtc |
+                Select-Object -First 1
+            if ($candidate) {
+                $sessions += $candidate
+                $null = $usedSessions.Add($candidate.FullName)
             }
-        ) | Sort-Object CreationTimeUtc -Descending
+        }
+        $sessions = @($sessions | Sort-Object CreationTimeUtc -Descending)
         $session = $null
         foreach ($candidate in $sessions) {
             if (Test-LocalReady $candidate.FullName) {
@@ -345,7 +351,16 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
                 break
             }
         }
-        if (-not $session -and $sessions.Count -gt 0) { $session = $sessions[0] }
+        if (-not $session -and $sessions.Count -gt 0) {
+            $session = $sessions | Where-Object {
+                $candidateLog = Join-Path $_.FullName 'events.log'
+                if ([IO.File]::Exists($candidateLog)) {
+                    $candidateEvents = @(Get-Content -LiteralPath $candidateLog -Tail 20 -ErrorAction SilentlyContinue)
+                    [bool]($candidateEvents -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
+                } else { $false }
+            } | Select-Object -First 1
+            if (-not $session) { $session = $sessions[0] }
+        }
         if ($session) {
             $log = Join-Path $session.FullName 'events.log'
             if ($ready) {
