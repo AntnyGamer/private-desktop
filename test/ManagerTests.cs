@@ -150,39 +150,33 @@ internal static class ManagerTests
             Check(File.ReadAllText(Started) == "x","Status recovery launched a duplicate connection.");
             Open();
             Check(!app.IsDisposed && Field<Button>("disconnect").Enabled && File.ReadAllText(Started) == "x","Reopening lost controls or connected twice.");
+            int beforeFailedPoll = requests;
+            healthy = false;
+            Field<Button>("refresh").PerformClick();
+            Until(() => requests > beforeFailedPoll && !Field<bool>("refreshing"),"Manual refresh did not complete a live health request.");
+            Check(Field<Label>("state").Text == "Tunnel unavailable","A failed live health check was masked while the connection was running.");
+            Check(Field<Button>("disconnect").Enabled,"A transient health failure incorrectly disconnected the running host.");
             Check(Field<Button>("saveSettings").Enabled && Field<Button>("saveAdvanced").Enabled,"Cannot save while connected.");
             Check(Field<CheckBox>("autoDelete").Checked,"Saved choices were lost while connected.");
             tabs = Field<TabControl>("tabs"); // Open() replaced the original manager instance.
             var modeBox = Field<ComboBox>("mode");
             Check(modeBox.Items.Count == 3,"Unrestricted mode missing from dropdown.");
             var warnedField = app.GetType().GetField("unrestrictedWarned",BindingFlags.NonPublic | BindingFlags.Instance);
-            var updateVis = app.GetType().GetMethod("UpdateModeVisibility",BindingFlags.NonPublic | BindingFlags.Instance);
             var restrictions = Field<System.Collections.Generic.List<Control>>("restrictionControls");
             var note = Field<Label>("unrestrictedSettingsNote");
-            var getState = typeof(Control).GetMethod("GetState",BindingFlags.NonPublic | BindingFlags.Instance);
-            Func<Control,bool> selfVisible = c => (bool)getState.Invoke(c,new object[]{2});
+            Func<Control,bool> selfVisible = c => c.Visible;
             int prevMode = modeBox.SelectedIndex;
             tabs.SelectedIndex = 1; Application.DoEvents();
             warnedField.SetValue(app,true);
             modeBox.SelectedIndex = 2; Application.DoEvents();
-            updateVis.Invoke(app,null); Application.DoEvents();
             var restrictedOptions = new[]{"writable","review","autoDelete","autoPreview","autoBrowser","autoGitHub","ps","cmd","ssh"};
-            // The fixture is offscreen. Check visibility up to the Settings tab,
-            // not the effective Visible property of the whole hidden form.
-            Func<Control,bool> settingsVisible = c => {
-                while(c != null && c != tabs.TabPages[1]) {
-                    if(!selfVisible(c))return false;
-                    c=c.Parent;
-                }
-                return c == tabs.TabPages[1];
-            };
+            Func<Control,bool> settingsVisible = c => c.Visible;
             Check(restrictions.Count > 0 && restrictions.TrueForAll(c => !selfVisible(c)) && selfVisible(note) &&
                 Array.TrueForAll(restrictedOptions, optionName => !settingsVisible(Field<CheckBox>(optionName))) && settingsVisible(Field<CheckBox>("detailedActivity")),
                 "Unrestricted mode did not hide restriction checkboxes. mode=" + modeBox.SelectedIndex +
                 " visibleRestrictions=" + restrictions.FindAll(c => selfVisible(c)).Count +
                 " total=" + restrictions.Count + " note=" + selfVisible(note));
             modeBox.SelectedIndex = prevMode; Application.DoEvents();
-            updateVis.Invoke(app,null); Application.DoEvents();
             Check(restrictions.TrueForAll(c => selfVisible(c)) && !selfVisible(note) &&
                 Array.TrueForAll(restrictedOptions, optionName => settingsVisible(Field<CheckBox>(optionName))),"Switching back from Unrestricted did not restore restriction checkboxes.");
             warnedField.SetValue(app,false);
@@ -198,11 +192,14 @@ internal static class ManagerTests
             Open();
             Check(!File.Exists(Started) && !Field<CheckBox>("connectOnOpen").Checked,"Opt-out was lost.");
             if (action == "unsaved") Field<TextBox>("drives").Text = "D";
+            healthy = false;
             Field<Button>(action == "saveReconnect" ? action : "connect").PerformClick();
             Until(() => File.Exists(Started) && Field<Stopwatch>("connecting").IsRunning,"No manual start.");
             if (action == "failed") {
                 healthy = false;
                 File.AppendAllText(Path.Combine(Session,"events.log"),"2026-01-01T00:00:01Z doctor.failed\n");
+            } else {
+                healthy = true;
             }
             using (var lease = new Mutex(true,name)) {
                 Until(() => app.IsDisposed || !Field<Stopwatch>("connecting").IsRunning,"Manager never settled.");

@@ -204,7 +204,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 524288, RecursionLimit = 32 };
     private readonly Label state = new Label(), detail = new Label(), version = new Label(), notice = new Label();
-    private readonly TextBox tunnel = new TextBox(), key = new TextBox(), workspace = new TextBox(), drives = new TextBox();
+    private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
     private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
@@ -220,7 +220,7 @@ internal sealed class PrivateDesktopManager : Form
     private readonly Dictionary<string, string> deviceStatuses = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly ToolTip tips = new ToolTip();
     private readonly FlowLayoutPanel connectionActionRow;
-    private readonly TextBox pairCode = new TextBox(), sshNameBox = new TextBox(), sshInstallBox = new TextBox(), sharingCodeBox = new TextBox();
+    private readonly TextBox pairCode = new ManagerTextBox(), sshNameBox = new ManagerTextBox(), sshInstallBox = new ManagerTextBox(), sharingCodeBox = new ManagerTextBox();
     private readonly ComboBox sshHostCombo = new ComboBox();
     private readonly TableLayoutPanel sshPanel = Card(Color.FromArgb(248, 250, 252), CardBorder);
     private readonly Label sshHintLabel = new Label(), sharingStateLabel = new Label(), sharingDetailLabel = new Label();
@@ -230,8 +230,8 @@ internal sealed class PrivateDesktopManager : Form
     private int sharingPairedCount;
     private string pendingOfflineHost = "", pendingOfflineName = "", pendingOfflineInstall = "";
     private readonly NumericUpDown minutes = new NumericUpDown(), sessions = new NumericUpDown(), output = new NumericUpDown(), edit = new NumericUpDown();
-    private readonly TextBox workspaceCommands = new TextBox();
-    private readonly TextBox roots = new TextBox(), paths = new TextBox(), hosts = new TextBox(), blocked = new TextBox();
+    private readonly TextBox workspaceCommands = new ManagerTextBox();
+    private readonly TextBox roots = new ManagerTextBox(), paths = new ManagerTextBox(), hosts = new ManagerTextBox(), blocked = new ManagerTextBox();
     private readonly Label profileState = new Label();
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
@@ -439,6 +439,8 @@ internal sealed class PrivateDesktopManager : Form
 
     private const TextFormatFlags CenteredText = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
         TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+    private const TextFormatFlags LeftText = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+        TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
     private Button ButtonOf(string text, Action click, bool primary = false)
     {
         var b = new ManagerButton(primary) { Text = text, AccessibleName = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -458,12 +460,29 @@ internal sealed class PrivateDesktopManager : Form
     }
     private sealed class ActionRow : FlowLayoutPanel
     {
+        private bool centering;
         public override Size GetPreferredSize(Size proposedSize)
         {
-            // Measure wrapped buttons at the available card width, not the default 200px panel width.
+            // Measure wrapped actions at the available card width, not the default 200px panel width.
             if (Parent != null && Parent.ClientSize.Width > Parent.Padding.Horizontal + Margin.Horizontal)
                 proposedSize.Width = Parent.ClientSize.Width - Parent.Padding.Horizontal - Margin.Horizontal;
             return base.GetPreferredSize(proposedSize);
+        }
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (centering || ClientSize.Width <= Padding.Horizontal || !Controls.Cast<Control>().Any(c => c.Visible && c is Button)) return;
+            centering = true;
+            try {
+                foreach (var line in Controls.Cast<Control>().Where(c => c.Visible).GroupBy(c => c.Top)) {
+                    int left = line.Min(c => c.Left);
+                    int right = line.Max(c => c.Right);
+                    int shift = Padding.Left + (ClientSize.Width - Padding.Horizontal - (right - left)) / 2 - left;
+                    if (shift == 0) continue;
+                    foreach (Control child in line)
+                        child.Left += shift;
+                }
+            } finally { centering = false; }
         }
     }
     private static FlowLayoutPanel Row(params Control[] children)
@@ -755,9 +774,28 @@ internal sealed class PrivateDesktopManager : Form
     {
         int i = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var label = control as Label;
-        if (label != null) label.TextAlign = ContentAlignment.MiddleCenter;
-        control.Anchor = label != null || control is CheckBox ? AnchorStyles.Top : AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        if (label != null) label.TextAlign = ContentAlignment.MiddleLeft;
+        if (control is Button) control = Row(control);
+        bool inline = control is Label || control is CheckBox || control is NumericUpDown;
+        control.Anchor = AnchorStyles.Top | AnchorStyles.Left | (inline ? AnchorStyles.None : AnchorStyles.Right);
         table.Controls.Add(control, 0, i);
+    }
+    private sealed class ManagerTextBox : TextBox
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEWHEEL && (!Multiline || TextLength == 0)) {
+                for (Control parent = Parent; parent != null; parent = parent.Parent) {
+                    var scroll = parent as ScrollableControl;
+                    if (scroll != null && scroll.AutoScroll) {
+                        PrivateDesktopManager.SendMessage(scroll.Handle, m.Msg, m.WParam, m.LParam);
+                        return;
+                    }
+                }
+            }
+            base.WndProc(ref m);
+        }
     }
     private sealed class InputFrame : Panel
     {
@@ -773,7 +811,7 @@ internal sealed class PrivateDesktopManager : Form
             if (multiline) {
                 inner.Dock = DockStyle.Fill;
             } else {
-                inner.TextAlign = HorizontalAlignment.Center;
+                inner.TextAlign = HorizontalAlignment.Left;
                 // Use the native edit height so the caret and text stay together at any DPI.
                 Layout += delegate {
                     inner.SetBounds(Padding.Left, Math.Max(0, (ClientSize.Height - inner.Height) / 2),
@@ -833,8 +871,8 @@ internal sealed class PrivateDesktopManager : Form
         box.DrawItem += delegate(object sender, DrawItemEventArgs e) {
             e.DrawBackground();
             if (e.Index >= 0 && e.Index < box.Items.Count)
-                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, e.Bounds,
-                    box.Enabled ? e.ForeColor : SystemColors.GrayText, CenteredText);
+                TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font, Rectangle.Inflate(e.Bounds, -8, 0),
+                    box.Enabled ? e.ForeColor : SystemColors.GrayText, LeftText);
             e.DrawFocusRectangle();
         };
         if (box.DropDownStyle == ComboBoxStyle.DropDownList) return;
@@ -843,7 +881,7 @@ internal sealed class PrivateDesktopManager : Form
             const int GWL_STYLE = -16, ES_CENTER = 1, ES_RIGHT = 2;
             IntPtr editHandle = FindWindowEx(box.Handle, IntPtr.Zero, "Edit", null);
             if (editHandle != IntPtr.Zero)
-                SetWindowLong(editHandle, GWL_STYLE, (GetWindowLong(editHandle, GWL_STYLE) & ~ES_RIGHT) | ES_CENTER);
+                SetWindowLong(editHandle, GWL_STYLE, GetWindowLong(editHandle, GWL_STYLE) & ~(ES_CENTER | ES_RIGHT));
         };
     }
     private static void LineBox(TextBox box)
@@ -856,7 +894,7 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Limit(NumericUpDown box, int min, int max)
     {
-        box.TextAlign = HorizontalAlignment.Center;
+        box.TextAlign = HorizontalAlignment.Left;
         box.Minimum = min; box.Maximum = max; box.Width = 118; box.Font = UiFont(10f); box.ThousandsSeparator = true; box.Margin = new Padding(0, 2, 0, 6);
     }
     private static Control LimitField(string text, NumericUpDown box)
@@ -869,7 +907,8 @@ internal sealed class PrivateDesktopManager : Form
     }
     private static void Check(CheckBox box, string text)
     {
-        box.TextAlign = ContentAlignment.MiddleCenter;
+        box.TextAlign = ContentAlignment.MiddleLeft;
+        box.CheckAlign = ContentAlignment.MiddleLeft;
         box.Text = text; box.UseMnemonic = false; box.AutoSize = true; box.BackColor = Color.Transparent;
         box.ForeColor = Ink; box.Font = UiFont(9.5f); box.Cursor = Cursors.Hand; box.Margin = new Padding(0, 3, 18, 5);
     }
@@ -974,7 +1013,7 @@ internal sealed class PrivateDesktopManager : Form
             using (var pen = new Pen(CardBorder, 1f)) pe.Graphics.DrawLine(pen, 0, 0, noticeBar.Width, 0);
         };
         notice.AutoSize = true; notice.ForeColor = Muted; notice.BackColor = Color.Transparent; notice.Font = UiFont(9f); notice.Dock = DockStyle.Top; notice.MaximumSize = new Size(740, 0);
-        notice.TextAlign = ContentAlignment.MiddleCenter;
+        notice.TextAlign = ContentAlignment.MiddleLeft;
         noticeBar.Controls.Add(notice);
         notice.TextChanged += delegate { noticeBar.Visible = !string.IsNullOrWhiteSpace(notice.Text); };
         tabs.Dock = DockStyle.Fill; tabs.Padding = new Point(16, 9);
@@ -1045,7 +1084,7 @@ internal sealed class PrivateDesktopManager : Form
         Field(profileCard, "Tunnel ID", tunnel);
         Field(profileCard, "New API key", key);
         showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Margin = new Padding(0, 2, 14, 6);
-        showKey.TextAlign = ContentAlignment.MiddleCenter;
+        showKey.TextAlign = ContentAlignment.MiddleLeft;
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
         Add(profileCard, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
@@ -1053,6 +1092,8 @@ internal sealed class PrivateDesktopManager : Form
         mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
         mode.SelectedIndex = 0; Field(profileCard, "Approval mode", mode);
         mode.Margin = new Padding(0, 0, 0, 10);
+        var connectionPage = connection.Parent as ScrollableControl;
+        if (connectionPage != null) connectionPage.Scroll += delegate { if (mode.DroppedDown) mode.DroppedDown = false; };
         saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
         saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
         viewLog = ButtonOf("View log", OpenLatestLog);
@@ -1265,7 +1306,7 @@ internal sealed class PrivateDesktopManager : Form
         devices.DefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.DefaultCellStyle.SelectionForeColor = Ink;
         devices.DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
-        devices.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+        devices.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         devices.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
         devices.AlternatingRowsDefaultCellStyle.SelectionBackColor = AccentSoft;
         devices.AlternatingRowsDefaultCellStyle.SelectionForeColor = Ink;
@@ -1276,7 +1317,7 @@ internal sealed class PrivateDesktopManager : Form
         devices.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
         devices.ColumnHeadersDefaultCellStyle.Font = UiFont(8.5f, FontStyle.Bold);
         devices.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
-        devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+        devices.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         devices.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         devices.AdvancedColumnHeadersBorderStyle.Bottom = DataGridViewAdvancedCellBorderStyle.Single;
         // Native sortable headers reserve space on one side even with no sort arrow.
@@ -1288,7 +1329,7 @@ internal sealed class PrivateDesktopManager : Form
             int inset = sort == SortOrder.None ? 3 : style.Font.Height;
             if (e.CellBounds.Width <= 2 * inset) return;
             e.Paint(e.ClipBounds, e.PaintParts & ~(DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ContentBackground));
-            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, CenteredText);
+            TextRenderer.DrawText(e.Graphics, column.HeaderText, style.Font, Rectangle.Inflate(e.CellBounds, -inset, 0), style.ForeColor, LeftText);
             if (sort != SortOrder.None) {
                 var arrow = new Rectangle(e.CellBounds.Right - inset, e.CellBounds.Top, inset, e.CellBounds.Height);
                 TextRenderer.DrawText(e.Graphics, sort == SortOrder.Ascending ? "\u25B2" : "\u25BC", style.Font, arrow, style.ForeColor, CenteredText);
@@ -1706,13 +1747,13 @@ internal sealed class PrivateDesktopManager : Form
             timer.Interval = ConnectingPoll;
         }
         if (!connecting.IsRunning) return;
-        if (Flag(data,"failed") || (!managed && connecting.Elapsed.TotalSeconds >= 8)) {
+        if (Flag(data,"failed") || (!managed && !Flag(data,"ready") && TextValue(data,"state") != "Manual connection running" && connecting.Elapsed.TotalSeconds >= 8)) {
             EndWait();
             ShowError("The connection stopped. Check your network and saved profile, then try again.");
         } else if (connecting.Elapsed.TotalSeconds >= 60) {
             EndWait();
             ShowError("The tunnel took longer than expected. This window will stay open while you check its status.");
-        } else if (managed && Flag(data,"ready")) {
+        } else if ((managed || running) && Flag(data,"ready")) {
             EndWait();
             if (!HasEdits()) { Close(); return; }
             notice.Text = "Connected. This window stayed open because you have unsaved changes.";

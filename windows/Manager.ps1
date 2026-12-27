@@ -322,19 +322,57 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         elseif ($mode -eq 'unavailable') { 'The saved profile could not be opened. Enter a new runtime key.' }
         elseif (-not $valid) { 'The tunnel ID changed. Save the correct profile before connecting.' }
         else { 'Connect with your saved profile. This window closes when the tunnel is ready.' }
-    if ($taskRunning -and $t.State -eq 'Running' -and $running -and $helpers.Count -eq 1) {
-        # A log entry can outlive a connection or be stale after the log fills.
-        # Use only a session created by this run, and verify its live health.
-        $since = $helpers[0].StartTime.ToUniversalTime()
-        $session = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
-            Where-Object { $_.CreationTimeUtc -ge $since -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-            Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+    if (($running -or $taskRunning) -and $helpers.Count -gt 0) {
+        # More than one host process can exist. Match each process to the session it created;
+        # never skip health checks just because an unrelated/starting host is also present.
+        $sessions = @()
+        $usedSessions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sessionDirs = @(Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        foreach ($helper in ($helpers | Sort-Object StartTime)) {
+            $since = $helper.StartTime.ToUniversalTime()
+            $candidate = $sessionDirs | Where-Object {
+                -not $usedSessions.Contains($_.FullName) -and
+                $_.CreationTimeUtc -ge $since.AddSeconds(-5) -and
+                $_.CreationTimeUtc -le $since.AddSeconds(30)
+            } | Sort-Object @{Expression={ [Math]::Abs(($_.CreationTimeUtc - $since).TotalSeconds) }}, CreationTimeUtc |
+                Select-Object -First 1
+            if ($candidate) {
+                $sessions += $candidate
+                $null = $usedSessions.Add($candidate.FullName)
+            }
+        }
+        $sessions = @($sessions | Sort-Object CreationTimeUtc -Descending)
+        $session = $null
+        foreach ($candidate in $sessions) {
+            if (Test-LocalReady $candidate.FullName) {
+                $session = $candidate
+                $ready = $true
+                break
+            }
+        }
+        if (-not $session -and $sessions.Count -gt 0) {
+            $session = $sessions | Where-Object {
+                $candidateLog = Join-Path $_.FullName 'events.log'
+                if ([IO.File]::Exists($candidateLog)) {
+                    $candidateEvents = @(Get-Content -LiteralPath $candidateLog -Tail 20 -ErrorAction SilentlyContinue)
+                    [bool]($candidateEvents -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
+                } else { $false }
+            } | Select-Object -First 1
+            if (-not $session) { $session = $sessions[0] }
+        }
         if ($session) {
-            $ready = Test-LocalReady $session.FullName
             $log = Join-Path $session.FullName 'events.log'
             if ($ready) {
                 $state = 'Tunnel ready'; $detail = 'You can close this window and stay connected.'
-            } elseif ([IO.File]::Exists($log)) {
+            } else {
+                $age = ([DateTime]::UtcNow - $session.CreationTimeUtc).TotalSeconds
+                if ($age -ge 30) {
+                    $state = 'Tunnel unavailable'
+                    $detail = 'The local tunnel health check is failing. Check the connection and runtime log.'
+                }
+            }
+            if (-not $ready -and [IO.File]::Exists($log)) {
                 $events = @(Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue)
                 $failed = [bool]($events -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
                 if ($failed) {
