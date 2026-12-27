@@ -23,7 +23,10 @@ function readLogTail(filePath: string): string {
     let text = buffer.toString("utf8", 0, read);
     if (size > length) {
       const newline = text.indexOf("\n");
-      if (newline >= 0) text = text.slice(newline + 1);
+      // Never emit a partial line: its secret label may be before the read window,
+      // leaving a credential value that the redactor can no longer recognize.
+      if (newline < 0 || newline === text.length - 1) return "[oversized log line omitted]";
+      text = text.slice(newline + 1);
     }
     return text.split(/\r?\n/).slice(-300).join("\n");
   } finally {
