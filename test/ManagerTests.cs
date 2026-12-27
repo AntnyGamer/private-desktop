@@ -153,15 +153,10 @@ internal static class ManagerTests
             Check(Field<Label>("state").Text == "Tunnel ready","Baseline was not ready before transient-poll test: " + Field<Label>("state").Text);
             var applyStatus = app.GetType().GetMethod("ApplyStatus",BindingFlags.NonPublic | BindingFlags.Instance);
             applyStatus.Invoke(app,new object[]{new System.Collections.Generic.Dictionary<string,object> {
-                {"running",true},{"managed",true},{"ready",true},{"failed",false},{"autoConnect",Field<CheckBox>("connectOnOpen").Checked},
-                {"state","Tunnel ready"},{"detail","You can close this window and stay connected."}
-            },false,false});
-            app.GetType().GetField("lastReadyAt",BindingFlags.NonPublic | BindingFlags.Instance).SetValue(app,DateTime.UtcNow.AddSeconds(-20));
-            applyStatus.Invoke(app,new object[]{new System.Collections.Generic.Dictionary<string,object> {
                 {"running",true},{"managed",true},{"ready",false},{"failed",false},{"autoConnect",Field<CheckBox>("connectOnOpen").Checked},
-                {"state","Connecting."},{"detail","Waiting for the local tunnel."}
+                {"state","Tunnel unavailable"},{"detail","The local tunnel health check is failing. Check the connection and runtime log."}
             },false,false});
-            Check(Field<Label>("state").Text == "Tunnel ready","A transient health poll changed a connected tunnel back to Connecting.");
+            Check(Field<Label>("state").Text == "Tunnel unavailable","The manager masked a failed live tunnel health check.");
             Check(Field<Button>("saveSettings").Enabled && Field<Button>("saveAdvanced").Enabled,"Cannot save while connected.");
             Check(Field<CheckBox>("autoDelete").Checked,"Saved choices were lost while connected.");
             tabs = Field<TabControl>("tabs"); // Open() replaced the original manager instance.

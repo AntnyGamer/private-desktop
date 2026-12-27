@@ -1678,16 +1678,6 @@ internal sealed class PrivateDesktopManager : Form
         detailedActivity.Checked = !data.ContainsKey("detailedActivity") || Flag(data,"detailedActivity");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
         bool isReady = Flag(data,"ready"), isFailed = Flag(data,"failed");
-        if (isReady) lastReadyAt = DateTime.UtcNow;
-        else if (isFailed || !running) lastReadyAt = DateTime.MinValue;
-        else if (lastReadyAt != DateTime.MinValue && (DateTime.UtcNow - lastReadyAt).TotalSeconds < 36) {
-            isReady = true;
-            data["ready"] = true;
-            data["state"] = "Tunnel ready";
-            data["detail"] = "You can close this window and stay connected.";
-            state.Text = "Tunnel ready";
-            detail.Text = "You can close this window and stay connected.";
-        }
         statusDotColor = isReady ? Success : isFailed ? Danger : running ? Accent : Color.FromArgb(100,116,139);
         statusHaloColor = isReady ? SuccessSoft : isFailed ? DangerSoft : running ? AccentSoft : Color.FromArgb(241,245,249);
         state.ForeColor = isReady ? Success : isFailed ? Danger : running ? Accent : Ink;

@@ -334,7 +334,14 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
             $log = Join-Path $session.FullName 'events.log'
             if ($ready) {
                 $state = 'Tunnel ready'; $detail = 'You can close this window and stay connected.'
-            } elseif ([IO.File]::Exists($log)) {
+            } else {
+                $age = ([DateTime]::UtcNow - $session.CreationTimeUtc).TotalSeconds
+                if ($age -ge 30) {
+                    $state = 'Tunnel unavailable'
+                    $detail = 'The local tunnel health check is failing. Check the connection and runtime log.'
+                }
+            }
+            if (-not $ready -and [IO.File]::Exists($log)) {
                 $events = @(Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue)
                 $failed = [bool]($events -match '^[^ ]+ (tunnel\.(restart_limit|integrity_failed|stop_timeout)|doctor\.failed|bridge\.stopped)(\s|$)')
                 if ($failed) {
