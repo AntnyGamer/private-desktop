@@ -247,7 +247,6 @@ internal sealed class PrivateDesktopManager : Form
     private string savedSettingsState, savedAdvancedState;
     private bool running, managed, autoStart, valid, busy, updating, refreshing, confirming, statusUnavailable, unrestrictedWarned;
     private bool updateAvailable, rollbackAvailable, updateCheckRunning, autoUpdateChecked, updateErrorShown, launchingUpdater;
-    private DateTime lastReadyAt = DateTime.MinValue;
     private Process activeUpdaterProc;
     private Dictionary<string, object> settings;
 
