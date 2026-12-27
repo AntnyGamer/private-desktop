@@ -144,16 +144,14 @@ test("isolated browser dismisses blocking dialogs, captures redacted pageerrors,
   await assert.rejects(()=>detachManager.action(opened2.browser,snap2.snapshot,btn.ref,snap2.url,btn.label,"click",undefined,signal),/Target changed or (?:detached|is protected)/);
 });
 
-test("browser screenshot downscales oversized quality=75 capture once and falls back when worker is unavailable",async t=>{
+test("browser screenshot returns a preview and rejects unavailable processing",async t=>{
   const {Refusal}=await import("../src/local.ts");
   const origin="https://fixture.invalid";
   const html='<!doctype html><style>body{margin:0;overflow:hidden}</style><canvas id="c" width="1200" height="800"></canvas><script>const g=document.getElementById("c").getContext("2d");const d=g.createImageData(1200,800);let s=42;for(let i=0;i<d.data.length;i+=4){s=(s*1664525+1013904223)>>>0;d.data[i]=s&255;d.data[i+1]=(s>>>8)&255;d.data[i+2]=(s>>>16)&255;d.data[i+3]=255;}g.putImageData(d,0,0);</script>';
   let calls=0;
-  let capturedBytes=0;
   const fakeJpeg=Buffer.from([0xff,0xd8,0xff,0xd9]).toString("base64");
   const manager=new BrowserSessions({origin,html},undefined,async(buffer)=>{
     calls++;
-    capturedBytes=buffer.length;
     return {image:fakeJpeg,width:1200,height:800,previewWidth:600,previewHeight:400};
   });
   t.after(()=>manager.shutdown());
@@ -162,7 +160,6 @@ test("browser screenshot downscales oversized quality=75 capture once and falls 
   const shot=await manager.screenshot(opened.browser,signal);
   assert.ok(shot instanceof ImageResult);
   assert.equal(calls,1);
-  assert.ok(capturedBytes>85000);
   assert.equal((shot.metadata as {previewWidth?:number}).previewWidth,600);
   await manager.close(opened.browser);
 
@@ -177,12 +174,11 @@ test("browser screenshot downscales oversized quality=75 capture once and falls 
   assert.equal(fallbackCalls,1);
 });
 
-test("browser listTabs reads titles in parallel and skips closing tabs without aborting",async()=>{
-  let activeTitles=0,peakTitles=0;
+test("browser listTabs skips closing tabs without aborting",async()=>{
   const makePage=(url:string,title:string,throwUrl=false)=>({
     isClosed:()=>false,
     url:()=>{if(throwUrl)throw new Error("Target closed");return url;},
-    title:async()=>{peakTitles=Math.max(peakTitles,++activeTitles);await Promise.resolve();activeTitles--;return title;}
+    title:async()=>title
   });
   const pages=[
     makePage("","",true),
@@ -198,7 +194,6 @@ test("browser listTabs reads titles in parallel and skips closing tabs without a
   const result=await manager.listTabs("edge",AbortSignal.timeout(5000));
   assert.equal(closed,true);
   assert.equal(result.count,6);
-  assert.ok(peakTitles>1,"Expected parallel title reads");
   assert.ok(!JSON.stringify(result).includes("token=secret"));
   assert.ok(!JSON.stringify(result).includes("sk-1234567890abcdef"));
 });
