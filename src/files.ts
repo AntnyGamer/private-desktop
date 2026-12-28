@@ -19,6 +19,21 @@ async function checked(p: string) {
       (await realpath(p)).toLowerCase() !== p.toLowerCase()) reject("Linked or special path refused.");
   return s;
 }
+async function readHandleBytes(h: FileHandle, b: Buffer, start: number, total: number, signal?: AbortSignal, rejectBinaryPrefix = false): Promise<number> {
+  let bytesRead = 0;
+  if (rejectBinaryPrefix && start === 0 && total > 65536) {
+    const { bytesRead: probed } = await h.read(b, 0, Math.min(8192, total), 0);
+    if (b.subarray(0, probed).includes(0)) return -1;
+    bytesRead = probed;
+  }
+  while (bytesRead < b.length) {
+    signal?.throwIfAborted();
+    const part = await h.read(b, bytesRead, Math.min(1024 * 1024, b.length - bytesRead), start + bytesRead);
+    if (!part.bytesRead) break;
+    bytesRead += part.bytesRead;
+  }
+  return bytesRead;
+}
 async function bytes(p: string, offset: number, size: number, whole = false, prior?:Awaited<ReturnType<typeof checked>>,signal?:AbortSignal,rejectBinaryPrefix=false,detectEncoding=false) {
   const s = prior??await checked(p);
   if (!s.isFile() || (whole && s.size > BigInt(size))) reject("Expected a regular file within the editing limit.");
@@ -30,19 +45,8 @@ async function bytes(p: string, offset: number, size: number, whole = false, pri
     const start = offset < 0 ? Math.max(0,n + offset) : Math.min(offset,n);
     const total = Math.min(size, n - start);
     const b = Buffer.alloc(total);
-    let bytesRead = 0;
-    if (rejectBinaryPrefix && start === 0 && n > 65536) {
-      const probeLen = Math.min(8192, total);
-      const { bytesRead: probed } = await h.read(b, 0, probeLen, 0);
-      if (b.subarray(0, probed).includes(0)) reject("Binary file. Only UTF-8 text is supported.");
-      bytesRead = probed;
-    }
-    while(bytesRead<b.length) {
-      signal?.throwIfAborted();
-      const part=await h.read(b,bytesRead,Math.min(1024*1024,b.length-bytesRead),start+bytesRead);
-      if(!part.bytesRead)break;
-      bytesRead+=part.bytesRead;
-    }
+    const bytesRead = await readHandleBytes(h, b, start, rejectBinaryPrefix && start === 0 ? n : total, signal, rejectBinaryPrefix);
+    if (bytesRead === -1) reject("Binary file. Only UTF-8 text is supported.");
     let encoding:TextEncoding|undefined,textStart=0;
     if(detectEncoding){
       let bom=b;
@@ -739,6 +743,7 @@ export async function browse(path:string, query:string|undefined, contents:boole
     responseCost+=cost;
     seen++;results.push(row);
   };
+  const unrestricted=isUnrestricted();
   const reader=directoryReader(signal);
   try{
     for(let index=0;index<dirs.length;index++){
@@ -768,6 +773,7 @@ export async function browse(path:string, query:string|undefined, contents:boole
           if (++scanned>50000 || Date.now()>deadline) {truncated=true;return true;}
           if (entry.isSymbolicLink()) {skipped++;continue;}
           if (entry.isDirectory() && excluded.has(entry.name.toLowerCase())) continue;
+          if (!contents && !needle && unrestricted && entry.isFile() && seen < offset) { seen++; continue; }
           try {
             const name=workspacePath(join(dir,entry.name));
             // Skip stat/realpath for non-matching files during name-only queries.
@@ -1478,6 +1484,41 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   const patterns=filters.caseSensitive||allAscii?[]:needles.map(needle=>new RegExp(escapeRegex(needle),"iu"));
   let literalRegexes:RegExp[]|undefined;
   const hasLineBreakNeedle=needles.some(n=>/[\r\n]/.test(n));
+  const useRawBufferPrefilter=!filters.regex&&!hasLineBreakNeedle&&(filters.caseSensitive||allAscii);
+  const needleBuffers=useRawBufferPrefilter?(filters.caseSensitive?needles:lowerNeedles).map(n=>Buffer.from(n,"utf8")):[];
+  // Exact UTF-8 sequence for U+212A (KELVIN SIGN -> "k"), the only non-ASCII code point whose .toLowerCase() maps to ASCII.
+  const foldKelvin=allAscii&&lowerNeedles.some(n=>n.includes("k"))?Buffer.from("\u212a","utf8"):undefined;
+  const foldAscii=(c:number)=>c>=65&&c<=90?c+32:c;
+  const bufferHasAsciiInsensitive=(buf:Buffer,needle:Buffer)=>{
+    const nLen=needle.length;
+    if(nLen===0)return true;
+    const limit=buf.length-nLen;
+    if(limit<0)return false;
+    const first=needle[0]!;
+    const hasAlpha=first>=97&&first<=122;
+    const upper=hasAlpha?first-32:first;
+    for(let i=0;i<=limit;i++){
+      const c=buf[i]!;
+      if(c!==first&&c!==upper)continue;
+      let ok=true;
+      for(let j=1;j<nLen;j++){
+        if(foldAscii(buf[i+j]!)!==needle[j]!){ok=false;break;}
+      }
+      if(ok)return true;
+    }
+    return false;
+  };
+  const bufferMayMatch=(buf:Buffer):"binary"|"miss"|"hit"=>{
+    if(buf.indexOf(0)!==-1)return "binary";
+    if(!useRawBufferPrefilter)return "hit";
+    if(filters.caseSensitive){
+      for(let i=0;i<needleBuffers.length;i++)if(buf.indexOf(needleBuffers[i]!)!==-1)return "hit";
+      return "miss";
+    }
+    if(foldKelvin&&buf.indexOf(foldKelvin)!==-1)return "hit";
+    for(let i=0;i<needleBuffers.length;i++)if(bufferHasAsciiInsensitive(buf,needleBuffers[i]!))return "hit";
+    return "miss";
+  };
   const matchAt=(value:string)=>{
     let at=-1;
     if(filters.caseSensitive){
@@ -1762,106 +1803,187 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     return true;
   }
   const reader=directoryReader(signal);
-  let lastFlush=performance.now();
+  const unrestrictedScan=isUnrestricted();
+  const sharedContentQueue:{p:string;name:string}[]=[];
+  type LoadedSearchFile =
+    | { kind:"stream"; item:{p:string;name:string}; st:Awaited<ReturnType<typeof checked>> }
+    | { kind:"skipped"; skipped:"binary" }
+    | { kind:"miss"; name:string; b:Buffer }
+    | { kind:"office"; name:string; b:Buffer; officeExt:string }
+    | { kind:"text"; name:string; b:Buffer; text:string };
+  const checkContentSize=(name:string,st:Awaited<ReturnType<typeof checked>>):{isDoc:boolean;ext:string}|undefined=>{
+    const ext=extname(name).toLowerCase();
+    if(wantDocs&&searchableDocExtensions.has(ext)){
+      if(st.size>BigInt(docCap(ext))){stats.oversize++;noteSkip(stats,"oversize");return undefined;}
+      return {isDoc:true,ext};
+    }
+    if(st.size>BigInt(fileCap)){stats.oversize++;return undefined;}
+    return {isDoc:false,ext};
+  };
+  const classifyContentBuffer=(name:string,b:Buffer):LoadedSearchFile=>{
+    if(!filters.regex){
+      const check=bufferMayMatch(b);
+      if(check==="binary")return {kind:"skipped",skipped:"binary"};
+      if(check==="miss")return {kind:"miss",name,b};
+    }
+    return {kind:"text",name,b,text:decode(b)};
+  };
+  const processContentItemUnrestricted=async(item:{p:string;name:string},budget:{used:number;waiters:(()=>void)[]}):Promise<LoadedSearchFile|null>=>{
+    const h=await open(item.p,"r");
+    let reserved=0;
+    try{
+      const st=await h.stat({bigint:true});
+      if(!st.isFile())return null;
+      const meta=checkContentSize(item.name,st);
+      if(!meta)return null;
+      if(!meta.isDoc&&!filters.regex&&st.size>BigInt(bufferedSearchMiB*1024*1024))return {kind:"stream",item,st};
+      const total=Number(st.size);
+      if(total===0)return {kind:"text",name:item.name,b:Buffer.alloc(0),text:""};
+      const maxBudget=32*1024*1024;
+      while(budget.used>0&&budget.used+total>maxBudget){
+        signal.throwIfAborted();
+        await new Promise<void>(resolve=>{
+          const wake=()=>{signal.removeEventListener("abort",wake);resolve();};
+          budget.waiters.push(wake);
+          signal.addEventListener("abort",wake,{once:true});
+        });
+        signal.throwIfAborted();
+      }
+      budget.used+=total;reserved=total;
+      const b=Buffer.allocUnsafe(total);
+      const off=await readHandleBytes(h,b,0,total,signal,!meta.isDoc);
+      if(off===-1)return {kind:"skipped",skipped:"binary"};
+      const data=b.subarray(0,off);
+      if(meta.isDoc)return {kind:"office",name:item.name,b:data,officeExt:meta.ext};
+      return classifyContentBuffer(item.name,data);
+    }finally{
+      await h.close();
+      if(reserved){
+        budget.used-=reserved;
+        const wake=budget.waiters.splice(0);
+        for(const fn of wake)fn();
+      }
+    }
+  };
+  const drainLoadedResults=async(loaded:PromiseSettledResult<LoadedSearchFile|null>[])=>{
+    for(const res of loaded){
+      signal.throwIfAborted();
+      if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
+      const value=res.value;
+      if(!value)continue;
+      if(value.kind==="stream"){
+        try{if(!await streamLiteral(value.item.p,value.item.name,value.st))return false;}
+        catch(e){signal.throwIfAborted();stats.streamSkipped=(stats.streamSkipped??0)+1;noteSkip(stats,classifySkip(e));}
+        continue;
+      }
+      if(value.kind==="skipped"){noteSkip(stats,value.skipped);continue;}
+      stats.filesRead=(stats.filesRead??0)+1;
+      stats.bytesRead=(stats.bytesRead??0)+value.b.length;
+      if(value.kind==="miss")continue;
+      if(value.kind==="office"){
+        try{
+          const hits=await filters.officeSearch!(value.name,value.b,value.officeExt,signal);
+          for(const hit of hits){if(!onMatch(hit))return false;}
+        }catch(e){if(signal.aborted)throw e;noteSkip(stats,"officeError");}
+        continue;
+      }
+      if(!filters.regex){if(!await publish(value.name,value.text))return false;continue;}
+      if(!value.b.length)continue;
+      const f={name:value.name,data:value.b,text:value.text};
+      // BOMs, whole-file anchors and large inputs retain individual
+      // ripgrep semantics. Small ordinary files share an input batch.
+      if(isolated||value.text.startsWith("\ufeff")||value.b.length>maxBatch){
+        if(!await flush()||!await single(f))return false;
+      }else{
+        if(batch.length>=128||batchBytes+value.b.length+1>maxBatch){
+          if(!await flush())return false;
+        }
+        batch.push(f);batchBytes+=value.b.length+1;
+      }
+    }
+    return true;
+  };
+  const drainContentQueue=async(queue:{p:string;name:string}[])=>{
+    if(!queue.length)return true;
+    lastContentFlush=performance.now();
+    const items=queue.splice(0);
+    if(unrestrictedScan){
+      const budget={used:0,waiters:[] as (()=>void)[]};
+      for(let i=0;i<items.length;i+=64){
+        signal.throwIfAborted();
+        const loaded=await Promise.allSettled(items.slice(i,i+64).map(item=>processContentItemUnrestricted(item,budget)));
+        if(!await drainLoadedResults(loaded))return false;
+      }
+      return true;
+    }
+    // Validate in parallel, then bound simultaneous file contents by actual
+    // size. Small files keep the full IO concurrency; large files cannot
+    // allocate 32 times the configured per-file limit at once.
+    const inspected=await Promise.allSettled(items.map(async item=>({item,st:await checked(item.p)})));
+    const ready:{item:{p:string;name:string};st:Awaited<ReturnType<typeof checked>>;meta:{isDoc:boolean;ext:string}}[]=[];
+    for(const res of inspected){
+      signal.throwIfAborted();
+      if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
+      if(!res.value.st.isFile())continue;
+      const meta=checkContentSize(res.value.item.name,res.value.st);
+      if(meta)ready.push({...res.value,meta});
+    }
+    for(let i=0;i<ready.length;){
+      signal.throwIfAborted();
+      const group:typeof ready=[];
+      let total=0;
+      do{
+        const next=ready[i]!;
+        const size=Number(next.st.size);
+        if(group.length&&total+size>32*1024*1024)break;
+        group.push(next);total+=size;i++;
+      }while(i<ready.length);
+      const loaded=await Promise.allSettled(group.map(async ({item,st,meta}):Promise<LoadedSearchFile>=>{
+        if(meta.isDoc){
+          const {b}=await bytes(item.p,0,docCap(meta.ext),true,st,signal,false);
+          return {kind:"office",name:item.name,b,officeExt:meta.ext};
+        }
+        if(!filters.regex&&st.size>BigInt(bufferedSearchMiB*1024*1024))return {kind:"stream",item,st};
+        let b:Buffer;
+        try{({b}=await bytes(item.p,0,fileCap,true,st,signal,true));}
+        catch(e){if(e instanceof Refusal&&e.message.startsWith("Binary file."))return {kind:"skipped",skipped:"binary"};throw e;}
+        return classifyContentBuffer(item.name,b);
+      }));
+      if(!await drainLoadedResults(loaded))return false;
+    }
+    return true;
+  };
+  let lastFlush=performance.now(),lastContentFlush=lastFlush;
   try{
+    let initialStat:Awaited<ReturnType<typeof checked>>;
+    try{initialStat=await checked(initial);}
+    catch(e){
+      if(signal.aborted||e instanceof Refusal)throw e;
+      if((e as NodeJS.ErrnoException)?.code==="ENOENT")reject("Search path not found.");
+      throw e;
+    }
+    if(!initialStat.isDirectory()){
+      if(!initialStat.isFile())reject("Search path must be a regular file or directory.");
+      if(!contents)reject("Search path is a file, not a directory. Set in_content=true to search inside it.");
+      stats.scanned=1;
+      const completed=await reader.use(dirname(initial),async()=>{
+        if(!await drainContentQueue([{p:initial,name:workspacePath(initial)}]))return false;
+        return flush();
+      });
+      return completed;
+    }
     for(let di=0;di<dirs.length;di++){
       signal.throwIfAborted();
       const dir=dirs[di]!;
       const completed=await reader.use(dir,async()=>{
         signal.throwIfAborted();
-        await checked(dir);
+        if(!unrestrictedScan||di>0)await checked(dir);
         stats.directories=(stats.directories??0)+1;
         const depth=dir===initial?1:relative(initial,dir).split("\\").length+1;
         const descend=filters.depth===undefined||depth<filters.depth;
-        const contentQueue:{p:string;name:string}[]=[];
-        const drainContent=async()=>{
-          if(!contentQueue.length)return true;
-          const items=contentQueue.splice(0);
-          // Validate in parallel, then bound simultaneous file contents by actual
-          // size. Small files keep the full IO concurrency; large files cannot
-          // allocate 32 times the configured per-file limit at once.
-          const inspected=await Promise.allSettled(items.map(async item=>({item,st:await checked(item.p)})));
-          const ready:{item:{p:string;name:string};st:Awaited<ReturnType<typeof checked>>}[]=[];
-          for(const res of inspected){
-            signal.throwIfAborted();
-            if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
-            if(!res.value.st.isFile())continue;
-            const ext=extname(res.value.item.name).toLowerCase();
-            if(wantDocs&&searchableDocExtensions.has(ext)){
-              if(res.value.st.size>BigInt(docCap(ext))){stats.oversize++;noteSkip(stats,"oversize");continue;}
-              ready.push(res.value);continue;
-            }
-            if(res.value.st.size>BigInt(fileCap)){stats.oversize++;continue;}
-            ready.push(res.value);
-          }
-          async function* readBatches(){
-            for(let i=0;i<ready.length;){
-              signal.throwIfAborted();
-              const group:typeof ready=[];
-              let total=0;
-              do{
-                const next=ready[i]!;
-                const size=Number(next.st.size);
-                if(group.length&&total+size>32*1024*1024)break;
-                group.push(next);total+=size;i++;
-              }while(i<ready.length);
-              type LoadedSearchFile =
-                | { stream:typeof ready[number]; skipped?:undefined }
-                | { skipped: "binary"; name?: undefined; b?: undefined; text?: undefined; officeExt?: undefined }
-                | { name: string; b: Buffer; officeExt: string; skipped?: undefined; text?: undefined }
-                | { name: string; b: Buffer; text: string; skipped?: undefined; officeExt?: undefined };
-              yield await Promise.allSettled(group.map(async ({item,st}):Promise<LoadedSearchFile>=>{
-                const ext=extname(item.name).toLowerCase();
-                if(wantDocs&&searchableDocExtensions.has(ext)){
-                  const {b}=await bytes(item.p,0,docCap(ext),true,st,signal,false);
-                  return {name:item.name,b,officeExt:ext};
-                }
-                if(!filters.regex&&st.size>BigInt(bufferedSearchMiB*1024*1024))return {stream:{item,st}};
-                let b:Buffer;
-                try{({b}=await bytes(item.p,0,fileCap,true,st,signal,true));}
-                catch(e){if(e instanceof Refusal&&e.message.startsWith("Binary file."))return {skipped:"binary"};throw e;}
-                return {name:item.name,b,text:decode(b)};
-              }));
-            }
-          }
-          for await(const loaded of readBatches())for(const res of loaded){
-            signal.throwIfAborted();
-            if(res.status==="rejected"){noteSkip(stats,classifySkip(res.reason));continue;}
-            const value=res.value;
-            if(!value)continue;
-            if("stream" in value){
-              const {item,st}=value.stream;
-              try{if(!await streamLiteral(item.p,item.name,st))return false;}
-              catch(e){signal.throwIfAborted();stats.streamSkipped=(stats.streamSkipped??0)+1;noteSkip(stats,classifySkip(e));}
-              continue;
-            }
-            if(value.skipped){noteSkip(stats,value.skipped);continue;}
-            stats.filesRead=(stats.filesRead??0)+1;
-            stats.bytesRead=(stats.bytesRead??0)+value.b.length;
-            if(value.officeExt){
-              try{
-                const hits=await filters.officeSearch!(value.name,value.b,value.officeExt,signal);
-                for(const hit of hits){if(!onMatch(hit))return false;}
-              }catch(e){if(signal.aborted)throw e;noteSkip(stats,"officeError");}
-              continue;
-            }
-            if(value.text===undefined)continue;
-            if(!filters.regex){if(!await publish(value.name,value.text))return false;continue;}
-            if(!value.b.length)continue;
-            const f={name:value.name,data:value.b,text:value.text};
-            // BOMs, whole-file anchors and large inputs retain individual
-            // ripgrep semantics. Small ordinary files share an input batch.
-            if(isolated||value.text.startsWith("\ufeff")||value.b.length>maxBatch){
-              if(!await flush()||!await single(f))return false;
-            }else{
-              if(batch.length>=128||batchBytes+value.b.length+1>maxBatch){
-                if(!await flush())return false;
-              }
-              batch.push(f);batchBytes+=value.b.length+1;
-            }
-          }
-          return true;
-        };
+        const contentQueue=unrestrictedScan?sharedContentQueue:[];
+        const drainContent=()=>drainContentQueue(contentQueue);
+        const contentDue=()=>contentQueue.length>=(unrestrictedScan?64:32)||(unrestrictedScan&&contentQueue.length>0&&performance.now()-lastContentFlush>=250);
         for await(const entry of await opendir(dir,{bufferSize:128})) {
           signal.throwIfAborted();
           // Slow disks should not collapse batching into one native process per file.
@@ -1872,12 +1994,13 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
           if(entry.isSymbolicLink()){noteSkip(stats,"symlink");continue;}
           if(entry.isDirectory()&&excluded.has(entry.name.toLowerCase()))continue;
           if(!filters.includeHidden&&entry.name.startsWith(".")&&!(entry.isDirectory()?ordinaryHiddenDirectory(entry.name):ordinaryDotFile(entry.name))){
-            if(!isUnrestricted())continue;
+            if(!unrestrictedScan)continue;
           }
           const lowerExt=entry.isFile()?extname(entry.name).toLowerCase():"";
           if(entry.isFile()&&extensions.size&&!extensions.has(lowerExt))continue;
           if(contents&&entry.isFile()&&!explicitTarget&&knownBinaryExtensions.has(lowerExt)){noteSkip(stats,"binary");continue;}
           if(contents&&entry.isFile()&&!wantDocs&&searchableDocExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
+          if(!contents&&filters.nameOnly&&!filters.regex&&!filters.globs?.length&&!filters.excludeGlobs?.length&&entry.isFile()&&matchAt(entry.name)<0)continue;
           try {
             const full=join(dir,entry.name);
             if(glob(full,filters.excludeGlobs))continue;
@@ -1887,7 +2010,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             const value=filters.nameOnly?entry.name:name;
             const found=!contents&&included&&(filters.regex||matchAt(value)>=0);
             if(!entry.isDirectory()&&!contents&&!found)continue;
-            const p=file(name,true);
+            const p=unrestrictedScan?full:file(name,true);
             if(entry.isDirectory()){
               if(descend)dirs.push(p);
               if(!found||extensions.size)continue;
@@ -1899,17 +2022,17 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
             }
             if(contents && entry.isFile() && included){
               contentQueue.push({p,name});
-              if(contentQueue.length>=32 && !await drainContent())return false;
+              if(contentDue() && !await drainContent())return false;
               continue;
             }
             const st=await checked(p);
             if(contents && st.isFile() && included) {
               contentQueue.push({p,name});
-              if(contentQueue.length>=32 && !await drainContent())return false;
+              if(contentDue() && !await drainContent())return false;
             }
           } catch(e) {if(signal.aborted) throw e;stats.skipped++;}
         }
-        if(!await drainContent())return false;
+        if((!unrestrictedScan||contentDue())&&!await drainContent())return false;
         return flushNames();
       }).catch(e=>{
         if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
@@ -1919,6 +2042,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
       });
       if(!completed)return false;
     }
+    if(unrestrictedScan&&!await drainContentQueue(sharedContentQueue))return false;
     return await flush();
   }finally{reader.close();}
 }

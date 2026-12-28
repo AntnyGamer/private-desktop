@@ -8,7 +8,7 @@ import { supervise } from "./supervisor.ts";
 import {consoleMessage} from "./presentation.ts";
 import { once } from "node:events";
 import { startBridge } from "./bridge.ts";
-import { checkExecutable, clientOptions, doctor, ready, runClient, testId } from "./tunnel.ts";
+import { checkExecutable, clientOptions, doctor, probeReady, runClient, testId } from "./tunnel.ts";
 import { REQUIRED_NODE_DIR, REQUIRED_RIPGREP_DIR, REQUIRED_TUNNEL_DIR } from "./runtime-config.ts";
 import { buildDiagnosticsReport } from "./diagnostics-report.ts";
 
@@ -363,7 +363,7 @@ async function main() {
     const ok=await supervise({
       verify:verifyBeforeLaunch,
       launch:attempt=>client=runClient(config!,join(session,"health-"+attempt+".url"),audit),
-      ready:(attempt,signal)=>ready(join(session,"health-"+attempt+".url"),signal),
+      probeReady:(attempt,signal)=>probeReady(join(session,"health-"+attempt+".url"),signal),
       signal:controller.signal,audit,persistent:unattended
     });
     if(!ok)process.exitCode=1;

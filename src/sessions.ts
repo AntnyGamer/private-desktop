@@ -2,7 +2,7 @@ import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { promisify,stripVTControlCharacters } from "node:util";
-import { helper, env, getTerminalEnv, root, DirectoryUnavailable, policy, reject, redact, file, base, isUnrestricted } from "./local.ts";
+import { helper, env, getTerminalEnv, root, DirectoryUnavailable, policy, reject, redact, file, base, isUnrestricted, setChildRef } from "./local.ts";
 import { hardenedReadOnlyEnv, resolveOpenSsh, resolvePowerShell } from "./env.ts";
 import {join} from "node:path";
 import { getProcessWaitLimit } from "./vendor/desktop-commander/wait.ts";
@@ -11,9 +11,26 @@ type Mode="powershell"|"cmd"|"ssh";
 type StreamTail={text:string;turn:number};
 type Session={
   id:string; mode:Mode; child:ChildProcessWithoutNullStreams; created:number;
-  text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; stopReason?:"requested"|"session_limit"|"cancelled"; limitTimer?:ReturnType<typeof setTimeout>; pruneTimer?:ReturnType<typeof setTimeout>; changed:EventEmitter;
+  text:string; dropped:number; done:boolean; status:number|null; finished?:number; firstOutput?:number; lastOutput?:number; shareOutput?:boolean; shareFrom:number; native:boolean; inputRevision:number; inputBusy?:boolean; launchFailed?:boolean; emptyReads:number; stopReason?:"requested"|"session_limit"|"cancelled"; limitTimer?:ReturnType<typeof setTimeout>; pruneTimer?:ReturnType<typeof setTimeout>; changed:EventEmitter;
   streams:{stdout:StreamTail;stderr:StreamTail}; lastInput?:string;
 };
+type StandbyPowerShell={
+  child:ChildProcessWithoutNullStreams; cwd:string; hardened:boolean;
+  started:boolean; dead:boolean; idleTimer?:ReturnType<typeof setTimeout>;
+  ready:ReturnType<typeof Promise.withResolvers<void>>;
+  onStderr:(chunk:string)=>void; onClose:(code:number|null)=>void; onError:()=>void;
+  earlyStderr:string;
+};
+const standbyIdleMs=60_000;
+const standbyBootstrap="$__pd = [Console]::In.ReadLine(); if ($null -eq $__pd) { exit 0 }; $__cmd = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($__pd)); Remove-Variable __pd; $__sb = [scriptblock]::Create($__cmd + [char]10 + 'if (-not $?) { exit 1 }'); & $__sb";
+function matchesStandby(s:StandbyPowerShell,cwd:string,hardened:boolean){
+  return s.hardened===hardened&&s.cwd.toLowerCase()===cwd.toLowerCase();
+}
+function handleHandshakeStderr(chunk:string,onInvalid:()=>void,onStarted:()=>void,onText:(rest:string)=>void){
+  if(chunk.charCodeAt(0)!==1){onInvalid();return;}
+  onStarted();
+  if(chunk.length>1)onText(chunk.slice(1));
+}
 export const defaultTerminalChars=24000;
 const capacity=policy.outputKiB*1024;
 const trimSlack=Math.min(1024*1024,Math.max(32768,Math.floor(capacity/4)));
@@ -113,8 +130,87 @@ async function writeInput(s:Session,text:string,signal:AbortSignal){
 export class Sessions {
   entries = new Map<string,Session>();
   closing=false;
+  private standby?:StandbyPowerShell;
   private deliveryTurn=0;
   private deliveryTurnOpen=false;
+  private detachStandby(s:StandbyPowerShell){
+    if(this.standby===s)this.standby=undefined;
+    if(s.idleTimer){clearTimeout(s.idleTimer);s.idleTimer=undefined;}
+    s.child.stderr.off("data",s.onStderr);
+    s.child.off("close",s.onClose);
+    s.child.off("error",s.onError);
+  }
+  private clearStandby(){
+    const s=this.standby;
+    if(!s)return;
+    s.dead=true;
+    this.detachStandby(s);
+    try{s.child.kill();}catch{}
+  }
+  async releaseStandby(){
+    const s=this.standby;
+    if(!s)return;
+    const alive=s.child.exitCode===null&&s.child.signalCode===null;
+    if(alive)setChildRef(s.child,true);
+    const ac=alive?new AbortController():undefined;
+    const timer=ac?setTimeout(()=>ac.abort(),1500):undefined;
+    const exited=ac?once(s.child,"close",{signal:ac.signal}).catch(()=>{}):undefined;
+    this.clearStandby();
+    try{await exited;}finally{if(timer)clearTimeout(timer);}
+  }
+  private warmStandby(cwd:string,hardened:boolean){
+    if(this.closing)return;
+    const existing=this.standby;
+    if(existing&&!existing.dead&&matchesStandby(existing,cwd,hardened))return;
+    this.clearStandby();
+    try{
+      const bin=resolvePowerShell(env);
+      const args='-NoLogo -NoProfile -NonInteractive -Command "'+standbyBootstrap+'"';
+      const sessionEnv=hardened?hardenedReadOnlyEnv(getTerminalEnv()):getTerminalEnv();
+      const child=spawn(helper,["guarded-session",bin,args,cwd],{cwd:base,env:sessionEnv,windowsHide:true});
+      const ready=Promise.withResolvers<void>();
+      let standby!:StandbyPowerShell;
+      const failIdle=(err:unknown)=>{
+        standby.dead=true;
+        this.detachStandby(standby);
+        if(!standby.started)standby.ready.reject(err);
+      };
+      const onStderr=(chunk:string)=>{
+        if(!standby.started){
+          handleHandshakeStderr(chunk,()=>{standby.dead=true;try{child.kill();}catch{};},()=>{standby.started=true;standby.ready.resolve();},rest=>{standby.earlyStderr+=rest;});
+          return;
+        }
+        if(chunk)standby.earlyStderr+=chunk;
+      };
+      const onError=()=>failIdle(new Error("Terminal process failed to start."));
+      const onClose=(code:number|null)=>failIdle(code===2?new DirectoryUnavailable():new Error("Terminal process failed to start."));
+      standby={child,cwd,hardened,started:false,dead:false,ready,onStderr,onClose,onError,earlyStderr:""};
+      // Prevent unhandled rejection if a standby dies while idle before being claimed.
+      standby.ready.promise.catch(()=>{});
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8").on("data",onStderr);
+      child.stdin.on("error",()=>{});
+      child.once("error",onError);
+      child.once("close",onClose);
+      const timer=setTimeout(()=>{if(this.standby===standby)this.clearStandby();},standbyIdleMs);
+      timer.unref();
+      standby.idleTimer=timer;
+      setChildRef(child,false);
+      this.standby=standby;
+    }catch{}
+  }
+  private claimStandby(directory:string,hardened:boolean){
+    const s=this.standby;
+    if(!s)return undefined;
+    if(s.dead||s.child.exitCode!==null||s.child.signalCode!==null||!s.child.stdin.writable||!matchesStandby(s,directory,hardened)){
+      // Release a stale or mismatched standby immediately so it stops holding the prior cwd.
+      this.clearStandby();
+      return undefined;
+    }
+    this.detachStandby(s);
+    setChildRef(s.child,true);
+    return s;
+  }
   private currentTurn(){
     if(!this.deliveryTurnOpen){
       this.deliveryTurnOpen=true;
@@ -182,17 +278,18 @@ export class Sessions {
     const {native,bin,args,directory}=this.validateStart(mode,command,host,cwd,terminal);
     const program=native?process.execPath:bin;
     const parameters=native?'"'+join(base,"src","pty-worker.ts")+'"':args;
-    const sessionEnv=mode==="ssh"?env:readOnlyHardening?hardenedReadOnlyEnv(getTerminalEnv()):getTerminalEnv();
+    const useStandby=!native&&mode==="powershell"&&command!==undefined&&command.length>0;
+    const claimed=useStandby?this.claimStandby(directory,readOnlyHardening):undefined;
     // No await between the capacity check and reserving this session.
-    const child=spawn(helper,["guarded-session",program,parameters,directory],{
-      cwd:base,env:sessionEnv,windowsHide:true
+    const child=claimed?claimed.child:spawn(helper,["guarded-session",program,parameters,directory],{
+      cwd:base,env:mode==="ssh"?env:readOnlyHardening?hardenedReadOnlyEnv(getTerminalEnv()):getTerminalEnv(),windowsHide:true
     });
-    const ready=Promise.withResolvers<void>();
-    let started=false;
+    const ready=claimed?claimed.ready:Promise.withResolvers<void>();
+    let started=claimed?.started??false;
     const changed=new EventEmitter();
     changed.setMaxListeners(0);
     const record:Session={id:randomUUID(),mode,child,created:began,text:"",dropped:0,
-      done:false,status:null,native,inputRevision:0,shareFrom:0,shareOutput:isUnrestricted()?shareOutput:shareOutput&&mode!=="ssh",changed,
+      done:false,status:null,native,inputRevision:0,shareFrom:0,shareOutput:isUnrestricted()?shareOutput:shareOutput&&mode!=="ssh",emptyReads:0,changed,
       streams:{stdout:{text:"",turn:0},stderr:{text:"",turn:0}}};
     this.entries.set(record.id,record);
     const append=(data:string,stream:"stdout"|"stderr"="stdout")=>{
@@ -209,18 +306,20 @@ export class Sessions {
       }
       record.changed.emit("output");
     };
+    if(claimed?.earlyStderr)append(claimed.earlyStderr,"stderr");
     child.stdout.setEncoding("utf8").on("data",(chunk:string)=>append(chunk,"stdout"));
     child.stderr.setEncoding("utf8").on("data",(chunk:string)=>{
       if(!started){
-        if(chunk.charCodeAt(0)!==1){child.kill();return;}
-        started=true;
-        ready.resolve();
-        chunk=chunk.slice(1);
+        handleHandshakeStderr(chunk,()=>{child.kill();},()=>{started=true;ready.resolve();},rest=>append(rest,"stderr"));
+        return;
       }
       if(chunk)append(chunk,"stderr");
     });
-    child.stdin.on("error",()=>{});
+    if(!claimed)child.stdin.on("error",()=>{});
     if(native)child.stdin.write(JSON.stringify({shell:mode,command,cols,rows,bin})+"\n");
+    else if(claimed){
+      child.stdin.write(Buffer.from(command!,"utf16le").toString("base64")+"\n");
+    }
     child.on("error",()=>{record.launchFailed=true;append("[Launch failed]");});
     const timer=setTimeout(()=>{record.stopReason="session_limit";child.kill();},(policy.processMinutes??policy.sessionMinutes)*60000);
     timer.unref();
@@ -256,6 +355,9 @@ export class Sessions {
       clearTimeout(watchdog);
       signal.removeEventListener("abort",cancelLaunch);
     }
+    // Pre-warm a single fresh standby for the next local PowerShell command so
+    // sequential calls skip pwsh.exe cold boot (~400ms) with full process isolation.
+    if(useStandby&&!this.closing&&!signal.aborted)this.warmStandby(directory,readOnlyHardening);
     try { return await this.output(s.id,0,wait,signal,waitFor,options.maxChars,undefined,false,options); }
     catch(e) { if(!s.done){s.stopReason="cancelled";s.child.kill();} throw e; }
   }
@@ -354,15 +456,21 @@ export class Sessions {
       filteredMeta={matchedLines:kept.length,totalLines:lines.length};
       output=kept.join("\n");
     }
+    const waitedMs=Math.round(performance.now()-began);
+    if(!s.done&&output===""&&waitedMs>0)s.emptyReads++;
+    else if(output.length>0||s.done)s.emptyReads=0;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       ...(filteredMeta?{filtered:true,...filteredMeta}:{}),
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
       state:s.done?(s.launchFailed?"launch_failed":s.stopReason||s.status===null?"terminated":s.status===0?"completed":"failed"):"running",
-      possiblePrompt:promptDetected,promptKind,waitFor,waitSatisfied:satisfied(),waitedMs:Math.round(performance.now()-began),
+      possiblePrompt:promptDetected,promptKind,waitFor,waitSatisfied:satisfied(),waitedMs,
+      ...(!s.done&&s.emptyReads>=2?{emptyPolls:s.emptyReads}:{}),
       inputOpen:!s.done&&!s.stopReason&&s.child.stdin.writable,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
       elapsedMs:(s.finished??Date.now())-s.created,
       note:s.done?(s.launchFailed?"Process launch failed.":s.stopReason?"Process ended after "+s.stopReason+".":s.status===0?"Process exited successfully.":s.status===null?"Process terminated without an exit code.":"Process returned a nonzero exit code."):
-        promptKind==="sensitive_input"?"Output resembles a sensitive-input prompt. Do not send credentials or verification codes.":promptDetected?"Output resembles an interactive prompt; this is not confirmation that input is required.":"Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
+        promptKind==="sensitive_input"?"Output resembles a sensitive-input prompt. Do not send credentials or verification codes.":promptDetected?"Output resembles an interactive prompt; this is not confirmation that input is required.":
+        (output===""&&waitedMs>=5000)?"Process is still running with no new output. Use a larger wait_ms (up to 60000) with wait_for=exit to avoid repeated short polls, or call stop_process to cancel.":
+        "Process is still running. Use next as the output cursor; wait_for=exit waits for completion within wait_ms."};
   }
   inputState(id:string){
     const s=this.get(id);
@@ -410,6 +518,7 @@ export class Sessions {
   }
   close() {
     this.closing=true;
+    this.clearStandby();
     for (const s of this.entries.values()){
       if(s.limitTimer){clearTimeout(s.limitTimer);s.limitTimer=undefined;}
       if(s.pruneTimer){clearTimeout(s.pruneTimer);s.pruneTimer=undefined;}

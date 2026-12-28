@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, parse } from "node:path";
 
@@ -271,6 +271,8 @@ type RegistryEnvSnapshot = {
 };
 
 let cachedRegistry: RegistryEnvSnapshot | undefined;
+let refreshingRegistry = false;
+let registryGeneration = 0;
 
 function parseRegOutput(stdout: string): Map<string, string> {
   const values = new Map<string, string>();
@@ -282,14 +284,25 @@ function parseRegOutput(stdout: string): Map<string, string> {
   return values;
 }
 
+const REG_KEYS = [
+  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+  "HKCU\\Environment"
+] as const;
+const REG_QUERY_OPTIONS = {
+  encoding: "utf8" as const,
+  windowsHide: true,
+  timeout: 3000,
+  maxBuffer: 256 * 1024
+};
+
+function resolveRegExe(systemRoot: string): string | undefined {
+  const regExe = join(systemRoot, "System32", "reg.exe");
+  return isExecutableCandidate(regExe) ? regExe : undefined;
+}
+
 function queryRegKey(regExe: string, keyPath: string): Map<string, string> {
   try {
-    const result = spawnSync(regExe, ["query", keyPath], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 3000,
-      maxBuffer: 256 * 1024
-    });
+    const result = spawnSync(regExe, ["query", keyPath], REG_QUERY_OPTIONS);
     if (result.status !== 0 || !result.stdout) return new Map();
     return parseRegOutput(result.stdout);
   } catch {
@@ -297,13 +310,17 @@ function queryRegKey(regExe: string, keyPath: string): Map<string, string> {
   }
 }
 
-export function readWindowsRegistryEnv(systemRoot: string): RegistryEnvSnapshot {
-  const regExe = join(systemRoot, "System32", "reg.exe");
-  if (!isExecutableCandidate(regExe)) {
-    return { machinePath: [], userPath: [], vars: {}, capturedAt: Date.now() };
-  }
-  const hklm = queryRegKey(regExe, "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
-  const hkcu = queryRegKey(regExe, "HKCU\\Environment");
+function queryRegKeyAsync(regExe: string, keyPath: string): Promise<Map<string, string>> {
+  return new Promise(resolve => {
+    const child = execFile(regExe, ["query", keyPath], REG_QUERY_OPTIONS, (error, stdout) => {
+      if (error || !stdout) resolve(new Map());
+      else resolve(parseRegOutput(stdout));
+    });
+    child.unref();
+  });
+}
+
+function buildRegistrySnapshot(hklm: Map<string, string>, hkcu: Map<string, string>): RegistryEnvSnapshot {
   const split = (v?: string) => (v ? v.split(";") : []);
   const vars: Record<string, string> = {};
   for (const source of [hklm, hkcu]) {
@@ -322,11 +339,45 @@ export function readWindowsRegistryEnv(systemRoot: string): RegistryEnvSnapshot 
   };
 }
 
+export function readWindowsRegistryEnv(systemRoot: string): RegistryEnvSnapshot {
+  const regExe = resolveRegExe(systemRoot);
+  if (!regExe) {
+    return { machinePath: [], userPath: [], vars: {}, capturedAt: Date.now() };
+  }
+  return buildRegistrySnapshot(queryRegKey(regExe, REG_KEYS[0]), queryRegKey(regExe, REG_KEYS[1]));
+}
+
+function refreshRegistryInBackground(systemRoot: string) {
+  if (refreshingRegistry) return;
+  const regExe = resolveRegExe(systemRoot);
+  if (!regExe) return;
+  refreshingRegistry = true;
+  const gen = registryGeneration;
+  void Promise.all([
+    queryRegKeyAsync(regExe, REG_KEYS[0]),
+    queryRegKeyAsync(regExe, REG_KEYS[1])
+  ]).then(([hklm, hkcu]) => {
+    if (gen !== registryGeneration) return;
+    const next = buildRegistrySnapshot(hklm, hkcu);
+    if (next.machinePath.length || next.userPath.length || !cachedRegistry) {
+      cachedRegistry = next;
+    } else {
+      cachedRegistry.capturedAt = Date.now();
+    }
+  }).catch(() => {}).finally(() => {
+    refreshingRegistry = false;
+  });
+}
+
 function getRegistrySnapshot(systemRoot: string, refresh = false, ttlMs = DEFAULT_CACHE_TTL_MS): RegistryEnvSnapshot {
-  if (!refresh && cachedRegistry && Date.now() - cachedRegistry.capturedAt < ttlMs) {
+  if (refresh || !cachedRegistry) {
+    registryGeneration++;
+    cachedRegistry = readWindowsRegistryEnv(systemRoot);
     return cachedRegistry;
   }
-  cachedRegistry = readWindowsRegistryEnv(systemRoot);
+  if (Date.now() - cachedRegistry.capturedAt >= ttlMs) {
+    refreshRegistryInBackground(systemRoot);
+  }
   return cachedRegistry;
 }
 

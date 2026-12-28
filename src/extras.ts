@@ -243,7 +243,7 @@ export async function pdfSource(path:string,expected:string,remaining:number,sig
 }
 
 export const defaultSearchPage=100;
-type Search={id:string;resultLimit:number;controller:AbortController;rows:string[];costs:number[];size:number;done:boolean;truncated:boolean;error?:string;created:number;first?:number;finished?:number;stats:ScanStats;changed:EventEmitter;pruneTimer?:ReturnType<typeof setTimeout>;notifyTimer?:ReturnType<typeof setImmediate>};
+type Search={id:string;resultLimit:number;controller:AbortController;rows:string[];costs:number[];size:number;done:boolean;truncated:boolean;hasExclusions:boolean;error?:string;created:number;first?:number;finished?:number;stats:ScanStats;changed:EventEmitter;pruneTimer?:ReturnType<typeof setTimeout>;notifyTimer?:ReturnType<typeof setImmediate>};
 function searchTiming(s:Search){
   return {elapsedMs:(s.finished??Date.now())-s.created,firstResultMs:s.first===undefined?null:s.first-s.created};
 }
@@ -271,7 +271,8 @@ export class Searches {
     }
     const changed=new EventEmitter();
     changed.setMaxListeners(0);
-    const s:Search={id:randomUUID(),resultLimit,controller:new AbortController(),rows:[],costs:[],size:0,done:false,truncated:false,created:Date.now(),stats:{scanned:0,skipped:0,oversize:0},changed};
+    const hasExclusions=Boolean(filters.excludeDirectories?.length);
+    const s:Search={id:randomUUID(),resultLimit,controller:new AbortController(),rows:[],costs:[],size:0,done:false,truncated:false,hasExclusions,created:Date.now(),stats:{scanned:0,skipped:0,oversize:0},changed};
     this.entries.set(s.id,s);
     void (async()=>{
       try{
@@ -338,8 +339,9 @@ export class Searches {
       size+=cost;results.push(JSON.parse(s.rows[i]!));
     }
     const next=s.done && startIdx+results.length>=s.rows.length?null:startIdx+results.length;
+    const exclusionHint=!s.hasExclusions&&s.stats.scanned>=5000&&(!s.done||s.truncated)?" Pass exclude_directories (for example [\"node_modules\", \".git\", \"dist\"]) to narrow large trees.":"";
     return {search:id,resultLimit:s.resultLimit,results,offset:startIdx,next,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),
-      note:s.done?(s.truncated?"Search incomplete. Check result, time and memory limits, regex truncation and skipped or encrypted documents.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms."};
+      note:(s.done?(s.truncated?"Search incomplete. Check result, time and memory limits, regex truncation and skipped or encrypted documents.":"Search finished; skipped and oversize files are reported separately."):"Search running. Use get_more_search_results with next and wait_ms.")+exclusionHint};
   }
   list(){return Array.from(this.entries.values(),s=>({search:s.id,available:s.rows.length,done:s.done,truncated:s.truncated,error:s.error,...s.stats,...searchTiming(s),created:new Date(s.created).toISOString()}));}
   stop(id:string){const s=this.entries.get(id)??reject("Unknown search.");this.clearTimers(s);s.controller.abort();this.entries.delete(id);return {stopped:id};}

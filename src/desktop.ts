@@ -322,7 +322,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               if(name==="browser_open")browserSessions.validateOpen(args.url,args.additional_origins,args.headless,args.manual_sign_in);
               if(name==="browser_attach"){
                 if(args.list_tabs){if(args.url!==undefined)reject("Omit url when list_tabs=true.");}
-                else{if(args.offset)reject("offset requires list_tabs=true.");if(!args.url)reject("Provide url to attach, or set list_tabs=true.");browserSessions.validateAttach(args.url,args.match);}
+                else{if(args.offset)reject("offset requires list_tabs=true.");if(!args.url)reject("Provide url to attach, or set list_tabs=true.");browserSessions.validateAttach(args.url,args.match,args.engine,fullAccess||(routine&&args.share_screenshots));}
               }
               const resumeScope=name==="browser_resume"?browserSessions.validateResume(args.browser):undefined;
               if(name==="browser_action"){
@@ -450,7 +450,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 entry.operationMayHaveRun=data.phase==="output";
                 return ask(data.phase,data.preview);
               }
-              if((name==="browser_open"||name==="browser_attach")&&data&&typeof data==="object"&&"browser" in data&&typeof data.browser==="string")openedBrowser=data.browser;
+              if((name==="browser_open"||name==="browser_attach")&&data&&typeof data==="object"&&"browser" in data&&typeof data.browser==="string"&&!("reused" in data&&data.reused===true))openedBrowser=data.browser;
               if(["start_process","read_process_output","send_input"].includes(name)&&data&&typeof data==="object"&&"session" in data&&typeof data.session==="string")
                 entry.recoverySession=recoverSession=data.session;
               if(name==="start_search"&&data&&typeof data==="object"&&"search" in data&&typeof data.search==="string")entry.search=data.search;
@@ -652,10 +652,13 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     tool("transfer_file","Copy (streaming, SHA-256, limited by available space and call deadline) or move/rename up to 32 items without overwriting. Directory moves stay on one drive.",{mode:z.enum(["copy","move"]),background,...transferFields},false,
       async(a,s)=>{
         if(a.background&&(a.mode!=="copy"||a.additional?.length))reject("Only single-file copies support background transfer.");
-        return fileWork("copy",a.background,s,work=>a.additional?.length?transferBatch([a,...a.additional],a.mode==="move",work):a.mode==="move"?organize(a.path,a.destination,work):copyRegular(a.path,a.destination,work));
+        return fileWork("copy",a.background,s,async work=>{
+          if(a.mode==="move")await sessions.releaseStandby();
+          return a.additional?.length?transferBatch([a,...a.additional],a.mode==="move",work):a.mode==="move"?organize(a.path,a.destination,work):copyRegular(a.path,a.destination,work);
+        });
       });
     tool("start_process","Start PowerShell, cmd or SSH. Omit command for a persistent shell; use terminal=native for ConPTY. Local pipe commands wait for exit by default; native and SSH sessions wait for a prompt hint. Override wait_for as needed. UNRESTRICTED runs all commands/SSH automatically. ROUTINE runs recognized safe read-only diagnostics, gh/git reads (including safe compound chains) and owner-saved workspace commands automatically (plus supported GitHub CLI mutations if locally enabled); other commands need ChatGPT review. SSH uses an existing OpenSSH host or user@host without credentials.",{
-      shell:z.enum(["powershell","cmd","ssh"]),command:z.string().optional(),host:z.string().optional(),cwd:path.optional().describe("Local working directory (default: workspace)."),terminal:z.enum(["pipe","native"]).default("pipe"),columns:z.int().min(20).max(300).default(120),rows:z.int().min(5).max(100).default(30),...terminalPage,wait_for:z.enum(["output","exit","prompt","idle"]).optional().describe("Default: exit for local pipe commands, prompt for native/SSH, output otherwise."),share_text_output
+      shell:z.enum(["powershell","cmd","ssh"]),command:z.string().optional(),host:z.string().optional(),cwd:path.optional().describe("Local working directory (default: workspace)."),terminal:z.enum(["pipe","native"]).default("pipe"),columns:z.int().min(20).max(300).default(120),rows:z.int().min(5).max(100).default(30),...terminalPage,wait_ms:z.int().min(0).max(60000).default(5000).describe("Max wait ms."),wait_for:z.enum(["output","exit","prompt","idle"]).optional().describe("Default: exit for local pipe commands, prompt for native/SSH, output otherwise."),share_text_output
     },false,(a,s,_p,hardened)=>sessions.start(a.shell,a.command,a.host,a.wait_ms,s,a.wait_for??(a.terminal==="native"||a.shell==="ssh"?"prompt":a.command?"exit":"output"),fullAccess?true:!trusted&&a.share_text_output,a.cwd,a.terminal,a.columns,a.rows,outputOptions(a),hardened),true);
     tool("read_process_output","Read combined terminal output. Pass next as cursor; optional filter keeps matching lines (raw cursor unchanged) and clean_output strips echoed input/prompt noise.",{
       session,cursor:offset,...terminalPage,
@@ -730,7 +733,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
     }),false,true);
     tool("remove_directory","Remove an empty directory (permanent or Recycle Bin) or move a non-empty directory (up to 1000 entries, no symlinks) to the Windows Recycle Bin. Recursive permanent deletion is refused outside Unrestricted mode. Automatic in Unrestricted mode; otherwise requires ChatGPT approval.",{
       path,recursive:z.boolean().default(false),mode:z.enum(["recycle","permanent"]).default("recycle")
-    },false,(a,s)=>modify(s,()=>removeDirectory(a.path,a.recursive,a.mode,s)),false,true);
+    },false,(a,s)=>modify(s,async()=>{await sessions.releaseStandby();return removeDirectory(a.path,a.recursive,a.mode,s);}),false,true);
     tool("read_binary","Read a bounded base64 page of a regular file. Automatic in Routine/Unrestricted mode; requires approval in Review/Trust mode.",{path,byte_offset:offset,bytes:z.int().min(1).max(binaryPageBytes).default(12000)},true,
       async(a,s)=>{const {b,start,n,stamp}=await binary(a.path,a.byte_offset,a.bytes,false,s);return {path:a.path,size:n,stamp,next:start+b.length<n?start+b.length:null,base64:b.toString("base64")};},false,true);
     tool("write_binary","Write base64. Existing files require current sha256. For larger files send upload with total_bytes, content_sha256 and offset 0, then repeat with returned upload as id and next as offset. Only a verified complete file is committed. To cancel use the same metadata with cancel=true and empty base64. Chunks expire after 5 min idle and require review outside Unrestricted.",{path,base64:z.string().max(binaryWriteChars).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),sha256:hash,upload:uploadChunk.optional()},false,

@@ -225,6 +225,11 @@ export function consoleMessage(event:string, description?:string, detailed=false
       if(status&&status.startsWith("5")) return "⚠️ Upstream control plane returned HTTP "+status+suffix+" (service error); tunnel client retries automatically.";
       return "⚠️ Upstream control plane returned HTTP "+(status??"error")+suffix+"; check service status.";
     }
+    if(event.startsWith("tunnel.readiness_transient | ")) return;
+    if(event.startsWith("tunnel.readiness_reason | ")){
+      const reason=/\breason=([a-z0-9_]+)(?=\s|$)/.exec(event)?.[1]??"unknown";
+      return "Readiness probe failed ("+reason+"); waiting for tunnel client to recover.";
+    }
     if(event.startsWith("tunnel.poll_error | ")) return "⚠️ Tunnel polling error reported by tunnel client; retrying.";
     if(event.startsWith("tunnel.mcp_error | ")) return "⚠️ Tunnel MCP error reported by tunnel client.";
     if(event.startsWith("tunnel.connect_error | ")) return "⚠️ Tunnel connection error reported by tunnel client; retrying.";

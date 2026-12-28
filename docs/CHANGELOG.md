@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 1.4.2
+
+- **Tunnel diagnostics & resilience:** Added allowlisted failure reasons (`probeReady`) to local `/readyz` checks, required two consecutive failed probes before flipping a healthy tunnel to `waiting` (recording `tunnel.readiness_transient` and `tunnel.readiness_reason` keyed per event/reason), kept transient misses quiet in the console while formatting failure reasons cleanly, and removed the duplicate `ready` wiring in `start.ts`.
+- **Terminal & command startup:** Added a single-use pre-warmed PowerShell standby (matching `cwd` and hardening mode with exact cold `-EncodedCommand` exit-code parity) that cuts sequential PowerShell launch latency from ~560 ms to ~160 ms while keeping full process isolation; released stale standbys on `cwd` mismatch and before `transfer_file(mode="move")` and `remove_directory` so Windows directory handles are not held; raised `start_process` default `wait_ms` from 1,500 to 5,000; surfaced `emptyPolls` and polling guidance on repeated empty terminal waits; and switched stale-TTL Windows registry env refreshes to non-blocking background `reg.exe` queries with generation guarding.
+- **Browser attachment reuse:** Reused active matching attached tabs in `browser_attach` (with unified `matchesTabUrl` handling and single validation lookup) without reconnecting, and ensured aborts/errors after a reused attach never close the existing session.
+- **Search & directory performance:** Fixed `start_search` on single files and missing paths, added a fast raw-buffer prefilter for literal searches (with exact `U+212A` Kelvin-sign lower-case parity), batched unrestricted file reads in a 64-wide shared queue (flushing at 64 files or 250 ms) with shared `readHandleBytes` / `checkContentSize` / `classifyContentBuffer` helpers, added `exclude_directories` guidance on large unnarrowed searches, and skipped `stat()` before `offset` in unrestricted `browse()` listings.
+
 ## Version 1.4.0
 
 - Added `file_job` and `list_active(kind="jobs")` to inspect and cancel background copies and archive operations. Streamed copies no longer have a fixed 1 GiB ceiling. Chunked binary uploads verify offsets and the complete SHA-256 before writing.
