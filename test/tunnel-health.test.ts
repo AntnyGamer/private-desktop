@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {mkdtemp,writeFile,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {ready} from "../src/tunnel.ts";
+import {probeReady,ready} from "../src/tunnel.ts";
+import {supervise} from "../src/supervisor.ts";
+import {spawn} from "node:child_process";
 
 test("readiness checks reject invalid endpoints and bound the complete response lifecycle",{timeout:8000},async t=>{
   const dir=await mkdtemp(join(tmpdir(),"private-desktop-health-"));
@@ -48,4 +50,37 @@ test("a disconnect aborts an in-flight readiness request",{timeout:5000},async t
   await started.promise;
   stop.abort(new Error("Stopped by user"));
   await assert.rejects(check,/Stopped by user/);
+});
+
+test("probeReady reports allowlisted reasons and supervisor ignores a single transient miss",{timeout:5000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"private-desktop-probe-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,"health.url");
+  await writeFile(path,"http://127.0.0.1:1234");
+  const fetchMock=t.mock.method(globalThis,"fetch",async()=>new Response(null,{status:503}));
+  assert.deepEqual(await probeReady(path),{ok:false,reason:"http_503"});
+  fetchMock.mock.mockImplementation(async()=>{throw new TypeError("fetch failed");});
+  assert.deepEqual(await probeReady(path),{ok:false,reason:"network_error"});
+  const events:string[]=[];
+  const stop=new AbortController();
+  const sequence=[true,false,true,false,false,true];
+  let i=0;
+  const ok=await supervise({
+    launch:()=>spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore",windowsHide:true}),
+    ready:async()=>true,
+    probeReady:async()=>{
+      const next=sequence[i++];
+      if(i>=sequence.length)stop.abort();
+      return next?{ok:true}:{ok:false,reason:i===2?"http_503":"timeout"};
+    },
+    signal:stop.signal,audit:e=>events.push(e),sleep:async()=>{}
+  });
+  assert.equal(ok,true);
+  assert.deepEqual(events.filter(e=>e==="tunnel.waiting"||e==="tunnel.ready"||e.startsWith("tunnel.readiness_")),[
+    "tunnel.ready",
+    "tunnel.readiness_transient | reason=http_503",
+    "tunnel.readiness_transient | reason=timeout",
+    "tunnel.waiting",
+    "tunnel.readiness_reason | reason=timeout"
+  ]);
 });

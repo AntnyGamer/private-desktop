@@ -570,11 +570,33 @@ export class BrowserSessions{
       this.opening=false;this.openingAbort=undefined;this.openingDone=undefined;finished();
     }
   }
-  validateAttach(url:string,match:"address"|"origin"="address"){
-    this.assertCanOpen();
+  private matchesTabUrl(currentUrl:string,primary:URL,match:"address"|"origin"){
+    if(match==="origin")return safeOrigin(currentUrl)===primary.origin;
+    const stripSlash=(value:string)=>value.length>1&&value.endsWith("/")?value.slice(0,-1):value;
+    const actualAddr=displayUrl(currentUrl);
+    if(this.unrestricted&&(primary.search||primary.hash)){
+      let actual:URL;
+      try{actual=new URL(currentUrl);}catch{return false;}
+      return stripSlash(actualAddr)===stripSlash(displayUrl(primary.href))&&actual.search===primary.search&&(!primary.hash||actual.hash===primary.hash);
+    }
+    return stripSlash(actualAddr)===stripSlash(primary.href);
+  }
+  private parseAttachUrl(url:string,match:"address"|"origin"){
     const u=checkedUrl(url,this.unrestricted);
     if(!this.unrestricted&&(u.search||u.hash||redact(u.href)!==u.href))reject("Choose the existing HTTPS tab address without query parameters or a fragment.");
     if(match==="origin"&&u.pathname!=="/")reject(this.unrestricted?"Origin matching requires the bare origin without a path.":"Origin matching requires the HTTPS origin without a path.");
+    return u;
+  }
+  private findReusableAttach(engine:NativeEngine,primary:URL,match:"address"|"origin",shareScreenshots:boolean){
+    const e=this.entry;
+    if(!e||!e.attached||this.opening||this.closing||e.expires<=Date.now()||e.maxExpires<=Date.now()||!e.browser.isConnected()||e.page.isClosed())return undefined;
+    if(e.engine!==engine||e.shareScreenshots!==shareScreenshots||e.manualSignIn)return undefined;
+    return this.matchesTabUrl(e.page.url(),primary,match)?e:undefined;
+  }
+  validateAttach(url:string,match:"address"|"origin"="address",engine?:NativeEngine,shareScreenshots?:boolean){
+    const u=this.parseAttachUrl(url,match);
+    if(engine!==undefined&&shareScreenshots!==undefined&&this.findReusableAttach(engine,u,match,shareScreenshots))return u;
+    this.assertCanOpen();
     return u;
   }
   async listTabs(engine:NativeEngine,signal:AbortSignal,offset=0){
@@ -629,8 +651,16 @@ export class BrowserSessions{
   }
   async attach(engine:NativeEngine,url:string,signal:AbortSignal,match:"address"|"origin"="address",shareScreenshots=false,reuseId?:string,keepMaxExpires?:number){
     signal.throwIfAborted();
-    const primary=reuseId?checkedUrl(url,this.unrestricted):this.validateAttach(url,match);
-    if(reuseId)this.assertCanOpen();
+    const primary=reuseId?checkedUrl(url,this.unrestricted):this.parseAttachUrl(url,match);
+    if(!reuseId){
+      const existing=this.findReusableAttach(engine,primary,match,shareScreenshots);
+      if(existing){
+        this.touchSession(existing);
+        return {browser:existing.id,origin:existing.origin,url:this.shownUrl(existing.page.url()),attached:true,engine,isolated:false,expires:new Date(existing.expires).toISOString(),maxExpires:new Date(existing.maxExpires).toISOString(),idleMinutes:attachedMinutes.idle,shareScreenshots,reused:true,
+          note:"Reused the active connection to the matching signed-in tab without re-attaching."};
+      }
+    }
+    this.assertCanOpen();
     this.opening=true;
     const localAbort=new AbortController();this.openingAbort=localAbort;
     signal=AbortSignal.any([signal,localAbort.signal]);
@@ -642,17 +672,7 @@ export class BrowserSessions{
       signal.throwIfAborted();
       // Do not expose tab inventory or attach to arbitrary contexts. Only the
       // uniquely matching requested tab becomes available to the tool layer.
-      const stripSlash=(value:string)=>value.length>1&&value.endsWith("/")?value.slice(0,-1):value;
-      const matchesAddress=(page:Page)=>{
-        if(page.isClosed())return false;
-        const address=displayUrl(page.url());
-        if(match==="origin")return safeOrigin(address)===primary.origin;
-        if(this.unrestricted&&(primary.search||primary.hash)){
-          const actual=new URL(page.url());
-          return stripSlash(address)===stripSlash(displayUrl(primary.href))&&actual.search===primary.search&&(!primary.hash||actual.hash===primary.hash);
-        }
-        return address===primary.href||stripSlash(address)===stripSlash(primary.href);
-      };
+      const matchesAddress=(page:Page)=>!page.isClosed()&&this.matchesTabUrl(page.url(),primary,match);
       const matches=browser.contexts().flatMap(c=>c.pages()).filter(matchesAddress);
       const schemeLabel=this.unrestricted?"HTTP/HTTPS":"HTTPS";
       if(matches.length===0)throw new BrowserFailure("attach","no_matching_tab","local_refusal",

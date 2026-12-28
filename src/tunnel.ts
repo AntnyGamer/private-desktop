@@ -231,15 +231,37 @@ export function runClient(config: Options, healthFile: string, onDiagnostic?: (e
   return child;
 }
 
-export async function ready(healthFile: string, stop?: AbortSignal) {
+export type ReadinessResult = {
+  ok: boolean;
+  reason?: "health_file_error" | "invalid_health_url" | "timeout" | "network_error" | "http_503" | "http_5xx" | "http_4xx" | "http_other";
+};
+
+export async function probeReady(healthFile: string, stop?: AbortSignal): Promise<ReadinessResult> {
   return runWithAbortableTimeout(async deadline => {
     const signal = stop ? AbortSignal.any([stop, deadline]) : deadline;
     signal.throwIfAborted();
-    const url = (await readFile(healthFile, {encoding: "utf8", signal})).trim();
-    const port = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(url)?.[1];
-    if (!port || Number(port) > 65535) return false;
-    const r = await fetch(url + "/readyz", { signal, redirect: "error" });
-    await r.body?.cancel();
-    return r.ok;
+    let raw: string;
+    try {
+      raw = (await readFile(healthFile, { encoding: "utf8", signal })).trim();
+    } catch (error) {
+      if (stop?.aborted) throw error;
+      return { ok: false, reason: "health_file_error" };
+    }
+    const port = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(raw)?.[1];
+    if (!port || Number(port) > 65535) return { ok: false, reason: "invalid_health_url" };
+    try {
+      const r = await fetch(raw + "/readyz", { signal, redirect: "error" });
+      await r.body?.cancel();
+      if (r.ok) return { ok: true };
+      const reason = r.status === 503 ? "http_503" : r.status >= 500 ? "http_5xx" : r.status >= 400 ? "http_4xx" : "http_other";
+      return { ok: false, reason };
+    } catch (error) {
+      if (stop?.aborted) throw error;
+      return { ok: false, reason: "network_error" };
+    }
   }, 2000, "Local readiness");
+}
+
+export async function ready(healthFile: string, stop?: AbortSignal) {
+  return (await probeReady(healthFile, stop)).ok;
 }

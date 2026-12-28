@@ -7,7 +7,6 @@ export const restartDelay=(failures:number)=>Math.min(30000,1000*2**Math.max(0,f
 export async function supervise(options:{
   launch:(attempt:number)=>ChildProcess;
   verify?:()=>Promise<void>;
-  ready:(attempt:number, signal:AbortSignal)=>Promise<boolean>;
   signal:AbortSignal;
   audit:Audit;
   sleep?:(ms:number,value:undefined,options:{signal:AbortSignal})=>Promise<unknown>;
@@ -15,7 +14,10 @@ export async function supervise(options:{
   maxFailures?:number;
   unreadyMs?:number;
   persistent?:boolean;
-}){
+}&(
+  | { ready:(attempt:number, signal:AbortSignal)=>Promise<boolean>; probeReady?:(attempt:number, signal:AbortSignal)=>Promise<{ok:boolean;reason?:string}> }
+  | { ready?:(attempt:number, signal:AbortSignal)=>Promise<boolean>; probeReady:(attempt:number, signal:AbortSignal)=>Promise<{ok:boolean;reason?:string}> }
+)){
   const {signal,audit}=options;
   const sleep=options.sleep??pause;
   const persistent=options.persistent===true;
@@ -66,25 +68,56 @@ export async function supervise(options:{
     const closed=new Promise<void>(resolve=>{closeResolve=resolve;});
     child.once("error",()=>{audit("tunnel.process_error | attempt="+current);});
     child.once("close",(code,reason)=>{ended=true;exitCode=code;exitSignal=reason;closeResolve();});
-    let readySince:number|undefined,unreadySince=performance.now(),last:boolean|undefined,waiting=0,shutdownFailed=false;
-    let lastCheck=Date.now();
+    let readySince:number|undefined,unreadySince=performance.now(),last:boolean|undefined,waiting=0,transientMiss=0,shutdownFailed=false;
+    let lastCheck=Date.now(),lastReasonTime=0,lastReason="";
     const wake=new AbortController();
     void closed.then(()=>wake.abort());
     const waitSignal=AbortSignal.any([signal,wake.signal]);
+    const checkReady=async():Promise<{ok:boolean;reason?:string}>=>{
+      try{
+        if(options.probeReady)return await options.probeReady(current,waitSignal);
+        return {ok:await options.ready!(current,waitSignal)};
+      }catch(error){
+        const timeout=error instanceof Error&&/timed out/i.test(error.message);
+        return {ok:false,reason:timeout?"timeout":"probe_error"};
+      }
+    };
+    const emitReason=(event:string,reason?:string)=>{
+      if(!reason)return;
+      const now=Date.now(),key=event+":"+reason;
+      if(key===lastReason&&now-lastReasonTime<15000)return;
+      lastReason=key;lastReasonTime=now;
+      audit(event+" | reason="+reason);
+    };
     try{
       while(!waitSignal.aborted){
-        const ok=await options.ready(current,waitSignal).catch(()=>false);
+        const result=await checkReady();
+        const ok=result.ok;
         if(waitSignal.aborted)break;
         // A suspended PC has not had a chance to reconnect. Count time from
         // the first fresh check, without discarding a healthy client or replaying work.
         const checked=Date.now();
         if(checked-lastCheck>45000){
-          unreadySince=performance.now();readySince=undefined;waiting=0;
+          unreadySince=performance.now();readySince=undefined;waiting=0;transientMiss=0;
           failures=Math.max(0,failures-2);
           audit("tunnel.check_gap | Rechecking readiness after a long pause.");
         }
         lastCheck=checked;lastLoopTime=checked;
-        if(ok!==last)audit(ok?"tunnel.ready":"tunnel.waiting");
+        // Require two consecutive failed probes before flipping an already-healthy
+        // tunnel to waiting or resetting its stability timer, while still recording
+        // the safe diagnostic reason for the transient miss.
+        if(!ok&&last===true&&transientMiss===0){
+          transientMiss=1;
+          emitReason("tunnel.readiness_transient",result.reason);
+          await sleep(250,undefined,{signal:waitSignal}).catch(()=>{});
+          continue;
+        }
+        transientMiss=0;
+        if(ok!==last){
+          audit(ok?"tunnel.ready":"tunnel.waiting");
+          if(!ok)emitReason("tunnel.readiness_reason",result.reason);
+          else {lastReason="";lastReasonTime=0;}
+        }
         last=ok;
         if(ok){
           readySince??=performance.now();unreadySince=performance.now();waiting=0;

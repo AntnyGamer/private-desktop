@@ -117,10 +117,10 @@ const idleGuards: GuardWorker[] = [];
 const maxIdleGuards = 4;
 const guardIdleMs = 120_000;
 let guardPoolGen = 0;
-function setGuardRef(worker: GuardWorker, active: boolean) {
+export function setChildRef(child: ChildProcessWithoutNullStreams, active: boolean) {
   const fn = active ? "ref" : "unref";
-  worker.child[fn]();
-  for (const stream of [worker.child.stdin, worker.child.stdout, worker.child.stderr]) {
+  child[fn]();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
     (stream as { ref?: () => void; unref?: () => void })[fn]?.();
   }
 }
@@ -135,7 +135,7 @@ function acquireGuard(): GuardWorker {
     const worker = idleGuards.pop()!;
     if (worker.timer) { clearTimeout(worker.timer); worker.timer = undefined; }
     if (!worker.dead && worker.child.exitCode === null && worker.child.signalCode === null && worker.child.stdin.writable) {
-      setGuardRef(worker, true);
+      setChildRef(worker.child, true);
       return worker;
     }
     destroyGuard(worker);
@@ -196,7 +196,7 @@ async function releaseGuard(worker: GuardWorker) {
     destroyGuard(worker);
   }, guardIdleMs);
   worker.timer.unref();
-  setGuardRef(worker, false);
+  setChildRef(worker.child, false);
   idleGuards.push(worker);
 }
 export function closeGuardPool() {

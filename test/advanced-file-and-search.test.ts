@@ -123,6 +123,12 @@ test("format-aware read/write, DOCX table paging, early search result limit and 
   assert.equal(search.available,2);assert.equal(search.truncated,true);assert.equal(search.done,true);
   const invalid=(await call("start_search",{path:folder,query:"[",in_content:true,regex:true,wait_for:"done",wait_ms:10000})).data;
   assert.equal(invalid.done,true);assert.match(invalid.error,/Regex search failed/);
+  const singleFile=(await call("start_search",{path:path("matches.txt"),query:"match",in_content:true,wait_for:"done",wait_ms:10000})).data;
+  assert.equal(singleFile.done,true);assert.equal(singleFile.error,undefined);assert.equal(singleFile.available,10);
+  const nameOnFile=(await call("start_search",{path:path("matches.txt"),query:"match",in_content:false,wait_for:"done",wait_ms:10000})).data;
+  assert.equal(nameOnFile.done,true);assert.match(nameOnFile.error,/is a file, not a directory/);
+  const missing=(await call("start_search",{path:path("does-not-exist"),query:"match",in_content:true,wait_for:"done",wait_ms:10000})).data;
+  assert.equal(missing.done,true);assert.match(missing.error,/not found/i);
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 });
 test("a tunnel process that stays unready restarts and respects retry cap",async()=>{
