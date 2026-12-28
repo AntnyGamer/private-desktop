@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { z } from "zod";
 import { base, root, file, closeGuardPool } from "./local.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
-import { authorization, credential, maintainLink } from "./public-link.ts";
+import { authorization, credential, maintainLink, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
 import { folderFor, perform } from "./public-actions.ts";
 
@@ -68,7 +68,7 @@ async function purge() {
   for (const link of links) {
     if (!link.revoked || link.origin !== ORIGIN) continue;
     const response = await fetch(ORIGIN + "/revoke", {
-      method: "POST", headers: { Authorization: authorization(link) }, redirect: "error",
+      method: "POST", headers: { "User-Agent": userAgent, Authorization: authorization(link) }, redirect: "error",
       signal: AbortSignal.timeout(7000)
     }).catch(() => null);
     if (response?.ok || (response?.status === 403 && response.headers.get("X-Device-State") === "absent"))
@@ -103,7 +103,7 @@ async function action(line: string) {
     if (!user || links.length >= 12) throw new Error();
     const response = await fetch(ORIGIN + "/pair", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
-      headers: { Authorization: user.Authorization, "X-Computer-Name": hostname() }
+      headers: { "User-Agent": userAgent, Authorization: user.Authorization, "X-Computer-Name": hostname() }
     });
     if (!response.ok) throw new Error();
     const grant = credential.parse(await response.json());
@@ -114,7 +114,7 @@ async function action(line: string) {
       await save([...links, link]);
     } catch (e) {
       await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
-        signal: AbortSignal.timeout(7000), headers: { Authorization: authorization(link) } }).catch(() => {});
+        signal: AbortSignal.timeout(7000), headers: { "User-Agent": userAgent, Authorization: authorization(link) } }).catch(() => {});
       throw e;
     }
     connect(link);

@@ -15,6 +15,11 @@ cfg = json.loads((plugin / "example.json" if draft else Path(sys.argv[1])).read_
 origin, issuer = cfg["ORIGIN"], cfg["ISSUER"]
 if not re.fullmatch(r"https://[a-z0-9.-]+", origin) or not re.fullmatch(r"https://[a-z0-9.-]+/", issuer):
     sys.exit("Use HTTPS origins with a trailing slash on ISSUER only.")
+# A permanent workers.dev hostname needs neither a purchased zone nor a custom route.
+host = origin[8:]
+included_host = host.endswith(".workers.dev")
+if included_host and not re.fullmatch(r"private-desktop\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev", host):
+    sys.exit("Use the permanent https://private-desktop.<account>.workers.dev origin, not a preview URL.")
 if not draft and (".invalid" in str(cfg) or "replace-" in str(cfg) or "Pending verification" in str(cfg)):
     sys.exit("Complete the deployment settings first.")
 clients = [cfg[k] for k in ("CHAT_CLIENT", "WINDOWS_CLIENT")]
@@ -65,11 +70,11 @@ for path, (title, *paragraphs) in json.loads((plugin / "pages.json").read_text(e
 (site / "_headers").write_text("/*\n  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'\n  Referrer-Policy: no-referrer\n")
 worker = {
     "name": "private-desktop", "main": "../../relay/worker.mjs", "compatibility_date": "2026-06-01",
-    "compatibility_flags": ["nodejs_compat"], "workers_dev": False, "preview_urls": False,
+    "compatibility_flags": ["nodejs_compat"], "workers_dev": included_host, "preview_urls": False,
     "assets": {"directory": "./site"}, "observability": {"enabled": False},
     "durable_objects": {"bindings": [{"name": "ACCOUNTS", "class_name": "Account"}]},
     "migrations": [{"tag": "v1", "new_sqlite_classes": ["Account"]}],
-    "vars": settings, "routes": [{"pattern": origin[8:], "custom_domain": True}]
+    "vars": settings, "routes": [] if included_host else [{"pattern": host, "custom_domain": True}]
 }
 (out / "wrangler.json").write_text(json.dumps(worker, indent=2))
 print("DRAFT ONLY. Placeholder hosts, Windows linking disabled." if draft else "Built locally. No upload.", out)

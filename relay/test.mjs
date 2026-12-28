@@ -121,4 +121,9 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
   assert.equal((await post("/revoke", authorization(home))).status, 403);
   assert.deepEqual(await invoke(a, office), { from: office.id });
   assert.deepEqual(await invoke(b, other), { from: other.id });
+  assert.equal((await post("/revoke", authorization(other))).status, 200);
+  assert.deepEqual(await list(b), []);
+  assert.match(await invoke(b, other), /unavailable/);
+  const replacement = await pair("b");
+  assert.deepEqual((await list(b)).map(p => p.id), [replacement.id]);
 });
