@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { randomBytes, createHash } from "node:crypto";
 import { once } from "node:events";
 import { z } from "zod";
+import { sha256Hex } from "./runtime-config.ts";
 
 // Native OAuth client. Only the random authorization code comes back over loopback.
 // The Windows refresh path uses a revocable device grant, never an OAuth refresh token.
@@ -51,6 +52,6 @@ export async function login(origin: string, issuer: string, client_id: string, o
   const { email, sub } = z.object({
     email: z.email().max(254), email_verified: z.literal(true), sub: z.string().min(1)
   }).parse(await user.json());
-  const account = createHash("sha256").update(JSON.stringify([issuer, sub])).digest("hex");
+  const account = sha256Hex(JSON.stringify([issuer, sub]));
   return { Authorization, email, account };
 }

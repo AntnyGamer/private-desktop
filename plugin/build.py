@@ -67,13 +67,35 @@ for path, (title, *paragraphs) in json.loads((plugin / "pages.json").read_text(e
     page = template.substitute(title=title, body=body.substitute(values), **values)
     (site / f"{path}.html").write_text(page, encoding="utf-8")
 (site / "icon.png").write_bytes(icon.read_bytes())
-(site / "_headers").write_text("/*\n  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'\n  Referrer-Policy: no-referrer\n")
+(site / "robots.txt").write_text("User-agent: *\nDisallow: /mcp\nDisallow: /connect\nDisallow: /pair\nDisallow: /revoke\n", encoding="utf-8")
+well_known = site / ".well-known" / "oauth-protected-resource"
+well_known.mkdir(parents=True, exist_ok=True)
+(well_known / "mcp").write_text(json.dumps({
+    "resource": origin + "/mcp",
+    "authorization_servers": [issuer],
+    "scopes_supported": ["desktop:use"]
+}, separators=(",", ":")), encoding="utf-8")
+(site / "_headers").write_text(
+    "/*\n"
+    "  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'\n"
+    "  Referrer-Policy: no-referrer\n"
+    "  X-Content-Type-Options: nosniff\n"
+    "/.well-known/oauth-protected-resource/mcp\n"
+    "  Content-Type: application/json; charset=utf-8\n"
+    "  Cache-Control: public, max-age=3600\n",
+    encoding="utf-8"
+)
 worker = {
     "name": "private-desktop", "main": "../../relay/worker.mjs", "compatibility_date": "2026-06-01",
     "compatibility_flags": ["nodejs_compat"], "workers_dev": included_host, "preview_urls": False,
     "assets": {"directory": "./site"}, "observability": {"enabled": False},
     "durable_objects": {"bindings": [{"name": "ACCOUNTS", "class_name": "Account"}]},
     "migrations": [{"tag": "v1", "new_sqlite_classes": ["Account"]}],
+    "ratelimits": [
+        {"name": "RATE_LIMIT_DEVICE", "namespace_id": "1001", "simple": {"limit": 30, "period": 60}},
+        {"name": "RATE_LIMIT_ACCOUNT", "namespace_id": "1002", "simple": {"limit": 60, "period": 60}},
+        {"name": "RATE_LIMIT_PAIR", "namespace_id": "1003", "simple": {"limit": 10, "period": 60}}
+    ],
     "vars": settings, "routes": [] if included_host else [{"pattern": host, "custom_domain": True}]
 }
 (out / "wrangler.json").write_text(json.dumps(worker, indent=2))

@@ -285,7 +285,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     }
     private void PublicMessage(string line)
     {
-        var message = Json.Deserialize<Dictionary<string,object>>(line);
+        if (string.IsNullOrWhiteSpace(line)) return;
+        Dictionary<string,object> message;
+        try { message = Json.Deserialize<Dictionary<string,object>>(line); }
+        catch { return; }
+        if (message == null) return;
         if (message.ContainsKey("error")) { ShowError(TextValue(message, "error")); return; }
         if (message.ContainsKey("open")) {
             var url = TextValue(message, "open");
@@ -297,12 +301,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             PublicAction(grant ? "approve" : "cancel");
             return;
         }
-        string selected = accounts.SelectedIndex < 0 ? "" : publicIds[accounts.SelectedIndex];
+        string selected = accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length ? publicIds[accounts.SelectedIndex] : "";
         publicWorkspace = TextValue(message, "workspace");
         publicIds = Values(message, "ids");
+        string[] labels = Values(message, "labels");
         accounts.Items.Clear();
-        accounts.Items.AddRange(Values(message, "labels"));
-        if (publicIds.Length > 0) accounts.SelectedIndex = Math.Max(0, Array.IndexOf(publicIds, selected));
+        accounts.Items.AddRange(labels);
+        if (publicIds.Length > 0 && labels.Length > 0) accounts.SelectedIndex = Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected)));
         accounts.Visible = publicIds.Length > 0;
         publicInfo.Text = TextValue(message, "pending") == "0"
             ? "Keep this app open. Each account has a separate shared folder. Private tunnel settings are independent."
@@ -337,7 +342,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var proc = publicHost;
         publicHost = null;
         if (proc == null) return;
-        try { proc.StandardInput.Close(); proc.WaitForExit(1500); } catch {}
+        try { proc.StandardInput.Close(); } catch {}
+        try {
+            if (!proc.WaitForExit(1500)) {
+                try { proc.Kill(); proc.WaitForExit(500); } catch {}
+            }
+        } catch {}
         proc.Dispose();
     }
     private bool controllerDisposed;
@@ -1284,10 +1294,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(publicCard, publicInfo);
         Add(publicCard, Row(accounts, ButtonOf("Link account", () => PublicAction("add"), true),
             ButtonOf("Shared folder", () => {
-                if (accounts.SelectedIndex >= 0) Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
+                if (accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length) Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
             }), ButtonOf("Revoke", () => {
                 int i = accounts.SelectedIndex;
-                if (i < 0) return;
+                if (i < 0 || i >= publicIds.Length || i >= accounts.Items.Count) return;
                 string id = publicIds[i];
                 if (Confirm("Revoke this PC for " + accounts.Items[i] + "? Shared files stay on this PC.")) PublicAction(id);
             })));

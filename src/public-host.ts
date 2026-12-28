@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { z } from "zod";
 import { base, root, file, closeGuardPool } from "./local.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
-import { authorization, credential, maintainLink, userAgent } from "./public-link.ts";
+import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
 import { folderFor, perform } from "./public-actions.ts";
 
@@ -37,9 +37,11 @@ async function save(next: Link[]) {
   links = next;
 }
 
+const shuttingDown = new AbortController();
 const active = new Map<string, AbortController>();
 const online = new Set<string>();
 const send = (value: object) => process.stdout.write(JSON.stringify(value) + "\n");
+const netSignal = (ms: number) => AbortSignal.any([shuttingDown.signal, AbortSignal.timeout(ms)]);
 function status() {
   const visible = links.filter(link => !link.revoked);
   send({
@@ -64,17 +66,46 @@ function connect(link: Link) {
   });
 }
 
+let purgeTimer: NodeJS.Timeout | undefined;
+let purgeDelay = 60000;
+function schedulePurge(delayMs = purgeDelay, jitter = true) {
+  clearTimeout(purgeTimer);
+  purgeTimer = undefined;
+  if (!links.some(link => link.revoked)) { purgeDelay = 60000; return; }
+  const wait = jitter ? Math.round(delayMs * (0.75 + Math.random() * 0.5)) : Math.round(delayMs);
+  purgeTimer = setTimeout(() => { purgeTimer = undefined; serialize(purge); }, wait);
+}
+
 async function purge() {
+  let retryMs = purgeDelay;
+  let exactWaitMs = 0;
+  let progressed = false;
   for (const link of links) {
+    if (shuttingDown.signal.aborted) break;
     if (!link.revoked || link.origin !== ORIGIN) continue;
     const response = await fetch(ORIGIN + "/revoke", {
       method: "POST", headers: { "User-Agent": userAgent, Authorization: authorization(link) }, redirect: "error",
-      signal: AbortSignal.timeout(7000)
+      signal: netSignal(7000)
     }).catch(() => null);
-    if (response?.ok || (response?.status === 403 && response.headers.get("X-Device-State") === "absent"))
+    if (response?.ok || (response?.status === 403 && response.headers.get("X-Device-State") === "absent")) {
       await save(links.filter(other => other !== link));
+      progressed = true;
+    } else if (response?.status === 429 || response?.status === 503 || response?.status === 500) {
+      if (response.status !== 500) {
+        retryMs = Math.max(retryMs, parseRetryAfter(response.headers.get("Retry-After")));
+      }
+      const len = Number(response.headers.get("Content-Length") ?? 0);
+      if (!Number.isFinite(len) || len <= 65536) {
+        const text = (await response.text().catch(() => "")).slice(0, 16384);
+        if (quotaExhaustedRe.test(text)) exactWaitMs = Math.max(exactWaitMs, msUntilUtcMidnight());
+      }
+    }
   }
   status();
+  if (!links.some(link => link.revoked)) { purgeDelay = 60000; return; }
+  purgeDelay = progressed ? 60000 : Math.min(Math.max(retryMs, purgeDelay * 2), 1800000);
+  if (exactWaitMs > purgeDelay) schedulePurge(exactWaitMs, false);
+  else schedulePurge(Math.max(retryMs, purgeDelay), true);
 }
 
 let waiting: Awaited<ReturnType<typeof login>> | undefined;
@@ -101,9 +132,10 @@ async function action(line: string) {
     const user = waiting;
     waiting = undefined;
     if (!user || links.length >= 12) throw new Error();
+    const computerName = hostname().replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 63) || "Windows-PC";
     const response = await fetch(ORIGIN + "/pair", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
-      headers: { "User-Agent": userAgent, Authorization: user.Authorization, "X-Computer-Name": hostname() }
+      method: "POST", redirect: "error", signal: netSignal(12000),
+      headers: { "User-Agent": userAgent, Authorization: user.Authorization, "X-Computer-Name": computerName }
     });
     if (!response.ok) throw new Error();
     const grant = credential.parse(await response.json());
@@ -114,7 +146,7 @@ async function action(line: string) {
       await save([...links, link]);
     } catch (e) {
       await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
-        signal: AbortSignal.timeout(7000), headers: { "User-Agent": userAgent, Authorization: authorization(link) } }).catch(() => {});
+        signal: netSignal(7000), headers: { "User-Agent": userAgent, Authorization: authorization(link) } }).catch(() => {});
       throw e;
     }
     connect(link);
@@ -127,6 +159,7 @@ async function action(line: string) {
   active.delete(link.id);
   await save(links.map(item => item === link ? { ...item, revoked: true } : item));
   status();
+  purgeDelay = 60000;
   await purge();
 }
 
@@ -138,6 +171,8 @@ function serialize(task: () => Promise<void>) {
 }
 const manager = createInterface({ input: process.stdin });
 manager.on("close", () => {
+  shuttingDown.abort();
+  clearTimeout(purgeTimer);
   for (const control of active.values()) control.abort();
   void queue.finally(() => process.exit());
 });
@@ -145,4 +180,3 @@ manager.on("line", line => serialize(() => action(line)));
 for (const link of links) connect(link);
 status();
 if (links.some(link => link.revoked)) serialize(purge);
-setInterval(() => { if (links.some(link => link.revoked)) serialize(purge); }, 60000);

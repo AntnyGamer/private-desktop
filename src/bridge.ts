@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import {
@@ -9,6 +9,7 @@ import {
   WebStandardStreamableHTTPServerTransport
 } from "@modelcontextprotocol/server";
 import { createProbe, type Audit } from "./probe.ts";
+import { safeEqual } from "./runtime-config.ts";
 
 export const localHeader = "X-Private-PC";
 const probeMaxBody = 64 * 1024;
@@ -85,7 +86,7 @@ export async function startBridge(sink: Audit, mode: "probe" | "review" | "trust
       return deny(res, 403);
     }
     const received = Buffer.from(String(req.headers[localHeader.toLowerCase()] ?? ""));
-    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+    if (!safeEqual(received, expected)) {
       audit("access.denied");
       return deny(res, 401);
     }

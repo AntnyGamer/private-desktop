@@ -1,8 +1,9 @@
-import {randomBytes,timingSafeEqual} from "node:crypto";
+import {randomBytes} from "node:crypto";
 import {readFileSync} from "node:fs";
 import type {McpServer} from "@modelcontextprotocol/server";
 import {z} from "zod";
 import {reject} from "./local.ts";
+import {safeEqual} from "./runtime-config.ts";
 
 type ShellToken={value:string;quoted:boolean};
 
@@ -1045,7 +1046,7 @@ export class Reviews {
     },async({id,proof})=>{
       const review=this.current(id);
       if(!review)return receipt(id);
-      if(!timingSafeEqual(Buffer.from(proof),Buffer.from(review.proof)))return {...receipt(id),isError:true};
+      if(!safeEqual(proof,review.proof))return {...receipt(id),isError:true};
       const item=this.pending.get(id)!;
       if(!item.displayed){item.displayed=true;audit("approval.controls_mounted | call="+id+" | phase="+review.phase);}
       return message({callId:id,status:"awaiting_user",note:"Waiting for the user."});
@@ -1060,7 +1061,7 @@ export class Reviews {
         "openai/toolInvocation/invoking":"Applying your decision…","openai/toolInvocation/invoked":"Decision processed"}
     },async({id,proof,choice},ctx)=>{
       const review=this.current(id);
-      if(!review||!timingSafeEqual(Buffer.from(review.proof),Buffer.from(proof)))
+      if(!review||!safeEqual(proof,review.proof))
         return {...receipt(id),isError:true};
       ctx.mcpReq.signal.throwIfAborted();
       // Once consumed, an interrupted response cannot roll back consent or replay the job.

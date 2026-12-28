@@ -47,7 +47,7 @@ export async function perform(call: DesktopCall, signal: AbortSignal) {
       const browser = new BrowserSessions();
       try {
         const page = await browser.open(call.args.url, [], true, signal);
-        const snapshot = await browser.snapshot(page.browser, 0, 6000, 0, 1, signal);
+        const snapshot = await browser.snapshot(page.browser, 0, 6000, 0, 0, signal, false, { includeText: true });
         if (!("title" in snapshot)) throw new Error("Page unavailable");
         return { status: page.status, title: safeText(snapshot.title), text: safeText(snapshot.text ?? "") };
       } finally { await browser.shutdown(); }

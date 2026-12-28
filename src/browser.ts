@@ -1,6 +1,6 @@
 import {inspectDocument,type Descriptor,type Expectation,type SnapshotFilters} from "./browser-dom.ts";
 import type {Browser,BrowserContext,Page,ElementHandle,JSHandle,Request} from "playwright-core";
-import {randomUUID,randomBytes,timingSafeEqual} from "node:crypto";
+import {randomUUID,randomBytes} from "node:crypto";
 import {lookup} from "node:dns/promises";
 import {isIP,BlockList,connect,type Socket} from "node:net";
 import {createServer} from "node:http";
@@ -11,6 +11,8 @@ import {join,parse,isAbsolute} from "node:path";
 import {homedir} from "node:os";
 import {env,reject,Refusal,redact,policy} from "./local.ts";
 import {ImageResult,downscaleImage} from "./extras.ts";
+import {safeEqual} from "./runtime-config.ts";
+import {displayUrl,safeOrigin} from "./url.ts";
 
 // Defer loading playwright-core until a browser tool is actually used.
 let playwrightModule:typeof import("playwright-core")|undefined;
@@ -60,6 +62,7 @@ async function publicAddresses(host:string,signal?:AbortSignal){
 // connection to an address validated by this process, including redirects.
 export async function scopedProxy(allowed:Set<string>){
   const sockets=new Set<Socket>();
+  const proxyAbort=new AbortController();
   let closed=false;
   let proxyClose:Promise<void>|undefined;
   const username="private-desktop",password=randomBytes(24).toString("base64url");
@@ -74,11 +77,12 @@ export async function scopedProxy(allowed:Set<string>){
       let upstream:Socket|undefined;
       let statusCode=403;
       let statusText="Forbidden";
-      const onClientClose=()=>{upstream?.destroy();};
+      const clientAbort=new AbortController();
+      const onClientClose=()=>{clientAbort.abort();upstream?.destroy();};
       client.once("close",onClientClose);
       try{
         const auth=Buffer.from(String(req.headers["proxy-authorization"]??""));
-        if(auth.length!==expected.length||!timingSafeEqual(auth,expected)){
+        if(!safeEqual(auth,expected)){
           client.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Private Desktop\"\r\nConnection: close\r\n\r\n");return;
         }
         const authority=req.url??"";
@@ -88,7 +92,7 @@ export async function scopedProxy(allowed:Set<string>){
         (client as Socket).setTimeout(30000,()=>client.destroy());
         let addresses:Awaited<ReturnType<typeof publicAddresses>>;
         try{
-          addresses=await publicAddresses(u.hostname);
+          addresses=await publicAddresses(u.hostname,AbortSignal.any([proxyAbort.signal,clientAbort.signal]));
         }catch(err){
           if(err instanceof Refusal){statusCode=403;statusText="Forbidden";}
           else if(err instanceof BrowserFailure&&err.detail==="timeout"){statusCode=504;statusText="Gateway Timeout";}
@@ -137,7 +141,7 @@ export async function scopedProxy(allowed:Set<string>){
         }
         if(!connectedSocket)throw lastConnectError??new Error("Upstream connection failed");
         const socket=connectedSocket;
-        socket.once("close",()=>{client.destroy();});
+        socket.once("close",()=>{client.off("close",onClientClose);client.destroy();});
         socket.on("error",()=>client.destroy());
         socket.setTimeout(120000,()=>socket.destroy());
         (client as Socket).setTimeout(120000,()=>client.destroy());
@@ -160,14 +164,13 @@ export async function scopedProxy(allowed:Set<string>){
   return {url:"http://127.0.0.1:"+address.port,username,password,close:()=>{
     if(proxyClose)return proxyClose;
     closed=true;
+    proxyAbort.abort();
     for(const socket of sockets)socket.destroy();
     proxyClose=new Promise<void>(resolve=>server.close(()=>resolve()));
     return proxyClose;
   }};
 }
 // Query strings/fragments can contain tokens. Never return them as metadata.
-const displayUrl=(value:string)=>{try{const u=new URL(value);return u.origin+u.pathname;}catch{return "about:blank";}};
-const safeOrigin=(value:string)=>{try{return new URL(value).origin;}catch{return undefined;}};
 const withCloseTimeout=(promise:Promise<unknown>,ms=5000)=>{
   let timer:ReturnType<typeof setTimeout>|undefined;
   return Promise.race([promise.catch(()=>{}),new Promise<void>(resolve=>{timer=setTimeout(resolve,ms);timer.unref();})]).finally(()=>{if(timer)clearTimeout(timer);});

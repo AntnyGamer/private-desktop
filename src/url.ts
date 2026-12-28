@@ -4,6 +4,13 @@ import { ImageResult } from "./extras.ts";
 import { runPipeResult } from "./process.ts";
 import { formatsPythonPath } from "./runtime-config.ts";
 
+export const displayUrl = (value: string) => {
+  try { const u = new URL(value); return u.origin + u.pathname; } catch { return "about:blank"; }
+};
+export const safeOrigin = (value: string) => {
+  try { return new URL(value).origin; } catch { return undefined; }
+};
+
 export async function publicUrl(url:string,bytes:number,signal:AbortSignal,unrestricted=false) {
   const timeout=AbortSignal.timeout(30000);
   const response=await runPipeResult(formatsPythonPath(base),["-I",join(base,"src","public-url.py")],

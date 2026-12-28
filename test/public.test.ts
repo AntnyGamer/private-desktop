@@ -46,3 +46,29 @@ test("Windows grants have distinct folders, guarded reads and a bounded local di
   const result = await perform({tool:"run_diagnostic",args:{computer:a,command:"ver"}},signal);
   assert.match(result.output ?? "", /Windows/i);
 });
+
+test("Prepare-Reviewer-Environment creates safe fixtures, enforces redaction and resets cleanly", {
+  skip: process.platform !== "win32"
+}, async t => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { readdir } = await import("node:fs/promises");
+  const { perform, folderFor } = await import("../src/public-actions.ts");
+  const { root, closeGuardPool } = await import("../src/local.ts");
+  const execFileAsync = promisify(execFile);
+  const id = randomUUID();
+  const dir = join(root, folderFor(id));
+  const script = join(process.cwd(), "scripts", "Prepare-Reviewer-Environment.ps1");
+  const signal = AbortSignal.timeout(30000);
+  t.after(async () => { closeGuardPool(); await rm(dir, { recursive: true, force: true }); });
+
+  await execFileAsync("pwsh", ["-NoProfile", "-File", script, "-SharedFolder", dir, "-IncludeNegativeFixture"]);
+  const listed = await perform({ tool: "list_shared_files", args: { computer: id } }, signal);
+  assert.deepEqual(listed.files?.map(f => f.name).sort(), ["agenda.txt", "briefing.md", "synthetic-secret.txt"]);
+  assert.match((await perform({ tool: "read_shared_text", args: { computer: id, name: "briefing.md" } }, signal)).text ?? "", /cobalt blue/i);
+  await assert.rejects(perform({ tool: "read_shared_text", args: { computer: id, name: "synthetic-secret.txt" } }, signal));
+  assert.match((await perform({ tool: "run_diagnostic", args: { computer: id, command: "Get-Uptime" } }, signal)).output ?? "", /\d+/);
+
+  await execFileAsync("pwsh", ["-NoProfile", "-File", script, "-SharedFolder", dir, "-Reset"]);
+  assert.deepEqual(await readdir(dir), []);
+});
