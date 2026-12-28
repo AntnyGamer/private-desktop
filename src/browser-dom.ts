@@ -237,24 +237,28 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     while(stack.length){
       const el=stack.pop()! as Control;
       if(onIframe&&el.tagName.toLowerCase()==="iframe")onIframe();
-      if(el.matches(candidates))yield el;
-      for(let child=el.shadowRoot?.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
-      for(let child=el.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
+      try{if(el.matches(candidates))yield el;}catch{}
+      try{for(let child=el.shadowRoot?.lastElementChild;child;child=child.previousElementSibling)stack.push(child);}catch{}
+      try{for(let child=el.lastElementChild;child;child=child.previousElementSibling)stack.push(child);}catch{}
     }
   }
-  const maxScan=10000;
+  const maxScan=10000,maxVisited=50000;
   function scan(){
     const q=norm(query??"").toLowerCase(),r=norm(role??"").toLowerCase(),t=norm(tag??"").toLowerCase();
     const unique=new Map<string,Descriptor>();
     const counts=new Map<string,number>();
     const matches:{el:Control;desc:Descriptor;panel:boolean}[]=[];
-    let totalCandidates=0,truncated=false,iframeCount=0;
+    let totalCandidates=0,truncated=false,iframeCount=0,visited=0,skippedElements=0;
     for(const el of controls(()=>{iframeCount++;})){
-      if(!isVisible(el))continue;
-      if(totalCandidates===maxScan){truncated=true;break;}
-      totalCandidates++;
-      if(t&&el.tagName.toLowerCase()!==t)continue;
-      const d=describe(el,true);
+      if(++visited>maxVisited){truncated=true;break;}
+      let d:Descriptor;
+      try{
+        if(!isVisible(el))continue;
+        if(totalCandidates===maxScan){truncated=true;break;}
+        totalCandidates++;
+        if(t&&el.tagName.toLowerCase()!==t)continue;
+        d=describe(el,true);
+      }catch{skippedElements++;continue;}
       if(d.blocked||r&&d.role!==r)continue;
       const key=identity(d),prior=unique.get(key);
       if(prior){prior.ambiguous=true;d.ambiguous=true;}
@@ -284,7 +288,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       nodes:slice.map(item=>item.el),
       state:{
         title:document.title.slice(0,250),text:body.slice(textOffset,textOffset+textLimit),totalText:body.length,
-        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,iframeCount,
+        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,iframeCount,truncated,skippedElements,
         nextElementOffset:elementOffset+slice.length<matches.length?elementOffset+slice.length:null
       }
     };

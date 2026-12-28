@@ -829,8 +829,9 @@ export class BrowserSessions{
         ...(includeText?{textOffset,totalCharacters:state.totalText,nextTextOffset:textOffset+state.text.length<state.totalText?textOffset+state.text.length:null}:{textOmitted:true}),
         elements,elementOffset,totalCandidates:state.totalCandidates,totalMatched:state.totalMatched,
         ...(state.iframeCount?{iframeCount:state.iframeCount}:{}),
+        ...(state.truncated?{truncated:true}:{}),...(state.skippedElements?{skippedElements:state.skippedElements}:{}),
         nextElementOffset:elements.length<entries.length?elementOffset+elements.length:state.nextElementOffset,filtered:hasElementFilter,
-        ...(hasElementFilter&&state.totalMatched===0?{note:"No visible non-sensitive elements matched the filters. Try broadening query/role/tag or omitting filters."}:{})
+        ...(state.truncated||state.skippedElements?{note:"DOM inspection was partial; some elements could not be inspected or the scan limit was reached. Recheck with narrower filters if a control is missing."}:hasElementFilter&&state.totalMatched===0?{note:"No visible non-sensitive elements matched the filters. Try broadening query/role/tag or omitting filters."}:{})
       };
     }catch(error){
       await inspection.dispose().catch(()=>{});
