@@ -208,7 +208,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
+    private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), startup = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
     private readonly Panel statusDot = new Panel();
     private readonly Panel noticeBar = new Panel();
     private Color statusDotColor = Color.FromArgb(100, 116, 139);
@@ -237,7 +237,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
     private readonly TabControl tabs = new BufferedTabs();
-    private readonly Button connect, disconnect, refresh, startup, viewLog, exportReportBtn, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
+    private readonly Button connect, disconnect, refresh, viewLog, exportReportBtn, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
     private readonly Label updateLabel = new Label();
     private readonly List<Button> actionButtons = new List<Button>();
     private const int NormalPoll = 12000, MinimizedPoll = 30000, ConnectingPoll = 250;
@@ -1111,13 +1111,23 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             await Run("start");
         }, true);
         disconnect = ButtonOf("Disconnect", async () => { if (Confirm("Disconnect and stop active Private Desktop work?")) await Run("stop"); });
-        startup = ButtonOf("Enable startup", async () => {
-            if (autoStart || Confirm("Allow this Private Desktop connection to start when you sign in to Windows?")) { var r = Request("startup"); r["enabled"] = !autoStart; await Execute(r, false); }
-        });
         refresh = ButtonOf("Refresh", async () => {
             if (string.IsNullOrEmpty(root)) await Initialize(false);
             else await RefreshStatus(false);
         });
+        Check(startup, "Run on startup");
+        startup.AccessibleName = "Start Private Desktop automatically when you sign in to Windows";
+        startup.AutoCheck = false;
+        startup.CheckAlign = ContentAlignment.MiddleLeft;
+        startup.MinimumSize = new Size(0, 36);
+        startup.Margin = new Padding(4, 0, 0, 5);
+        startup.Click += async delegate {
+            if (autoStart || Confirm("Allow this Private Desktop connection to start when you sign in to Windows?")) {
+                var r = Request("startup");
+                r["enabled"] = !autoStart;
+                await Execute(r, false);
+            }
+        };
         Check(connectOnOpen, "Auto-connect");
         connectOnOpen.AccessibleName = "Connect when I open Private Desktop";
         connectOnOpen.AutoCheck = false;
@@ -1753,6 +1763,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         if (statusUnavailable) { statusUnavailable = false; notice.Text = ""; notice.ForeColor = Muted; }
         running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); valid = Flag(data,"valid");
+        startup.Checked = autoStart;
         connectOnOpen.Checked = Flag(data,"autoConnect");
         detailedActivity.Checked = !data.ContainsKey("detailedActivity") || Flag(data,"detailedActivity");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
@@ -1851,8 +1862,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool idle = ready && !connecting.IsRunning && !running;
         connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
         startup.Enabled = ready && (autoStart || valid);
-        startup.Text = autoStart ? "Disable startup" : "Enable startup";
-        startup.AccessibleName = autoStart ? "Disable Windows startup" : "Enable Windows startup";
         viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
         exportReportBtn.Enabled = !busy && loaded;
         checkUpdates.Enabled = ready && !updateCheckRunning;
