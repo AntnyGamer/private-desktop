@@ -4,6 +4,8 @@
 
 Private Desktop is a local Windows MCP server connected to a private OpenAI tunnel. It manages authorized files, documents, archives, terminal sessions, system diagnostics, isolated Edge sessions and explicitly authorized existing Edge/Chrome/Brave tabs.
 
+For the separate pre-release ChatGPT directory build, see [public distribution and verification](docs/public.md). The normal private installation requires no new service.
+
 ## Version 1.4.0
 
 Refresh **Plugins → Private Desktop → Tools** after updating to pick up `file_job` and the revised tool options. The catalog now has 56 model-visible tools and two private review tools. Existing settings are preserved.

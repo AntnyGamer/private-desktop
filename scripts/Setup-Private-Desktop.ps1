@@ -245,6 +245,9 @@ try {
         $settings = Get-Content -LiteralPath 'docs/examples/settings.example.json' -Raw | ConvertFrom-Json
         $drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [IO.DriveType]::Fixed -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0,1).ToUpperInvariant() } | Sort-Object -Unique)
         $localDrives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in @([IO.DriveType]::Fixed,[IO.DriveType]::Removable) -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0,1).ToUpperInvariant() } | Sort-Object -Unique)
+        if (-not $Scope -and [IO.File]::Exists((Join-Path $installRoot 'src\public-release.json'))) {
+            $Scope = 'Workspace'
+        }
         if (-not $Scope) {
             Write-Host "Recommended: ordinary file access on fixed local drives ($($drives -join ', '))."
             Write-Host 'This allows reading and changing ordinary personal files within Windows permissions. Credential stores, protected paths and security settings remain restricted.'

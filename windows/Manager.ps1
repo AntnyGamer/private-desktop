@@ -408,7 +408,10 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         rollbackAvailable=$updateMeta.rollbackAvailable; rollbackVersion=$updateMeta.rollbackVersion
         lastUpdateError=$updateMeta.lastUpdateError; interruptedUpdate=$updateMeta.interruptedUpdate
     }
-    if ($includeSettings) { $payload.settings = Get-CachedSettings $settingsPath }
+    if ($includeSettings) {
+        $payload.settings = Get-CachedSettings $settingsPath
+        if ([IO.File]::Exists((Join-Path $root 'src\public-release.json'))) { $payload.publicNode = Get-RuntimeNodeExe }
+    }
     return $payload
 }
 function Get-SshAliases {

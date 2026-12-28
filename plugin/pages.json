@@ -1,0 +1,26 @@
+{
+  "index": ["Connect a Windows PC",
+    "Use ChatGPT to read shared notes, check Windows diagnostics or load a public page from a PC you own. Each account gets a separate folder. Only the linked PC performs desktop operations.",
+    "1. <a href=\"$download\">Download the Windows package</a> on an x64 Windows PC. Extract it to a permanent local folder and run Setup-Private-Desktop.cmd as a standard user. Follow the PowerShell and Python prompts. Install Microsoft Edge for page checks.",
+    "2. Open Private Desktop. Choose Devices → Link account, sign in and confirm the displayed identity. Anyone who connects that identity can use these tools while the app is open. Use Shared folder to add non-sensitive .txt or .md files up to 24 KB. Keep the PC awake, online and signed in.",
+    "3. In ChatGPT, install Private Desktop from Plugins where available. Connect using the same identity. Ask which PCs are online and name the PC you want. Confirm actions when prompted. No phone app or private tunnel setup is needed.",
+    "Repeat step 2 on each PC or for each additional identity. Use different identities for people who need separate permissions. ChatGPT accounts connected to the same identity share its grants."
+  ],
+  "support": ["Connection help",
+    "If no PC appears, check that both sign-ins use the same account. Verify your email before linking. An offline PC needs power, a network connection and the Windows app open. Closing the app pauses all public connections. Reopening restores them. Allow outbound HTTPS and secure WebSockets. No incoming firewall rule is needed.",
+    "If the workspace changed, restore the original folder or revoke and link again. Check the selected shared folder, file size, local shell permissions and Edge availability. Only signed-out public HTTPS pages without query strings are supported. If a connection drops during a visit, check the outcome before retrying.",
+    "To end access, select the account under Devices and choose Revoke. Keep Private Desktop open until any pending removal finishes. Disconnect the plugin in ChatGPT as well. The private tunnel has separate controls. For a lost PC, account removal or suspected misuse, contact support below. Include the version and symptom only. Never email files, logs, passwords or tokens."
+  ],
+  "privacy": ["Privacy policy",
+    "$publisher operates Private Desktop. Auth0 processes your login, email, verification status and security events to authenticate your account. Windows stores the verified address, workspace and device grant protected by your Windows user account. The Cloudflare relay stores a pseudonymous account reference, random link ID, PC name and hashed device credential to route requests and reconnect.",
+    "The relay processes tool names, arguments, file names and requested text, diagnostic output, page addresses and results in transit. It can see those contents. It does not intentionally log them or store a file or command history. Routing stops on completion, disconnection or timeout within 45 seconds. Network and security providers may process IP addresses and request metadata to operate and secure the service.",
+    "OpenAI receives tool results for your conversations under your ChatGPT settings and its own policies. Websites you visit receive a request from the PC, including its IP address. Other users of the same linked identity can access the same shared files. Never share passwords, keys, payment data, health records, government identifiers or other sensitive data.",
+    "Link records remain until revocation. Devices → Revoke stops local access and removes active records when the relay confirms removal. Offline removals retry when the app is online. Local files remain yours until you delete them. Disconnecting ChatGPT alone does not remove PC links. For access, correction or deletion, contact us below. Provider security logs and backups follow these retention periods — $retention.",
+    "We do not sell personal data, build advertising profiles or use tool contents for training. This policy covers the public connection. Your private tunnel and local diagnostic settings operate separately."
+  ],
+  "terms": ["Terms of service",
+    "By linking a computer, you authorize $publisher to route requests between the connected account and that PC. Only link computers and accounts you control or have permission to use. Follow applicable law, OpenAI policies and the terms of sites you visit.",
+    "You are responsible for protecting your sign-in, choosing what to share and reviewing actions. Do not use this service for surveillance, unauthorized access, security bypasses, sensitive data or safety-critical decisions. Revoke unused connections. We may suspend access for security or misuse.",
+    "Network failures, software changes and third-party limits can interrupt access. Verify results independently. To the extent permitted by law the service is provided as available without warranties. Your mandatory consumer rights remain unaffected. You can stop using the service at any time by revoking links and disconnecting the plugin. Contact us below with questions."
+  ]
+}
