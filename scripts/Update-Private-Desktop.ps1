@@ -133,10 +133,7 @@ function Get-UpdateInfo([bool]$useCache) {
         $source = 'release'
         $latest = ([string]$release.tag_name).TrimStart('v','V')
         $releaseUrl = [string]$release.html_url
-        $zipAsset = @($release.assets | Where-Object {
-            if ($publicBuild) { $_.name -eq 'private-desktop-windows.zip' }
-            else { $_.name -match '\.zip$' -and $_.name -notin @('private-desktop-windows.zip','private-desktop-plugin.zip') }
-        }) | Select-Object -First 1
+        $zipAsset = Get-DesktopUpdateAsset $release.assets $publicBuild
         if ($zipAsset -and $zipAsset.browser_download_url) {
             $downloadUrl = [string]$zipAsset.browser_download_url
             if ($zipAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') {

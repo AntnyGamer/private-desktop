@@ -17,6 +17,10 @@ try {
     Copy-Item "$base\docs\examples\settings.example.json" "$dir\settings.json"
     Copy-Item "$base\package.json" "$dir\package.json"
     . (Join-Path $base 'scripts\lib\Common.ps1')
+    $assets = @('private-desktop-plugin.zip','private-desktop-windows.zip','legacy.zip') | ForEach-Object { @{name=$_} }
+    if ((Get-DesktopUpdateAsset $assets $true).name -ne 'private-desktop-windows.zip' -or
+        (Get-DesktopUpdateAsset $assets $false).name -ne 'legacy.zip' -or
+        (Get-DesktopUpdateAsset @($assets[0],$assets[2]) $true)) { throw 'Incorrect Windows update package selection.' }
     $nodeVer = Get-PinnedScriptVersion (Join-Path $base 'scripts\Install-Private-Desktop-Node.ps1') ''
     if (-not $nodeVer) { throw 'Could not determine pinned Node.js version.' }
     $null = New-Item -ItemType Directory -Path "$dir\.runtime\node-v$nodeVer" -Force
@@ -80,13 +84,13 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
             Write-Host 'Passed connected settings save, persistence and stale-save checks.'
         }
     } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
     if($isAdmin){
         Write-Host 'Skipped WinForms UI checks: Private Desktop intentionally refuses elevated sessions.'
         return
     }
-    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
-    if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
     & "$dir\test.exe"
     if ($LASTEXITCODE) { throw 'Manager tests failed.' }
 } finally {

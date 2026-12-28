@@ -13,7 +13,8 @@ export async function login(origin: string, issuer: string, client_id: string, o
   const signal = AbortSignal.timeout(180000);
   const code = Promise.withResolvers<string>();
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", redirect_uri);
+    if (!req.url?.startsWith("/callback?")) { res.writeHead(400).end(); return; }
+    const url = new URL(req.url, redirect_uri);
     const value = url.searchParams.get("code");
     if (req.method !== "GET" || req.headers.host !== "127.0.0.1:47833" ||
         url.origin + url.pathname !== redirect_uri || url.searchParams.get("state") !== state ||

@@ -1896,12 +1896,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 }
                 found = await Call(Request("status"));
             }
-            ApplyStatus(found.ContainsKey("settings") ? found : await Call(Request("status")), true, true);
+            if (!found.ContainsKey("settings")) found = await Call(Request("status"));
+            ApplyStatus(found, true, true);
             StartPublicHost(TextValue(found, "publicNode"));
             notice.Text = skipAutoConnect && connectOnOpen.Checked ? "Skipped automatic connection for this launch." : "";
             notice.ForeColor = Muted; timer.Start();
         } catch (Exception ex) { root = ""; state.Text = "Status unavailable"; detail.Text = "Choose Try again to reload the connection manager."; ShowError(ex.Message); return; }
         finally { busy = false; UpdateButtons(); }
+        if (onLaunch && publicHost != null && !valid && !running) tabs.SelectedIndex = 3;
         if (!skipAutoConnect && connectOnOpen.Checked && valid && !running) {
             await Run("start");
         } else if (!autoUpdateChecked && !string.IsNullOrEmpty(root)) {

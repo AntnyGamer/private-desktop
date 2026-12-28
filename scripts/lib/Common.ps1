@@ -1,4 +1,11 @@
 #Requires -Version 7.2
+function Get-DesktopUpdateAsset($assets, [bool]$publicBuild) {
+    $assets | Where-Object {
+        if ($publicBuild) { $_.name -eq 'private-desktop-windows.zip' }
+        else { $_.name -match '\.zip$' -and $_.name -notin @('private-desktop-windows.zip','private-desktop-plugin.zip') }
+    } | Select-Object -First 1
+}
+
 function Test-ReparsePath([string]$path) {
     try { return (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { return $false }
 }
