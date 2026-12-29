@@ -1115,7 +1115,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             if (string.IsNullOrEmpty(root)) await Initialize(false);
             else await RefreshStatus(false);
         });
-        Check(startup, "Run on startup");
+        Check(startup, "Run on Windows startup");
         startup.AccessibleName = "Start Private Desktop automatically when you sign in to Windows";
         startup.AutoCheck = false;
         startup.CheckAlign = ContentAlignment.MiddleLeft;

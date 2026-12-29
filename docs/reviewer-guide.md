@@ -35,7 +35,7 @@ Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MC
 - **Note on Evaluation ISOs:** VirtualBox (free) + Microsoft's Windows 11 Enterprise Evaluation ISO provides OS-level VM isolation only for **90 days** (temporary evaluation, not permanently free).
 
 ### Installation Steps
-1. Download `private-desktop-windows.zip` from the configured GitHub release URL (see readiness checklist below — currently `404` until a release is published).
+1. Download `private-desktop-windows.zip` from `https://github.com/AntnyGamer/private-desktop/releases/latest/download/private-desktop-windows.zip` (`v2.0.0`).
 2. Extract to a permanent local folder and run `Setup-Private-Desktop.cmd` as a standard user.
 3. Follow the PowerShell/runtime prompts. Public builds default to `Workspace` scope automatically.
 
@@ -121,16 +121,16 @@ These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `
 | Item | Status | Notes |
 |---|---|---|
 | HTTPS MCP endpoint (`POST /mcp`) | **PASS (live)** | `POST /mcp` returns `401` + RFC 9728 `WWW-Authenticate`; `GET /mcp` returns `405 Allow: POST`. |
-| OAuth Protected Resource Metadata | **PASS (live)** | `/.well-known/oauth-protected-resource` and `/mcp` return valid JSON (`200`). *(Redeploy needed to serve `/mcp` as a Static Asset with `max-age=3600`.)* |
+| OAuth Protected Resource Metadata | **PASS (live)** | `/.well-known/oauth-protected-resource` and `/mcp` return valid JSON (`200`), served with `max-age=3600` (static asset at `/mcp`). |
 | Auth0 OIDC & JWKS | **PASS (live)** | `S256` PKCE, `authorization_response_iss_parameter_supported: true`, `client_secret_basic` + `none`, 2 active `RS256` keys. |
 | Default non-browser UA on `workers.dev` | **PASS (live)** | Returned `200` (still retest from ChatGPT's actual connector). |
 | Tool annotations, `openai/profile`, 5+3 cases | **PASS (repo)** | Verified in `plugin/listing.json` and `relay/test.mjs`. |
 | App icon (`windows/assets/private-desktop.png`) | **PASS (square PNG)** | `128 × 128`, `6,445 B` (< 5 MiB). Consider exporting a crisper `512 × 512` PNG if desired. |
-| Support / Privacy / Terms pages | **PASS (reachable, no placeholders)** | All return `200`. **ACTION NEEDED:** `/privacy` currently states `"Private Desktop operates Private Desktop."` — replace with your verified legal/publisher name matching OpenAI developer verification. |
+| Support / Privacy / Terms pages | **PASS (live)** | All return `200`, updated with operator `Anthony Bongiovanni`, full data-flow/retention/eligibility disclosures, and zero placeholders or draft disclaimers. |
 | `/.well-known/openai-apps-challenge` | **BLOCKED (404 live)** | **ACTION NEEDED:** Set the `CHALLENGE` Worker binding after creating the OpenAI dashboard listing. |
-| Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **BLOCKED (404 live)** | **ACTION NEEDED:** Publish a GitHub release containing `private-desktop-windows.zip` (built with live `release.local.json`, never containing secrets or the plugin ZIP). |
+| Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **PASS (live)** | Published on GitHub release `v2.0.0` (contains `private-desktop-windows.zip` only; no secrets or plugin ZIP). |
 | Updated PR #18 Worker dry-run | **PASS (local)** | `wrangler 4.177.0 deploy --dry-run` succeeded: `62.04 KiB` (`16.85 KiB` gz), 10 static assets, `ACCOUNTS` DO + all 3 `ratelimits` bindings validated. |
-| Updated PR #18 Worker deployed | **PENDING** | Live relay still serves pre-PR#18 build (`no-store` metadata, Cloudflare default `robots.txt`). Deploy after approval and run `wrangler secret put DEVICE_KEY`. |
+| Updated PR #18 Worker deployed | **PASS (live)** | Deployed to `private-desktop.bongi77.workers.dev` with `ACCOUNTS` SQLite DO, 3 `ratelimits` bindings, static assets, and `DEVICE_KEY` HMAC edge secret enabled (any PC paired before `DEVICE_KEY` was set must revoke and re-link). |
 | Auth0 production email / social login | **MANUAL CHECK** | Built-in Auth0 email is dev-only (10 emails/min, silent drops). Configure your own Google/GitHub/Microsoft OAuth app or verified free SMTP provider; pre-verify reviewer account. |
 | Demo walkthrough video, legal review, live mobile/web ChatGPT test | **MANUAL** | Record demo URL, confirm retention/legal wording, test web/iOS/Android/Windows ChatGPT clients (including Free accounts if eligible). |
 | Reviewer credentials & clean Windows host | **MANUAL** | Supply dedicated reviewer Auth0 login only in OpenAI's secure submission fields; keep a clean standard-user Windows account awake running the sample folder during review. |
