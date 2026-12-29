@@ -337,7 +337,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             return;
         }
         if (message.ContainsKey("confirm")) {
-            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can read its shared text folder, run time and version checks and visit public pages from this PC while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
+            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can use Private Desktop tools allowed by your local settings (default: Review mode, which asks for approval) while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
             PublicAction(grant ? "approve" : "cancel");
             return;
         }
