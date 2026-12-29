@@ -1,14 +1,20 @@
 // The manager owns this process and its stdin. No dependency on the private tunnel.
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import pkg from "../package.json" with { type: "json" };
 import { base, root, file, closeGuardPool } from "./local.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
 import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
 import { folderFor, perform } from "./public-actions.ts";
+
+const consoleMode = process.argv.includes("--console");
+const consolePidFile = join(base, ".runtime", "public-console.json");
+const stamp = () => new Date().toISOString().slice(11, 19) + " UTC";
+const logLine = (msg: string) => { process.stdout.write(`${stamp()}  ${msg}\n`); };
 
 const config = z.object({
   ORIGIN: z.string().regex(/^https:\/\/[a-z0-9.-]+$/),
@@ -44,6 +50,7 @@ const send = (value: object) => process.stdout.write(JSON.stringify(value) + "\n
 const netSignal = (ms: number) => AbortSignal.any([shuttingDown.signal, AbortSignal.timeout(ms)]);
 function status() {
   const visible = links.filter(link => !link.revoked);
+  if (consoleMode) return;
   send({
     ids: visible.map(link => link.id),
     labels: visible.map(link => link.email + (online.has(link.id) ? " (online)" : " (offline)")),
@@ -57,6 +64,7 @@ function connect(link: Link) {
   if (link.revoked || link.workspace !== root || link.origin !== ORIGIN || link.issuer !== ISSUER) return;
   const control = new AbortController();
   active.set(link.id, control);
+  if (consoleMode) logLine(`Connecting ${link.email}...`);
   void maintainLink(ORIGIN, link, control.signal, async (call, signal) => {
     // Idle guards would look like an active private session to the manager.
     try { return await perform(call, signal); } finally { closeGuardPool(); }
@@ -64,7 +72,8 @@ function connect(link: Link) {
     const changed = connected ? !online.has(link.id) : online.has(link.id);
     if (!changed) return;
     if (connected) online.add(link.id); else online.delete(link.id);
-    status();
+    if (consoleMode) logLine(`${link.email} ${connected ? "is online." : "disconnected (retrying)."}`);
+    else status();
   });
 }
 
@@ -92,6 +101,7 @@ async function purge() {
     if (response?.ok || (response?.status === 403 && response.headers.get("X-Device-State") === "absent")) {
       void response.body?.cancel().catch(() => {});
       await save(links.filter(other => other !== link));
+      if (consoleMode) logLine(`Finished revocation for ${link.email}.`);
       progressed = true;
     } else if (response?.status === 429 || response?.status === 503 || response?.status === 500) {
       if (response.status !== 500) {
@@ -181,14 +191,35 @@ function serialize(task: () => Promise<void>) {
     send({ error: "Could not save the connection change. Check the network and local installation before reopening." });
   });
 }
-const manager = createInterface({ input: process.stdin });
-manager.on("close", () => {
+let closing = false;
+function shutdown() {
+  if (closing) return;
+  closing = true;
   shuttingDown.abort();
   clearTimeout(purgeTimer);
   for (const control of active.values()) control.abort();
-  void queue.finally(() => process.exit());
-});
-manager.on("line", line => serialize(() => action(line)));
+  void queue.finally(async () => {
+    if (consoleMode) await unlink(consolePidFile).catch(() => {});
+    process.exit();
+  });
+}
+
+if (consoleMode) {
+  process.title = "Private Desktop \u2014 ChatGPT access";
+  await atomicWriteText(consolePidFile, JSON.stringify({ pid: process.pid })).catch(() => {});
+  process.stdout.write(`Private Desktop \u2014 ChatGPT access (v${pkg.version})\n`);
+  process.stdout.write(`Relay: ${ORIGIN} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n\n`);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  const visibleCount = links.filter(link => !link.revoked).length;
+  const pendingCount = links.length - visibleCount;
+  if (!visibleCount && !pendingCount) logLine("No linked ChatGPT accounts. Open Private Desktop to link an account.");
+  else if (pendingCount) logLine(`Finishing ${pendingCount} pending revocation(s) when online.`);
+} else {
+  const manager = createInterface({ input: process.stdin });
+  manager.on("close", shutdown);
+  manager.on("line", line => serialize(() => action(line)));
+}
 for (const link of links) connect(link);
 status();
 if (links.some(link => link.revoked)) serialize(purge);
