@@ -1149,9 +1149,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Check(startup, "Run on Windows startup");
         startup.AccessibleName = "Start Private Desktop automatically when you sign in to Windows";
         startup.AutoCheck = false;
-        startup.CheckAlign = ContentAlignment.MiddleLeft;
-        startup.MinimumSize = new Size(0, 36);
-        startup.Margin = new Padding(4, 0, 0, 5);
+        startup.Anchor = AnchorStyles.Left;
+        startup.Margin = new Padding(6, 0, 12, 5);
         startup.Click += async delegate {
             if (autoStart || Confirm("Allow this Private Desktop connection to start when you sign in to Windows?")) {
                 var r = Request("startup");
@@ -1162,9 +1161,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Check(connectOnOpen, "Auto-connect");
         connectOnOpen.AccessibleName = "Connect when I open Private Desktop";
         connectOnOpen.AutoCheck = false;
-        connectOnOpen.CheckAlign = ContentAlignment.MiddleLeft;
-        connectOnOpen.MinimumSize = new Size(0, 36);
-        connectOnOpen.Margin = new Padding(4, 0, 0, 5);
+        connectOnOpen.Anchor = AnchorStyles.Left;
+        connectOnOpen.Margin = new Padding(0, 0, 0, 5);
         connectOnOpen.Click += async delegate {
             var request = Request("autoConnect");
             request["enabled"] = !connectOnOpen.Checked;
@@ -1187,10 +1185,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
         Field(profileCard, "Tunnel ID", tunnel);
         Field(profileCard, "New API key", key);
-        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Margin = new Padding(0, 2, 14, 6);
+        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Anchor = AnchorStyles.Left; showKey.Margin = new Padding(0, 2, 14, 5);
         showKey.TextAlign = ContentAlignment.MiddleLeft;
         showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
-        Add(profileCard, Row(showKey, LabelOf("Leave blank to keep your saved key.", false, wrappingLabels)));
+        var keepKeyNote = LabelOf("Leave blank to keep your saved key.", false, wrappingLabels);
+        keepKeyNote.Anchor = AnchorStyles.Left;
+        keepKeyNote.Margin = new Padding(0, 2, 0, 5);
+        Add(profileCard, Row(showKey, keepKeyNote));
         tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
         mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Font = UiFont(10f);
         mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
