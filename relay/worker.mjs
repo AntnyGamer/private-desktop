@@ -264,8 +264,7 @@ export async function route(request, env, jwks) {
     return new Response(null, { status: 404 });
   const audience = ORIGIN + "/mcp";
   const metadata = "/.well-known/oauth-protected-resource/mcp";
-  const metadataRoot = "/.well-known/oauth-protected-resource";
-  if (request.method === "GET" && (pathname === metadata || pathname === metadataRoot))
+  if (request.method === "GET" && pathname === metadata)
     return json({ resource: audience, authorization_servers: [ISSUER], scopes_supported: [scope] }, 200, "public, max-age=3600");
   if (request.method === "GET" && pathname === "/.well-known/openai-apps-challenge" && env.CHALLENGE)
     return new Response(env.CHALLENGE, { headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } });
@@ -350,7 +349,6 @@ export class Account {
     this.grantCache = null;
     this.daily = null;
     this.pending = new Map();
-    state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
   loadGrants() {
     if (!this.grantCache) {

@@ -31,6 +31,12 @@ const record = credential.extend({
 });
 type Link = z.infer<typeof record>;
 const store = join(base, ".runtime", "chatgpt.dpapi");
+const modeFile = join(base, ".runtime", "public-mode.txt");
+let publicMode: "review" | "routine" = "review";
+try {
+  const saved = (await readFile(modeFile, "utf8")).trim();
+  if (saved === "routine" || saved === "review") publicMode = saved;
+} catch {}
 let links: Link[] = [];
 try {
   const encrypted = await readFile(store, "utf8");
@@ -64,7 +70,7 @@ function getDesktop(link: Link) {
       if (consoleMode) logLine(`${link.email} disconnected via shutdown tool.`);
       else status();
     };
-    instance = desktop(audit, false, disconnect, false, undefined, false);
+    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, false);
     desktops.set(link.id, instance);
   }
   return instance;
@@ -115,7 +121,8 @@ function status() {
     ids: visible.map(link => link.id),
     labels: visible.map(link => link.email + (online.has(link.id) ? " (online)" : " (offline)")),
     pending: links.length - visible.length,
-    workspace: root
+    workspace: root,
+    mode: publicMode
   });
 }
 
@@ -202,6 +209,15 @@ function signIn() {
 }
 
 async function action(line: string) {
+  if (line === "mode:review" || line === "mode:routine") {
+    const next = line === "mode:routine" ? "routine" : "review";
+    if (next === publicMode) return;
+    await atomicWriteText(modeFile, next);
+    publicMode = next;
+    await Promise.all(Array.from(desktops.keys(), id => closeDesktop(id)));
+    status();
+    return;
+  }
   if (line === "add") return signIn();
   if (line === "cancel") { waiting = undefined; return; }
   if (line === "approve") {
@@ -270,7 +286,7 @@ if (consoleMode) {
   process.title = "Private Desktop \u2014 ChatGPT access";
   await atomicWriteText(consolePidFile, JSON.stringify({ pid: process.pid })).catch(() => {});
   process.stdout.write(`Private Desktop \u2014 ChatGPT access (v${pkg.version})\n`);
-  process.stdout.write(`Relay: ${ORIGIN} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n\n`);
+  process.stdout.write(`Relay: ${ORIGIN} | Mode: ${publicMode} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n\n`);
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   const visibleCount = links.filter(link => !link.revoked).length;
