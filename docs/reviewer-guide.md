@@ -126,7 +126,7 @@ These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `
 | Default non-browser UA on `workers.dev` | **PASS (live)** | Returned `200` (still retest from ChatGPT's actual connector). |
 | Tool annotations, `openai/profile`, 5+3 cases | **PASS (repo)** | Verified in `plugin/listing.json` and `relay/test.mjs`. |
 | App icon (`windows/assets/private-desktop.png`) | **PASS (square PNG)** | `128 × 128`, `6,445 B` (< 5 MiB). Consider exporting a crisper `512 × 512` PNG if desired. |
-| Support / Privacy / Terms pages | **PASS (reachable, no placeholders)** | All return `200`. **ACTION NEEDED:** `/privacy` currently states `"Private Desktop operates Private Desktop."` — replace with your verified legal/publisher name matching OpenAI developer verification. |
+| Support / Privacy / Terms pages | **PASS (live)** | All return `200`, updated with operator `Anthony Bongiovanni`, full data-flow/retention/eligibility disclosures, and zero placeholders or draft disclaimers. |
 | `/.well-known/openai-apps-challenge` | **BLOCKED (404 live)** | **ACTION NEEDED:** Set the `CHALLENGE` Worker binding after creating the OpenAI dashboard listing. |
 | Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **BLOCKED (404 live)** | **ACTION NEEDED:** Publish a GitHub release containing `private-desktop-windows.zip` (built with live `release.local.json`, never containing secrets or the plugin ZIP). |
 | Updated PR #18 Worker dry-run | **PASS (local)** | `wrangler 4.177.0 deploy --dry-run` succeeded: `62.04 KiB` (`16.85 KiB` gz), 10 static assets, `ACCOUNTS` DO + all 3 `ratelimits` bindings validated. |
