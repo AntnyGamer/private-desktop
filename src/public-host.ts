@@ -39,12 +39,12 @@ function sharedFolderName(link: Pick<Link, "id" | "folder">) {
   return link.folder ?? ("ChatGPT-" + link.id);
 }
 async function pruneEmptySharedFolders() {
-  const keep = new Set(links.map(sharedFolderName));
+  const keep = new Set(links.map(link => sharedFolderName(link).toLowerCase()));
   let entries;
   try { entries = await readdir(root, { withFileTypes: true }); } catch { return; }
   let pruned = 0;
   for (const entry of entries) {
-    if (!sharedFolderRe.test(entry.name) || keep.has(entry.name)) continue;
+    if (!sharedFolderRe.test(entry.name) || keep.has(entry.name.toLowerCase())) continue;
     const target = join(root, entry.name);
     try {
       const st = await lstat(target);

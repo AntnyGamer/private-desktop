@@ -807,30 +807,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         pendingPublicMode = -1;
         publicLogSeq = ackedPublicLogSeq = 0;
         pendingPublicLog = -1;
+        if (exited) autoCloseEligible = false;
         ApplyPublicModeSelection(lastPublicMode);
         ApplyPublicLogSelection(lastPublicLog);
         UpdatePublicSummary();
         UpdateModeVisibility();
         UpdateButtons();
-        if (autoCloseEligible && !busy && !confirming && !connecting.IsRunning) {
-            bool shouldClose = autoCloseOnConsole.Checked;
-            autoCloseEligible = false;
-            if (shouldClose) {
-                if (HasEdits()) {
-                    notice.Text = "ChatGPT console is running. This window stayed open because you have unsaved changes.";
-                    notice.ForeColor = Muted;
-                } else if (publicIds.Length > 0 || publicHasPending) {
-                    BeginInvoke((Action)(() => {
-                        if (!IsDisposed && !busy && !confirming && !HasEdits() && publicHostConnected && (publicIds.Length > 0 || publicHasPending)) {
-                            Close();
-                        }
-                    }));
-                } else {
-                    notice.Text = "Kept open because no ChatGPT account is linked yet.";
-                    notice.ForeColor = Muted;
-                }
-            }
-        }
     }
     private bool PublicAction(string action)
     {
@@ -943,6 +925,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicLogSeq = ackedPublicLogSeq = 0;
         pendingPublicLog = -1;
         int gen = System.Threading.Interlocked.Increment(ref publicPipeGen);
+        bool suppressFocus = autoCloseEligible && autoCloseOnConsole.Checked;
         UpdatePublicSummary();
         UpdateModeVisibility();
         UpdateButtons();
@@ -961,7 +944,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 }
                 return;
             }
-            if (ShowInTaskbar && Opacity > 0 && IsHandleCreated && !controllerDisposed && !(autoCloseEligible && autoCloseOnConsole.Checked)) {
+            if (ShowInTaskbar && Opacity > 0 && IsHandleCreated && !controllerDisposed && !suppressFocus) {
                 try { BeginInvoke((Action)(() => { if (!controllerDisposed) BringToForeground(); })); }
                 catch (InvalidOperationException) {}
             }
@@ -2863,9 +2846,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             ApplyStatus(found, true, true);
             if (!skipAutoConnect && connectOnOpen.Checked && valid && !running) autoCloseEligible = false;
             StartPublicHost(TextValue(found, "publicNode"));
-            notice.Text = skipAutoConnect && connectOnOpen.Checked && autoCloseOnConsole.Checked ? "Skipped automatic startup actions for this launch."
+            bool autoCloseConfigured = publicHostConfigured && autoCloseOnConsole.Checked;
+            notice.Text = skipAutoConnect && connectOnOpen.Checked && autoCloseConfigured ? "Skipped automatic startup actions for this launch."
                 : skipAutoConnect && connectOnOpen.Checked ? "Skipped automatic Private Tunnel connection for this launch."
-                : skipAutoConnect && autoCloseOnConsole.Checked ? "Skipped auto-close for this launch."
+                : skipAutoConnect && autoCloseConfigured ? "Skipped auto-close for this launch."
                 : "";
             notice.ForeColor = Muted; timer.Start();
         } catch (Exception ex) {

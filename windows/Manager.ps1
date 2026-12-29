@@ -338,21 +338,21 @@ function Get-AppVersion([string]$pkgPath) {
     $script:versionCache[$pkgPath] = @{stamp=$stamp; version=$ver}
     return $ver
 }
-function Get-TogglePreference([string]$path) {
+function Read-PreferenceFile([string]$path, [string]$expected) {
     try {
         $file = [IO.FileInfo]::new($path)
-        return $file.Exists -and $file.Length -eq 2 -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($path) -ceq 'on'
+        return $file.Exists -and $file.Length -eq $expected.Length -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($path) -ceq $expected
     } catch { return $false }
 }
-function Get-AutoConnect { return Get-TogglePreference $preferencePath }
-function Get-AutoCloseChatGpt { return Get-TogglePreference $autoCloseChatGptPath }
-# A local display preference, separate from access policy and compatible with rollback.
-function Get-DetailedActivity {
-    try {
-        $file = [IO.FileInfo]::new($activityPath)
-        return -not ($file.Exists -and $file.Length -eq 7 -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($activityPath) -ceq 'compact')
-    } catch { return $true }
+function Set-PreferenceFile([string]$path, $enabled, [string]$onValue, [string]$offValue, [string]$errorMessage) {
+    if ($enabled -isnot [bool]) { Fail $errorMessage }
+    if ([IO.File]::GetAttributes($runtime) -band [IO.FileAttributes]::ReparsePoint) { Fail 'The runtime folder is linked.' }
+    Write-Atomic $path $(if ($enabled) { $onValue } else { $offValue })
 }
+function Get-AutoConnect { return Read-PreferenceFile $preferencePath 'on' }
+function Get-AutoCloseChatGpt { return Read-PreferenceFile $autoCloseChatGptPath 'on' }
+# A local display preference, separate from access policy and compatible with rollback.
+function Get-DetailedActivity { return -not (Read-PreferenceFile $activityPath 'compact') }
 function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$includeSettings = $true) {
     $t = if ($hasPreloaded) { $preloadedTask } else { Get-OwnTask }
     $meta = Get-ProfileMeta
@@ -682,23 +682,9 @@ try {
                 $result = @{}
             }
             'start' { if (-not (Active-Task $t)) { Start-Connection $t $true; if ($script:started) { $preloadedTask = $null; $hasPreloaded = $false } } }
-            'autoConnect' {
-                if ($request.enabled -isnot [bool]) { Fail 'Choose whether to connect on open.' }
-                $preference = if ($request.enabled) { 'on' } else { 'off' }
-                Write-Atomic $preferencePath $preference
-            }
-            'autoCloseChatGpt' {
-                if ($request.enabled -isnot [bool]) { Fail 'Choose whether to auto-close when the ChatGPT console starts.' }
-                if ([IO.File]::GetAttributes($runtime) -band [IO.FileAttributes]::ReparsePoint) { Fail 'The runtime folder is linked.' }
-                $preference = if ($request.enabled) { 'on' } else { 'off' }
-                Write-Atomic $autoCloseChatGptPath $preference
-            }
-            'activityDisplay' {
-                if ($request.enabled -isnot [bool]) { Fail 'Choose detailed or compact activity.' }
-                if ([IO.File]::GetAttributes($runtime) -band [IO.FileAttributes]::ReparsePoint) { Fail 'The runtime folder is linked.' }
-                $preference = if ($request.enabled) { 'detailed' } else { 'compact' }
-                Write-Atomic $activityPath $preference
-            }
+            'autoConnect' { Set-PreferenceFile $preferencePath $request.enabled 'on' 'off' 'Choose whether to connect on open.' }
+            'autoCloseChatGpt' { Set-PreferenceFile $autoCloseChatGptPath $request.enabled 'on' 'off' 'Choose whether to auto-close when the ChatGPT console starts.' }
+            'activityDisplay' { Set-PreferenceFile $activityPath $request.enabled 'detailed' 'compact' 'Choose detailed or compact activity.' }
             'stop' { Stop-Connection; Release-Launcher }
             'startup' {
                 if ($request.enabled -isnot [bool]) { Fail 'Choose whether to start at Windows sign-in.' }

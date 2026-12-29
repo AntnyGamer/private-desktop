@@ -295,6 +295,13 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
       }, wait);
     };
 
+    const markAlive = () => {
+      awaitingPong = false;
+      last = Date.now();
+      delay = 3000;
+      schedulePing();
+    };
+
     const destroy = openRfc6455(origin, {
       Authorization: authorization(link), "User-Agent": userAgent
     }, {
@@ -312,12 +319,7 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         healthyTimer = setTimeout(() => { delay = 3000; wasHealthy = true; }, 60000);
         healthyTimer.unref();
       },
-      onPong() {
-        awaitingPong = false;
-        last = Date.now();
-        delay = 3000;
-        schedulePing();
-      },
+      onPong: markAlive,
       onReject(statusCode, headers, body) {
         if (statusCode === 403 && headers["x-device-state"] === "absent") {
           permanentStop = true;
@@ -331,10 +333,7 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
       async onMessage(data) {
         if (signal.aborted || data.length > maxIncomingBytes) return end();
         if (data === "disconnect") return end();
-        awaitingPong = false;
-        last = Date.now();
-        delay = 3000;
-        schedulePing();
+        markAlive();
         if (data === "pong") return;
         let frame;
         try { frame = requestFrame.parse(JSON.parse(data)); } catch { return end(); }

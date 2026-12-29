@@ -222,6 +222,11 @@ internal static class ManagerTests
         typeof(CheckBox).GetMethod("OnClick",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(autoCloseBox,new object[]{EventArgs.Empty});
         Until(() => !Field<bool>("busy") && autoCloseBox.Checked, "Could not save auto-close preference.");
         SetField("autoCloseEligible", true);
+        Field<Label>("notice").Text = "";
+        CallMethod("ResetPublicHostState", true);
+        Check(!Field<bool>("autoCloseEligible") && Field<Label>("notice").Text == "",
+            "ResetPublicHostState(true) should clear autoCloseEligible without setting an empty-account notice.");
+        SetField("autoCloseEligible", true);
         CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
         Check(!app.IsDisposed && Field<Label>("notice").Text.Contains("no ChatGPT account is linked"),
             "Auto-close closed the window with zero linked accounts.");
