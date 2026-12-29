@@ -32,10 +32,12 @@ export function msUntilUtcMidnight(jitterMinMs = 60000, jitterMaxMs = 900000) {
 }
 
 export function parseRetryAfter(value: string | string[] | null | undefined) {
-  const raw = Array.isArray(value) ? value[0] : value;
+  const raw = (Array.isArray(value) ? value[0] : value)?.trim();
+  if (!raw) return 0;
   const seconds = Number(raw);
-  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
-  return Math.min(seconds * 1000, 3600000);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 3600000);
+  const dateMs = Date.parse(raw) - Date.now();
+  return Number.isFinite(dateMs) && dateMs > 0 ? Math.min(dateMs, 3600000) : 0;
 }
 
 function encodeClientFrame(opcode: number, payload: Buffer) {
@@ -259,6 +261,7 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     const signal = AbortSignal.any([stop, session.signal]);
     const active = new Set<string>();
     let heartbeat: NodeJS.Timeout | undefined;
+    let healthyTimer: NodeJS.Timeout | undefined;
     let last = Date.now();
     let permanentStop = false;
     let nextWaitMs: number | null = null;
@@ -266,18 +269,23 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     const end = () => session.abort();
     const connectTimer = setTimeout(end, 15000);
 
-    const schedulePing = () => {
+    const schedulePing = (baseWait?: number) => {
       clearTimeout(heartbeat);
       // 85-95 s jittered interval stays inside Cloudflare's ~100 s WebSocket idle timeout.
-      const wait = 85000 + Math.floor(Math.random() * 10000);
+      const wait = baseWait ?? (85000 + Math.floor(Math.random() * 10000));
       heartbeat = setTimeout(() => {
         if (signal.aborted) return;
         const idle = Date.now() - last;
         if (idle > 190000) return end();
         // RFC 6455 protocol ping (0x9): answered by Cloudflare without waking the DO,
         // without billing duration, and without counting toward the DO request quota.
-        if (idle >= 80000) client?.ping();
-        schedulePing();
+        if (idle >= 80000) {
+          client?.ping();
+          schedulePing();
+        } else {
+          // Wait only until the idle window actually reaches 85-95 s (prevents drifting to ~165 s).
+          schedulePing(Math.max(5000, 85000 - idle + Math.floor(Math.random() * 10000)));
+        }
       }, wait);
     };
 
@@ -291,6 +299,8 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         status(true);
         last = Date.now();
         schedulePing();
+        healthyTimer = setTimeout(() => { delay = 2000; }, 10000);
+        healthyTimer.unref();
       },
       onPong() {
         last = Date.now();
@@ -317,12 +327,19 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         const { id, deadline, call } = frame;
         const remaining = Math.min(44000, deadline - Date.now());
         if (call.args.computer !== link.id || remaining <= 0 || active.has(id)) return end();
-        const limit = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
+        const callAbort = new AbortController();
+        const callTimer = setTimeout(() => callAbort.abort(), remaining);
+        callTimer.unref();
+        const limit = AbortSignal.any([signal, callAbort.signal]);
         let reply;
-        if (active.size < 4) {
-          active.add(id);
-          try { reply = await perform(call, limit); } catch { /* no local paths/errors over the wire */ }
-          finally { active.delete(id); }
+        try {
+          if (active.size < 4) {
+            active.add(id);
+            try { reply = await perform(call, limit); } catch { /* no local paths/errors over the wire */ }
+            finally { active.delete(id); }
+          }
+        } finally {
+          clearTimeout(callTimer);
         }
         if (!limit.aborted && client) client.sendText(JSON.stringify({ id, data: reply }));
       },
@@ -332,6 +349,7 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
     clearTimeout(connectTimer);
     clearTimeout(heartbeat);
+    clearTimeout(healthyTimer);
     destroy();
     status(false);
     if (permanentStop) return;

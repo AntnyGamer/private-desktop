@@ -88,6 +88,7 @@ async function purge() {
       signal: netSignal(7000)
     }).catch(() => null);
     if (response?.ok || (response?.status === 403 && response.headers.get("X-Device-State") === "absent")) {
+      void response.body?.cancel().catch(() => {});
       await save(links.filter(other => other !== link));
       progressed = true;
     } else if (response?.status === 429 || response?.status === 503 || response?.status === 500) {
@@ -98,7 +99,11 @@ async function purge() {
       if (!Number.isFinite(len) || len <= 65536) {
         const text = (await response.text().catch(() => "")).slice(0, 16384);
         if (quotaExhaustedRe.test(text)) exactWaitMs = Math.max(exactWaitMs, msUntilUtcMidnight());
+      } else {
+        void response.body?.cancel().catch(() => {});
       }
+    } else {
+      void response?.body?.cancel().catch(() => {});
     }
   }
   status();
@@ -137,7 +142,10 @@ async function action(line: string) {
       method: "POST", redirect: "error", signal: netSignal(12000),
       headers: { "User-Agent": userAgent, Authorization: user.Authorization, "X-Computer-Name": computerName }
     });
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error();
+    }
     const grant = credential.parse(await response.json());
     const link = { ...grant, email: user.email, origin: ORIGIN, issuer: ISSUER, workspace: root, revoked: false };
     try {
@@ -145,8 +153,9 @@ async function action(line: string) {
       await mkdir(file(folderFor(link.id), true));
       await save([...links, link]);
     } catch (e) {
-      await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
-        signal: netSignal(7000), headers: { "User-Agent": userAgent, Authorization: authorization(link) } }).catch(() => {});
+      const cleanup = await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
+        signal: netSignal(7000), headers: { "User-Agent": userAgent, Authorization: authorization(link) } }).catch(() => null);
+      void cleanup?.body?.cancel().catch(() => {});
       throw e;
     }
     connect(link);
@@ -157,6 +166,7 @@ async function action(line: string) {
   if (!link) return;
   active.get(link.id)?.abort();
   active.delete(link.id);
+  online.delete(link.id);
   await save(links.map(item => item === link ? { ...item, revoked: true } : item));
   status();
   purgeDelay = 60000;
