@@ -9,7 +9,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Private Desktop",
-    "shortDescription": "Use your Windows PC from ChatGPT",
+    "shortDescription": "Your Windows PC in ChatGPT",
     "longDescription": "Connect your own x64 Windows PC to ChatGPT on web, iPhone, Android, or Windows, with no phone app or tunnel setup needed. Access all Private Desktop tools on authorized folders: read, edit, search, diff, and archive files; work with PDF, DOCX, Excel, and SQLite files; run PowerShell, CMD, or SSH sessions; inspect or automate isolated or approved signed-in browsers; and manage linked PCs. Your PC enforces local settings and approval mode (Review mode by default, asking in ChatGPT before running actions). Closing the app keeps a visible console window open until you close it or press Ctrl+C. Requests and results pass through a relay in transit without persistent storage.",
     "developerName": "Pending verification",
     "category": "Productivity",

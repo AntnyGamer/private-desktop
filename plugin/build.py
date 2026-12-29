@@ -32,6 +32,19 @@ site = out / "site"
 site.mkdir(parents=True, exist_ok=True)
 icon = root / "windows/assets/private-desktop.png"
 manifest = json.loads((plugin / "listing.json").read_text(encoding="utf-8").replace("https://desktop.invalid", origin))
+interface = manifest["interface"]
+if len(interface["displayName"]) > 30 or "\n" in interface["displayName"]:
+    sys.exit("displayName must be a single line of 30 characters or fewer.")
+if len(interface["shortDescription"]) > 30 or "\n" in interface["shortDescription"]:
+    sys.exit("shortDescription (Subtitle) must be a single line of 30 characters or fewer.")
+if len(interface["longDescription"]) > 4000:
+    sys.exit("longDescription must be 4,000 characters or fewer.")
+prompts = interface.get("defaultPrompt", [])
+if len(prompts) > 3 or len(set(prompts)) != len(prompts) or any(len(p) > 128 or "\n" in p or "@" in p for p in prompts):
+    sys.exit("defaultPrompt must contain at most 3 unique single-line prompts (128 chars max, no @mentions).")
+caps = interface.get("capabilities", [])
+if len(caps) > 20 or any(len(c) > 120 or "\n" in c for c in caps):
+    sys.exit("capabilities must contain at most 20 single-line entries (120 chars max).")
 metadata = manifest["extensions"]["com.openai"]
 manifest["author"]["name"] = manifest["interface"]["developerName"] = cfg["publisher"]
 if len(cfg["publisher"]) > 80 or not re.fullmatch(r"[^@\s]+@[^@\s]+", cfg["email"]):
