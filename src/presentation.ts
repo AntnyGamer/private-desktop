@@ -1,6 +1,6 @@
 // Human-readable MCP presentation and shared console logging; tool identifiers and result schemas stay stable.
 import { lstatSync, readFileSync } from "node:fs";
-import { isSensitiveCommand, isSensitiveField, isSensitivePath, isSensitiveText, redactConsoleText, sanitizeConsoleUrl } from "./redact.ts";
+import { isSensitiveCommand, isSensitiveField, isSensitivePath, isSensitiveText, redactConsoleText, sanitizeConsoleUrl, sensitivePromptRe } from "./redact.ts";
 
 const icon = readFileSync(new URL("../windows/assets/private-desktop.png", import.meta.url)).toString("base64");
 export const serverIcon = { src: "data:image/png;base64," + icon, mimeType: "image/png", sizes: ["128x128"] };
@@ -210,14 +210,18 @@ export function parseLogLevel(raw: string | undefined | null): LogLevel | null {
   return null;
 }
 
-export function readLogLevelPreference(filePath: string, fallback: LogLevel = "standard"): LogLevel {
+export function readBoundedPreference<T extends string>(filePath: string, parse: (raw: string) => T | null, fallback: T): T {
   try {
     const info = lstatSync(filePath);
-    if (!info.isFile() || info.isSymbolicLink() || info.size > 16) return fallback;
-    return parseLogLevel(readFileSync(filePath, "utf8")) ?? fallback;
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 32) return fallback;
+    return parse(readFileSync(filePath, "utf8")) ?? fallback;
   } catch {
     return fallback;
   }
+}
+
+export function readLogLevelPreference(filePath: string, fallback: LogLevel = "standard"): LogLevel {
+  return readBoundedPreference(filePath, parseLogLevel, fallback);
 }
 
 export function shouldUseColor(
@@ -451,11 +455,19 @@ function formatBrowserStep(step: any): string {
   return `${action} ${label}`.trim();
 }
 
-const sensitivePromptRe = /(?:password|passphrase|verification code|security code|recovery code|one.time (?:code|password)|enter pin|authenticator code|api key|access token)(?: for [^:\r\n]{1,200})?\s*:\s*$/i;
-
 function hasSensitivePromptTail(text: string): boolean {
   const last = sanitizeConsoleText(text.slice(-1024), true).split("\n").at(-1)?.trim() ?? "";
   return sensitivePromptRe.test(last);
+}
+
+function parseExitCode(tool: string, text: string | undefined): number | undefined {
+  if (!text || (tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output")) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    return typeof parsed?.exit === "number" && Number.isSafeInteger(parsed.exit) ? parsed.exit : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function formatResultDetails(
@@ -629,6 +641,27 @@ function formatResultDetails(
     return { lines: lines.length ? lines : [formatBytes(responseBytes)] };
   }
 
+  if (tool === "get_tool_result" && data && typeof data === "object") {
+    const inner = data.result;
+    const innerTool = typeof data.tool === "string" ? data.tool : "";
+    const parts: string[] = [];
+    if (innerTool) parts.push(`tool: ${toolDisplayName(innerTool)}`);
+    if (typeof data.status === "string") parts.push(`status: ${safeInline(data.status, 40)}`);
+    if (typeof data.resultAvailable === "boolean") parts.push(`resultAvailable: ${data.resultAvailable}`);
+    if (inner && typeof inner === "object") {
+      const innerStr = JSON.stringify(inner, (k, v) => {
+        if (k === "proof" || k === "base64" || (k === "data" && innerTool === "browser_screenshot")) return "[omitted]";
+        if ((k === "content" || k === "output") && typeof v === "string") return `[hidden · ${v.length.toLocaleString("en-US")} chars]`;
+        return typeof v === "string" ? redactConsoleText(v.slice(0, 200)) : v;
+      }, 2);
+      if (innerStr) {
+        const clipped = truncateBlock(innerStr, 700, 12);
+        return { lines: parts.length ? [parts.join(" · "), ...clipped.lines] : clipped.lines, note: clipped.note };
+      }
+    }
+    return { lines: parts.length ? [parts.join(" · ")] : [formatBytes(responseBytes)] };
+  }
+
   const summary = activityResult(tool, text);
   if (summary) return { lines: [summary] };
 
@@ -723,19 +756,33 @@ type CallTrack = {
 
 const failureDescriptions: Record<string, string> = {
   local_refusal: "refused by local validation or policy",
+  approval_declined: "declined in ChatGPT",
+  approval_cancelled: "approval cancelled",
+  approval_expired: "approval expired",
+  request_cancelled: "request cancelled",
+  request_cancelled_or_timed_out: "cancelled or timed out",
+  execution_timeout: "operation timed out",
+  ENOENT: "file or directory not found",
+  EACCES: "access denied",
+  EPERM: "Windows refused the operation",
+  EEXIST: "destination already exists",
+  ENOSPC: "insufficient disk space",
+  EBUSY: "resource busy"
+};
+
+const consoleFailureHeadlines: Record<string, string> = {
   approval_declined: "Denied in ChatGPT",
   approval_cancelled: "Approval cancelled",
   approval_expired: "Approval expired",
   request_cancelled: "Cancelled",
-  request_cancelled_or_timed_out: "Cancelled or timed out",
-  execution_timeout: "Timed out",
-  ENOENT: "File or directory not found",
-  EACCES: "Access denied",
-  EPERM: "Windows refused the operation",
-  EEXIST: "Destination already exists",
-  ENOSPC: "Insufficient disk space",
-  EBUSY: "Resource busy"
+  request_cancelled_or_timed_out: "Cancelled or timed out"
 };
+
+function describeFailure(code: string, capitalize = false): string {
+  const desc = failureDescriptions[code];
+  if (!desc) return capitalize ? code : "operation failed";
+  return capitalize ? desc[0]!.toUpperCase() + desc.slice(1) : desc;
+}
 
 export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
   let level: LogLevel = options.level ?? "standard";
@@ -948,13 +995,7 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
         }
 
         // Standard mode: concise single outcome line
-        let exitCode: number | undefined;
-        if (event.text && (event.tool === "start_process" || event.tool === "send_input" || event.tool === "read_process_output")) {
-          try {
-            const parsed = JSON.parse(event.text);
-            if (typeof parsed?.exit === "number" && Number.isSafeInteger(parsed.exit)) exitCode = parsed.exit;
-          } catch {}
-        }
+        const exitCode = parseExitCode(event.tool, event.text);
         const statusText = exitCode !== undefined && exitCode !== 0
           ? yellow(`${t.label} exited ${exitCode}`)
           : green(`${t.label} completed`);
@@ -973,22 +1014,21 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
         const isUserCancelOrDeny = event.failureCode === "approval_declined" || event.failureCode === "approval_cancelled" || event.failureCode === "approval_expired";
         const isCancelled = event.failureCode === "request_cancelled" || event.failureCode === "request_cancelled_or_timed_out";
         if (level === "off") {
-          if (isUserCancelOrDeny) return;
+          if (isUserCancelOrDeny && !event.operationMayHaveRun) return;
           emit(`${stamp()}  ${acctPrefix(account)}${red(`Error${sep()}${t.label}`)}${sep()}${formatDuration(event.elapsedMs)}${sep()}${sanitizeConsoleText(event.failureCode, false)}${tagSuffix(t.tag)}`);
           noteOtherLine();
           return;
         }
-        const headline = isUserCancelOrDeny
-          ? yellow(failureDescriptions[event.failureCode] ?? event.failureCode)
-          : isCancelled
-            ? yellow(failureDescriptions[event.failureCode] ?? "Cancelled")
-            : red("Failed");
+        const headlineText = isUserCancelOrDeny && event.operationMayHaveRun
+          ? (event.failureCode === "approval_declined" ? "Output sharing denied" : event.failureCode === "approval_expired" ? "Output approval expired" : "Output approval cancelled")
+          : consoleFailureHeadlines[event.failureCode];
+        const headline = headlineText ? yellow(headlineText) : red("Failed");
         const reason = level === "detailed"
-          ? sanitizeConsoleText(redactConsoleText(event.errorMessage || failureDescriptions[event.failureCode] || event.failureCode), false)
-          : sanitizeConsoleText(failureDescriptions[event.failureCode] ?? "operation failed", false);
+          ? sanitizeConsoleText(redactConsoleText(event.errorMessage || describeFailure(event.failureCode, true)), false)
+          : sanitizeConsoleText(describeFailure(event.failureCode, false), false);
         const parts = [headline, t.label, formatDuration(event.elapsedMs)];
         if (!isUserCancelOrDeny && !isCancelled) parts.push(reason);
-        if (event.operationMayHaveRun && !isUserCancelOrDeny) parts.push(yellow("may have already run"));
+        if (event.operationMayHaveRun) parts.push(yellow("may have already run"));
         emit(`${stamp()}  ${acctPrefix(account)}${parts.join(sep())}${tagSuffix(t.tag)}`);
         noteOtherLine();
       }
@@ -1049,14 +1089,7 @@ export function consoleMessage(event: string, description?: string, detailed = f
   if (stage === "failed") {
     if (!detailed) return "⚠️ " + event;
     const reason = /\breason=([a-zA-Z0-9_]+)\b/.exec(event)?.[1];
-    const descriptions: Record<string, string> = {
-      local_refusal: "refused by local validation or policy", approval_declined: "declined in ChatGPT",
-      approval_cancelled: "approval cancelled", approval_expired: "approval expired", request_cancelled: "request cancelled",
-      request_cancelled_or_timed_out: "cancelled or timed out", execution_timeout: "operation timed out",
-      ENOENT: "file or directory not found", EACCES: "access denied", EPERM: "Windows refused the operation",
-      EEXIST: "destination already exists", ENOSPC: "insufficient disk space", EBUSY: "resource busy"
-    };
-    return "⚠️ " + label + (activity ? " — " + activity : "") + " — " + (reason && descriptions[reason] || "operation failed") +
+    return "⚠️ " + label + (activity ? " — " + activity : "") + " — " + (reason ? describeFailure(reason, false) : "operation failed") +
       (event.includes("operation_may_have_run=true") ? "; check the current state before retrying." : ".");
   }
   if (stage === "returned") {

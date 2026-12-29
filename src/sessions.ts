@@ -6,6 +6,7 @@ import { helper, env, getTerminalEnv, root, DirectoryUnavailable, policy, reject
 import { hardenedReadOnlyEnv, resolveOpenSsh, resolvePowerShell } from "./env.ts";
 import {join} from "node:path";
 import { getProcessWaitLimit } from "./vendor/desktop-commander/wait.ts";
+import { sensitivePromptRe } from "./redact.ts";
 
 type Mode="powershell"|"cmd"|"ssh";
 type StreamTail={text:string;turn:number};
@@ -52,7 +53,7 @@ export function detectPrompt(text:string){
   const rawLast=stripAnsi(text.slice(-2048),true).split(/[\r\n]/).at(-1)??"";
   const last=rawLast.trim();
   if(!last||last.length>512)return undefined;
-  if(/(?:password|passphrase|verification code|security code|recovery code|one.time (?:code|password)|enter pin|authenticator code|api key|access token)(?: for [^:\r\n]{1,200})?\s*:\s*$/i.test(last))return "sensitive_input";
+  if(sensitivePromptRe.test(last))return "sensitive_input";
   if(/^(?:\([^)]{1,64}\)\s*)?(?:PS [^<>]{1,400}>|[A-Za-z]:\\[^<>]{0,400}>)$/i.test(last))return "shell";
   if(/^(?:>>>|>>|\.\.\.|In \[\d+\]:|\.\.\.+:|R>|irb(?:\([^)]*\))?:\d+:\d+>|js>|julia>|scala>|ghci>|lua>)$/.test(last))return "repl";
   // Match bare "> " only when followed by prompt whitespace (avoids markdown/HTML ">").

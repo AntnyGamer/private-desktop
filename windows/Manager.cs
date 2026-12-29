@@ -489,6 +489,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             writer = publicPipeWriter;
             publicPipe = null;
             publicPipeWriter = null;
+            publicConsolePid = 0;
             publicHostConnected = false;
             publicHostStarting = false;
         }
@@ -581,13 +582,35 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (index == 1) return "Auto-runs authorized file reads, edits, searches, basic diagnostics, and local opt-ins. Still asks before destructive, arbitrary shell, or sensitive actions.";
         return "Asks in ChatGPT before most actions and sensitive output sharing (default).";
     }
-    private static string LogLevelName(int index)
-    {
-        return index == 2 ? "Detailed" : index == 0 ? "Off" : "Standard";
-    }
     private static string LogLevelWireName(int index)
     {
         return index == 2 ? "detailed" : index == 0 ? "off" : "standard";
+    }
+    private void SyncPublicSequenced(Dictionary<string, object> message, string seqKey, int targetValue, ref int localSeq, ref int ackedSeq, ref int lastValue, ref int pendingValue, Action<int> apply)
+    {
+        int msgSeq = 0;
+        object seqObj;
+        if (message.TryGetValue(seqKey, out seqObj) && seqObj != null) {
+            int.TryParse(Convert.ToString(seqObj), out msgSeq);
+        }
+        // Only apply authoritative updates once all newer in-flight requests are acknowledged.
+        if (msgSeq >= localSeq) {
+            if (msgSeq > ackedSeq) ackedSeq = msgSeq;
+            lastValue = targetValue;
+            pendingValue = -1;
+            apply(targetValue);
+        }
+    }
+    private void SendPublicSequenced(int chosen, string actionPrefix, string wireValue, ref int localSeq, int ackedSeq, int lastValue, ref int pendingValue, Action<int> apply)
+    {
+        int fallback = pendingValue >= 0 ? pendingValue : lastValue;
+        int reqSeq = ++localSeq;
+        if (!PublicAction(actionPrefix + ":" + wireValue + ":" + reqSeq)) {
+            localSeq = Math.Max(ackedSeq, reqSeq - 1);
+            apply(fallback);
+        } else {
+            pendingValue = chosen;
+        }
     }
     private static string LogLevelDescription(int index)
     {
@@ -750,6 +773,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicOnlineCount = 0;
         publicIds = new string[0];
         publicWorkspace = "";
+        publicConsolePid = 0;
         publicModeSeq = ackedPublicModeSeq = 0;
         pendingPublicMode = -1;
         publicLogSeq = ackedPublicLogSeq = 0;
@@ -809,32 +833,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         } finally { syncingAccounts = false; }
         string m = TextValue(message, "mode");
         int targetMode = m == "unrestricted" ? 2 : m == "routine" ? 1 : 0;
-        int msgSeq = 0;
-        object seqObj;
-        if (message.TryGetValue("modeSeq", out seqObj) && seqObj != null) {
-            int.TryParse(Convert.ToString(seqObj), out msgSeq);
-        }
-        // Only apply authoritative mode updates once all newer in-flight mode requests are acknowledged.
-        if (msgSeq >= publicModeSeq) {
-            if (msgSeq > ackedPublicModeSeq) ackedPublicModeSeq = msgSeq;
-            lastPublicMode = targetMode;
-            pendingPublicMode = -1;
-            ApplyPublicModeSelection(targetMode);
-        }
+        SyncPublicSequenced(message, "modeSeq", targetMode, ref publicModeSeq, ref ackedPublicModeSeq, ref lastPublicMode, ref pendingPublicMode, ApplyPublicModeSelection);
         if (message.ContainsKey("logLevel")) {
             string lv = TextValue(message, "logLevel");
             int targetLog = lv == "detailed" ? 2 : lv == "off" ? 0 : 1;
-            int logSeqVal = 0;
-            object logSeqObj;
-            if (message.TryGetValue("logSeq", out logSeqObj) && logSeqObj != null) {
-                int.TryParse(Convert.ToString(logSeqObj), out logSeqVal);
-            }
-            if (logSeqVal >= publicLogSeq) {
-                if (logSeqVal > ackedPublicLogSeq) ackedPublicLogSeq = logSeqVal;
-                lastPublicLog = targetLog;
-                pendingPublicLog = -1;
-                ApplyPublicLogSelection(targetLog);
-            }
+            SyncPublicSequenced(message, "logSeq", targetLog, ref publicLogSeq, ref ackedPublicLogSeq, ref lastPublicLog, ref pendingPublicLog, ApplyPublicLogSelection);
         }
         publicHasPending = TextValue(message, "pending") != "0";
         if (publicIds.Length == 0 && !publicHasPending && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
@@ -848,7 +851,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateModeVisibility();
         UpdateButtons();
     }
-    private bool StartPublicHost(string node)
+    private bool StartPublicHost(string node, bool skipInitialAttach = false)
     {
         if (node.Length == 0) {
             publicHostConfigured = false;
@@ -873,7 +876,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateButtons();
         Task.Run(async () => {
             // Attach seamlessly to an already-running ChatGPT console before launching a new one.
-            if (await ConnectAndListenPublicPipeAsync(gen, 450)) return;
+            if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 450)) return;
             if (controllerDisposed || gen != publicPipeGen) return;
             StopLegacyPublicConsole();
             if (!LaunchPublicConsole()) {
@@ -908,11 +911,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (oldPid > 0) {
             await Task.Run(() => {
                 try {
-                    using (var p = Process.GetProcessById(oldPid)) { p.WaitForExit(3000); }
+                    using (var p = Process.GetProcessById(oldPid)) {
+                        if (string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase)) p.WaitForExit(3000);
+                    }
                 } catch {}
             });
         }
-        return StartPublicHost(node);
+        return StartPublicHost(node, true);
     }
     private bool controllerDisposed;
     private void StopController()
@@ -1811,14 +1816,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 UpdateModeVisibility();
                 return;
             }
-            int reqSeq = ++publicModeSeq;
             string modeName = chosen == 2 ? "unrestricted" : chosen == 1 ? "routine" : "review";
-            if (!PublicAction("mode:" + modeName + ":" + reqSeq)) {
-                publicModeSeq = Math.Max(ackedPublicModeSeq, reqSeq - 1);
-                ApplyPublicModeSelection(fallbackMode);
-            } else {
-                pendingPublicMode = chosen;
-            }
+            SendPublicSequenced(chosen, "mode", modeName, ref publicModeSeq, ackedPublicModeSeq, lastPublicMode, ref pendingPublicMode, ApplyPublicModeSelection);
             UpdatePublicSummary();
             UpdateModeVisibility();
         };
@@ -1845,15 +1844,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicLogBox.SelectedIndexChanged += delegate {
             if (syncingPublicLog || !publicHostConnected || publicLogBox.SelectedIndex < 0) return;
             int chosen = publicLogBox.SelectedIndex;
-            int fallbackLog = pendingPublicLog >= 0 ? pendingPublicLog : lastPublicLog;
             if (chosen == lastPublicLog && publicLogSeq == ackedPublicLogSeq) return;
-            int reqSeq = ++publicLogSeq;
-            if (!PublicAction("log:" + LogLevelWireName(chosen) + ":" + reqSeq)) {
-                publicLogSeq = Math.Max(ackedPublicLogSeq, reqSeq - 1);
-                ApplyPublicLogSelection(fallbackLog);
-            } else {
-                pendingPublicLog = chosen;
-            }
+            SendPublicSequenced(chosen, "log", LogLevelWireName(chosen), ref publicLogSeq, ackedPublicLogSeq, lastPublicLog, ref pendingPublicLog, ApplyPublicLogSelection);
             UpdatePublicSummary();
         };
         tips.SetToolTip(publicLogBox, "Controls ChatGPT console verbosity. Independent of Review, Routine, Unrestricted, and Private Tunnel.");

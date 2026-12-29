@@ -36,7 +36,9 @@ export function redactText(value: string): string {
       });
 }
 
-const sensitiveTextRe = /(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|asplaintext|encodedcommand|sshpass|auth\s+token|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|https?:\/\/[^/\s]+:[^@\s]+@)/i;
+const sensitiveTextRe = /(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|asplaintext|encodedcommand|sshpass|auth\s+token|oauth2[-_]?bearer|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|https?:\/\/[^/\s]+:[^@\s]+@)/i;
+
+export const sensitivePromptRe = /(?:password|passphrase|verification code|security code|recovery code|one.time (?:code|password)|enter pin|authenticator code|api key|access token)(?: for [^:\r\n]{1,200})?\s*:\s*$/i;
 
 export function isSensitiveText(value: string): boolean {
   return sensitiveTextRe.test(value);
@@ -59,7 +61,7 @@ export function isSensitiveField(label?: string, context?: string, role?: string
 }
 
 const consoleExtraKvRe = /((?:connection[_-]?string|private[_-]?key|access[_-]?key|passphrase|client[_-]?secret|session[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|proof)["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;}"'()[\]{}]+))/gi;
-const cliSecretFlagRe = /((?:^|\s)--?(?:password|passwd|passphrase|token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|bearer)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+const cliSecretFlagRe = /((?:^|\s)--?(?:password|passwd|passphrase|token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|bearer|oauth2[-_]?bearer)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
 const urlUserInfoRe = /(https?:\/\/)[^/\s@:]+:[^/\s@]+@/gi;
 const jwtRe = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g;
 const curlUserFlagRe = /(\b(?:curl|wget)\b[^\r\n]*?(?:-u|--user)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
@@ -82,16 +84,17 @@ const sensitiveUrlParamRe = /(?:token|key|code|secret|auth|sig|signature|passwor
 export function sanitizeConsoleUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
-    if (u.username || u.password) {
-      u.username = "";
-      u.password = "";
-      u.host = "[redacted]@" + u.host;
+    const authority = `${u.protocol}//${u.username || u.password ? "[redacted]@" : ""}${u.host}`;
+    const pathname = redactConsoleText(u.pathname);
+    const params: string[] = [];
+    for (const [key, val] of u.searchParams.entries()) {
+      const safeKey = encodeURIComponent(key);
+      if (sensitiveUrlParamRe.test(key)) params.push(`${safeKey}=[redacted]`);
+      else params.push(`${safeKey}=${encodeURIComponent(redactConsoleText(val))}`);
     }
-    for (const key of [...u.searchParams.keys()]) {
-      if (sensitiveUrlParamRe.test(key)) u.searchParams.set(key, "[redacted]");
-    }
-    if (u.hash && isSensitiveText(u.hash)) u.hash = "#[redacted]";
-    return redactConsoleText(u.href);
+    const query = params.length ? `?${params.join("&")}` : "";
+    const hash = u.hash ? (isSensitiveText(u.hash) ? "#[redacted]" : redactConsoleText(u.hash)) : "";
+    return `${authority}${pathname}${query}${hash}`;
   } catch {
     return redactConsoleText(rawUrl);
   }

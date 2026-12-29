@@ -117,10 +117,12 @@ test("approval decisions, non-zero exit, failure, cancellation, concurrency, and
   assert.match(text(), /Output approved in ChatGPT/);
   assert.doesNotMatch(text(), /QUJDREVGR0hJSktMTU5PUA/);
 
-  // Denied and cancelled
+  // Denied (request vs output), and cancelled
   logger.activity({ type: "failed", callId: "d1", tool: "delete_file", mode: "review", stage: "declined", failureCode: "approval_declined", operationMayHaveRun: false, elapsedMs: 1200, errorMessage: "Declined in ChatGPT." }, "alice@example.com");
+  logger.activity({ type: "failed", callId: "d2", tool: "start_process", mode: "review", stage: "declined", failureCode: "approval_declined", operationMayHaveRun: true, elapsedMs: 800, errorMessage: "Declined in ChatGPT." }, "alice@example.com");
   logger.activity({ type: "failed", callId: "x1", tool: "start_process", mode: "routine", stage: "execution", failureCode: "request_cancelled", operationMayHaveRun: true, elapsedMs: 400, errorMessage: "Cancelled." }, "bob@example.com");
   assert.match(text(), /Denied in ChatGPT · Delete file · 1\.20 s/);
+  assert.match(text(), /Output sharing denied · Start process · 800 ms · may have already run/);
   assert.match(text(), /\[bob@example\.com\] Cancelled · Start process · 400 ms · may have already run/);
 
   // Concurrent requests across two linked accounts keep distinct tags and headers
@@ -150,7 +152,10 @@ test("sensitive redaction, interactive input hiding, truncation, control sanitiz
   assert.doesNotMatch(redactConsoleText("https://alice:hunter2@example.com/repo"), /hunter2/);
   assert.doesNotMatch(redactConsoleText("tool --password mysecretvalue"), /mysecretvalue/);
   assert.doesNotMatch(redactConsoleText("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"), /dozjgNryP4/);
-  assert.doesNotMatch(sanitizeConsoleUrl("https://example.com/callback?code=abc123&token=xyz789&page=1"), /abc123|xyz789/);
+  const cleanUrl = sanitizeConsoleUrl("https://alice:hunter2@example.com/callback?code=abc123&token=xyz789&page=1");
+  assert.equal(cleanUrl, "https://[redacted]@example.com/callback?code=[redacted]&token=[redacted]&page=1");
+  assert.doesNotMatch(cleanUrl, /hunter2|abc123|xyz789/);
+  assert.doesNotMatch(redactConsoleText("curl --oauth2-bearer my-secret-token https://example.com"), /my-secret-token/);
 
   const rawUntrusted = "\x1b[31mRED\x1b[0m\x1b]8;;https://evil.example\x07LINK\x1b]8;;\x07\u202eSPOOF\rOVERWRITE\n02:50:99 UTC  [admin] fake";
   const cleaned = sanitizeConsoleText(rawUntrusted, true);
@@ -177,9 +182,10 @@ test("sensitive redaction, interactive input hiding, truncation, control sanitiz
   assert.match(text(), /\[output hidden: sensitive prompt detected\]/);
   assert.match(text(), /fill "Password" = \[input hidden\]/);
 
-  // Sensitive file read content stays hidden.
+  // Sensitive file read content stays hidden; get_tool_result hides recovered content and base64.
   logger.activity({ type: "completed", callId: "f1", tool: "read_file", mode: "unrestricted", elapsedMs: 5, responseBytes: 64, args: { path: "C:\\proj\\.env" }, text: JSON.stringify({ content: "MY_DB_VAL=should-not-print", bytes: 26, lineCount: 1 }) }, "acct");
-  assert.doesNotMatch(text(), /should-not-print/);
+  logger.activity({ type: "completed", callId: "g1", tool: "get_tool_result", mode: "review", elapsedMs: 4, responseBytes: 90, args: { id: "11111111-2222-3333-4444-555555555555" }, text: JSON.stringify({ tool: "read_file", status: "returned", resultAvailable: true, result: { content: "NEVER_LEAK_RECOVERED", base64: "U0VDUkVU" } }) }, "acct");
+  assert.doesNotMatch(text(), /should-not-print|NEVER_LEAK_RECOVERED|U0VDUkVU/);
   assert.match(text(), /\[content hidden: possible sensitive file\]/);
 
   // Truncation bounds oversized output and neutralizes injected escape codes.

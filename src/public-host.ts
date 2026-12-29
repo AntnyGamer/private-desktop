@@ -12,7 +12,7 @@ import pkg from "../package.json" with { type: "json" };
 import { base, root, file, helper, closeGuardPool } from "./local.ts";
 import { desktop } from "./desktop.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
-import { createConsoleLogger, readLogLevelPreference, shouldUseColor } from "./presentation.ts";
+import { createConsoleLogger, readBoundedPreference, readLogLevelPreference, shouldUseColor } from "./presentation.ts";
 import { publicConsolePipeName, startPublicControlPipe, type PublicControlServer } from "./public-control.ts";
 import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
@@ -36,12 +36,11 @@ type Link = z.infer<typeof record>;
 const store = join(base, ".runtime", "chatgpt.dpapi");
 const modeFile = join(base, ".runtime", "public-mode.txt");
 const logFile = join(base, ".runtime", "public-log-level.txt");
-let publicMode: PublicMode = "review";
+let publicMode: PublicMode = readBoundedPreference(modeFile, raw => {
+  const value = raw.trim();
+  return value === "routine" || value === "review" || value === "unrestricted" ? value : null;
+}, "review");
 let lastModeSeq = 0;
-try {
-  const saved = (await readFile(modeFile, "utf8")).trim();
-  if (saved === "routine" || saved === "review" || saved === "unrestricted") publicMode = saved;
-} catch {}
 let publicLogLevel: PublicLogLevel = readLogLevelPreference(logFile, "standard");
 let lastLogSeq = 0;
 
@@ -234,63 +233,71 @@ function signIn() {
     .finally(() => { signingIn = false; });
 }
 
+async function persistPreference(
+  targetFile: string,
+  nextValue: string,
+  currentValue: string,
+  errorMsg: string,
+  onSaved: () => Promise<void> | void
+) {
+  if (nextValue === currentValue) {
+    status();
+    return;
+  }
+  try {
+    await atomicWriteText(targetFile, nextValue);
+  } catch {
+    send({ error: errorMsg });
+    status();
+    return;
+  }
+  await onSaved();
+  status();
+}
+
 async function action(line: string) {
+  if (line === "shutdown") {
+    shutdown();
+    return;
+  }
+  if (closing) return;
+
   const logCmd = parsePublicLogAction(line);
   if (logCmd) {
     if (logCmd.seq !== undefined) lastLogSeq = Math.max(lastLogSeq, logCmd.seq);
-    if (logCmd.level === publicLogLevel) {
-      if (!closing) status();
-      return;
-    }
-    try {
-      await atomicWriteText(logFile, logCmd.level);
-    } catch {
-      if (!closing) {
-        send({ error: "Could not save the ChatGPT console logging level. The previous setting is still active." });
-        status();
+    await persistPreference(
+      logFile,
+      logCmd.level,
+      publicLogLevel,
+      "Could not save the ChatGPT console logging level. The previous setting is still active.",
+      () => {
+        publicLogLevel = logCmd.level;
+        consoleLogger.setLevel(publicLogLevel);
+        if (consoleMode) consoleLogger.status(`Console logging: ${publicLogLevel}`);
       }
-      return;
-    }
-    publicLogLevel = logCmd.level;
-    consoleLogger.setLevel(publicLogLevel);
-    if (consoleMode) consoleLogger.status(`Console logging: ${publicLogLevel}`);
-    if (!closing) status();
+    );
     return;
   }
 
   const modeCmd = parsePublicModeAction(line);
   if (modeCmd) {
     if (modeCmd.seq !== undefined) lastModeSeq = Math.max(lastModeSeq, modeCmd.seq);
-    if (modeCmd.mode === publicMode) {
-      if (!closing) status();
-      return;
-    }
-    try {
-      await atomicWriteText(modeFile, modeCmd.mode);
-    } catch {
-      if (!closing) {
-        send({ error: "Could not save the ChatGPT approval mode. The previous mode is still active." });
-        status();
+    await persistPreference(
+      modeFile,
+      modeCmd.mode,
+      publicMode,
+      "Could not save the ChatGPT approval mode. The previous mode is still active.",
+      async () => {
+        publicMode = modeCmd.mode;
+        if (consoleMode) consoleLogger.status(`Approval mode: ${publicMode} (applies to all linked accounts)`);
+        // Clear cached instances synchronously so no new call can mix the new mode with an old session.
+        const stale = Array.from(desktops.values());
+        desktops.clear();
+        await Promise.all(stale.map(instance => instance.close().catch(() => {})));
       }
-      return;
-    }
-    publicMode = modeCmd.mode;
-    if (consoleMode) consoleLogger.status(`Approval mode: ${publicMode} (applies to all linked accounts)`);
-    if (!closing) {
-      // Clear cached instances synchronously so no new call can mix the new mode with an old session.
-      const stale = Array.from(desktops.values());
-      desktops.clear();
-      await Promise.all(stale.map(instance => instance.close().catch(() => {})));
-      status();
-    }
+    );
     return;
   }
-
-  if (line === "shutdown") {
-    shutdown();
-    return;
-  }
-  if (closing) return;
   if (line === "add") return signIn();
   if (line === "cancel") { waiting = undefined; return; }
   if (line === "approve") {
@@ -351,13 +358,17 @@ function shutdown() {
   shuttingDown.abort();
   clearTimeout(purgeTimer);
   for (const control of active.values()) control.abort();
-  void queue.finally(async () => {
+  // Close the IPC pipe and remove the descriptor immediately so a restarting manager
+  // cannot reattach to a console that is already shutting down.
+  const pipeCleanup = consoleMode
+    ? Promise.all([
+        controlPipe?.close().catch(() => {}),
+        unlink(consoleStateFile).catch(() => {}),
+        unlink(legacyConsolePidFile).catch(() => {})
+      ])
+    : Promise.resolve();
+  void Promise.all([queue, pipeCleanup]).finally(async () => {
     await Promise.all(Array.from(desktops.keys(), id => closeDesktop(id)));
-    if (consoleMode) {
-      await controlPipe?.close().catch(() => {});
-      await unlink(consoleStateFile).catch(() => {});
-      await unlink(legacyConsolePidFile).catch(() => {});
-    }
     process.exit();
   });
 }
