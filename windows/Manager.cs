@@ -29,9 +29,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     bool IMessageFilter.PreFilterMessage(ref Message m) {
         if (m.Msg == 0x020A || m.Msg == 0x020E || m.Msg == 0x0115 || m.Msg == 0x0114) {
             Control target = Control.FromHandle(m.HWnd);
-            if (target != null) {
-                foreach (var box in new[] { mode, publicModeBox, accounts, sshHostCombo }) {
-                    if (box != null && box.DroppedDown && target != box && !box.Contains(target)) box.DroppedDown = false;
+            if (target != null && dropdowns != null) {
+                for (int i = 0; i < dropdowns.Length; i++) {
+                    ComboBox box = dropdowns[i];
+                    if (box.DroppedDown && target != box && !box.Contains(target)) box.DroppedDown = false;
                 }
             }
         }
@@ -238,7 +239,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private bool devicesEdited;
     private readonly Dictionary<string, string> deviceStatuses = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly ToolTip tips = new ToolTip();
-    private readonly FlowLayoutPanel connectionActionRow;
+    private readonly ComboBox[] dropdowns;
     private readonly TextBox pairCode = new ManagerTextBox(), sshNameBox = new ManagerTextBox(), sshInstallBox = new ManagerTextBox(), sharingCodeBox = new ManagerTextBox();
     private readonly ComboBox sshHostCombo = new ComboBox();
     private readonly TableLayoutPanel sshPanel = Card(Color.FromArgb(248, 250, 252), CardBorder);
@@ -271,15 +272,59 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private Process activeUpdaterProc;
     private Dictionary<string, object> settings;
 
-    private static void SetText(Control control, string text)
+    private static bool SetText(Control control, string text)
     {
-        if (control.Text != text) control.Text = text;
+        if (control.Text == text) return false;
+        control.Text = text;
+        return true;
+    }
+    private static bool SetVisible(Control control, bool visible)
+    {
+        if (control.Visible == visible) return false;
+        control.Visible = visible;
+        return true;
     }
     private static void SetButtonText(Button button, string text, string accessibleName = null)
     {
         string a11y = accessibleName ?? text;
-        if (button.Text != text) button.Text = text;
+        SetText(button, text);
         if (button.AccessibleName != a11y) button.AccessibleName = a11y;
+    }
+    private TableLayoutPanel StateRow(StatusDot dot, Label heading, Label body, int headingSize, int dotTop, int dotRight, float bodySize, int bodyBottom)
+    {
+        SetLabel(heading, heading.Text, headingSize);
+        heading.Margin = new Padding(0, 0, 0, 2);
+        dot.Margin = new Padding(0, dotTop, dotRight, 0);
+        body.AutoSize = true;
+        body.ForeColor = Muted;
+        body.BackColor = Color.Transparent;
+        body.Font = UiFont(bodySize);
+        body.MaximumSize = new Size(660, 0);
+        body.Margin = new Padding(0, 0, 0, bodyBottom);
+        wrappingLabels.Add(body);
+        var row = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.Controls.Add(dot, 0, 0);
+        row.Controls.Add(heading, 1, 0);
+        row.Controls.Add(body, 1, 1);
+        return row;
+    }
+    private CardPanel WarningBanner(Label note, string text)
+    {
+        var banner = Card(WarningSoft, WarningBorder, 10f);
+        note.Text = text;
+        note.AutoSize = true;
+        note.ForeColor = WarningInk;
+        note.BackColor = Color.Transparent;
+        note.Font = UiFont(9.5f, FontStyle.Bold);
+        note.Margin = Padding.Empty;
+        note.MaximumSize = new Size(660, 0);
+        note.Visible = false;
+        wrappingLabels.Add(note);
+        Add(banner, note);
+        banner.Visible = false;
+        return banner;
     }
     private sealed class StatusDot : Panel
     {
@@ -340,7 +385,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private int publicOnlineCount;
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "Linked ChatGPT accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT approval mode for all linked accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private bool syncingPublicMode;
+    private bool syncingPublicMode, syncingAccounts;
     private int lastPublicMode, pendingPublicMode = -1, publicModeSeq, ackedPublicModeSeq;
     private CardPanel publicUnrestrictedBanner;
     private Button publicLinkBtn, publicSharedBtn, publicRevokeBtn;
@@ -422,19 +467,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         string modeName = PublicModeName(selectedMode);
         bool chatGptChanged = false, overviewChanged = false;
         bool showBanner = publicHostConfigured && selectedMode == 2;
-        if (publicUnrestrictedBanner != null && publicUnrestrictedBanner.Visible != showBanner) {
-            publicUnrestrictedBanner.Visible = showBanner; chatGptChanged = true;
-        }
-        if (publicUnrestrictedNote != null && publicUnrestrictedNote.Visible != showBanner) {
-            publicUnrestrictedNote.Visible = showBanner; chatGptChanged = true;
-        }
-        if (publicModeSummary.Text != PublicModeDescription(selectedMode)) {
-            publicModeSummary.Text = PublicModeDescription(selectedMode); chatGptChanged = true;
-        }
-
-        if (publicUnconfiguredTunnelBtn != null && publicUnconfiguredTunnelBtn.Visible == publicHostConfigured) {
-            publicUnconfiguredTunnelBtn.Visible = !publicHostConfigured; chatGptChanged = true;
-        }
+        if (publicUnrestrictedBanner != null) chatGptChanged |= SetVisible(publicUnrestrictedBanner, showBanner);
+        if (publicUnrestrictedNote != null) chatGptChanged |= SetVisible(publicUnrestrictedNote, showBanner);
+        chatGptChanged |= SetText(publicModeSummary, PublicModeDescription(selectedMode));
+        if (publicUnconfiguredTunnelBtn != null) chatGptChanged |= SetVisible(publicUnconfiguredTunnelBtn, !publicHostConfigured);
 
         Color dot, halo, fg;
         string heading, summary, overviewDetail;
@@ -488,16 +524,16 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
 
         publicStatusDot.SetColors(dot, halo);
         overviewChatGptDot.SetColors(dot, halo);
-        if (publicStatusState.Text != heading) { publicStatusState.Text = heading; chatGptChanged = true; }
+        chatGptChanged |= SetText(publicStatusState, heading);
         publicStatusState.ForeColor = fg;
-        if (overviewChatGptState.Text != heading) { overviewChatGptState.Text = heading; overviewChanged = true; }
+        overviewChanged |= SetText(overviewChatGptState, heading);
         overviewChatGptState.ForeColor = fg;
-        if (publicInfo.Text != summary) { publicInfo.Text = summary; chatGptChanged = true; }
-        if (overviewChatGptDetail.Text != overviewDetail) { overviewChatGptDetail.Text = overviewDetail; overviewChanged = true; }
+        chatGptChanged |= SetText(publicInfo, summary);
+        overviewChanged |= SetText(overviewChatGptDetail, overviewDetail);
 
         bool hasAccounts = publicHostConfigured && !publicHostExited && publicIds.Length > 0;
-        if (accounts.Visible != hasAccounts) { accounts.Visible = hasAccounts; chatGptChanged = true; }
-        if (publicEmptyLabel.Visible == hasAccounts) { publicEmptyLabel.Visible = !hasAccounts; chatGptChanged = true; }
+        chatGptChanged |= SetVisible(accounts, hasAccounts);
+        chatGptChanged |= SetVisible(publicEmptyLabel, !hasAccounts);
         string emptyText = !publicHostConfigured
             ? "Public ChatGPT relay linking is unavailable in this build."
             : publicHostExited
@@ -505,35 +541,30 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 : publicHasPending
                     ? "No active ChatGPT accounts. A pending revocation will finish when online."
                     : "No ChatGPT accounts are linked to this computer yet.";
-        if (publicEmptyLabel.Text != emptyText) { publicEmptyLabel.Text = emptyText; chatGptChanged = true; }
+        chatGptChanged |= SetText(publicEmptyLabel, emptyText);
 
         string selectedId = SelectedPublicId();
         bool showPath = hasAccounts && !string.IsNullOrEmpty(publicWorkspace) && !string.IsNullOrEmpty(selectedId);
-        if (publicSharedPathLabel.Visible != showPath) { publicSharedPathLabel.Visible = showPath; chatGptChanged = true; }
-        if (showPath) {
-            string pathText = "Shared folder: " + Path.Combine(publicWorkspace, "ChatGPT-" + selectedId);
-            if (publicSharedPathLabel.Text != pathText) { publicSharedPathLabel.Text = pathText; chatGptChanged = true; }
-        }
+        chatGptChanged |= SetVisible(publicSharedPathLabel, showPath);
+        if (showPath) chatGptChanged |= SetText(publicSharedPathLabel, "Shared folder: " + Path.Combine(publicWorkspace, "ChatGPT-" + selectedId));
 
         if (settingsApplyNote != null) {
             SetText(settingsApplyNote, publicHostConfigured
                 ? "Changes restart ChatGPT access immediately and apply to Private Tunnel on its next connection."
                 : "Access changes apply on the next Private Tunnel connection.");
         }
-        if (UpdateAppMetaSummary()) overviewChanged = true;
+        overviewChanged |= UpdateAppMetaSummary();
         if (chatGptChanged) InvalidateTabLayout(chatGptTab);
         if (overviewChanged) InvalidateTabLayout(overviewTab);
     }
     private void UpdateOverviewTunnelSummary()
     {
-        bool changed = false;
         overviewTunnelDot.SetColors(tunnelDotColor, tunnelHaloColor);
-        string tunnelHeading = "Private Tunnel: " + state.Text;
-        if (overviewTunnelState.Text != tunnelHeading) { overviewTunnelState.Text = tunnelHeading; changed = true; }
+        bool changed = SetText(overviewTunnelState, "Private Tunnel: " + state.Text);
         overviewTunnelState.ForeColor = tunnelStateForeColor;
         string extra = string.IsNullOrEmpty(detail.Text) ? "Optional alternative using your own OpenAI tunnel." : detail.Text;
-        if (overviewTunnelDetail.Text != extra) { overviewTunnelDetail.Text = extra; changed = true; }
-        if (UpdateAppMetaSummary()) changed = true;
+        changed |= SetText(overviewTunnelDetail, extra);
+        changed |= UpdateAppMetaSummary();
         if (changed) InvalidateTabLayout(overviewTab);
     }
     private bool UpdateAppMetaSummary()
@@ -541,10 +572,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var parts = new List<string>();
         if (!string.IsNullOrEmpty(workspace.Text)) parts.Add("Workspace: " + workspace.Text);
         if (originalDevices != null) parts.Add("Remote devices: " + devices.Rows.Count);
-        string meta = string.Join("   \u2022   ", parts.ToArray());
-        if (overviewAppMeta.Text == meta) return false;
-        overviewAppMeta.Text = meta;
-        return true;
+        return SetText(overviewAppMeta, string.Join("   \u2022   ", parts.ToArray()));
     }
     private void ResetPublicHostState(bool exited)
     {
@@ -596,19 +624,22 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicIds = Values(message, "ids");
         string[] labels = Values(message, "labels");
         publicOnlineCount = labels.Count(l => l != null && l.EndsWith(" (online)", StringComparison.Ordinal));
-        if (accounts.Items.Count == labels.Length) {
-            for (int i = 0; i < labels.Length; i++) {
-                if (!Equals(accounts.Items[i], labels[i])) accounts.Items[i] = labels[i];
+        syncingAccounts = true;
+        try {
+            if (accounts.Items.Count == labels.Length) {
+                for (int i = 0; i < labels.Length; i++) {
+                    if (!Equals(accounts.Items[i], labels[i])) accounts.Items[i] = labels[i];
+                }
+            } else {
+                accounts.BeginUpdate();
+                try {
+                    accounts.Items.Clear();
+                    if (labels.Length > 0) accounts.Items.AddRange(labels);
+                } finally { accounts.EndUpdate(); }
             }
-        } else {
-            accounts.BeginUpdate();
-            try {
-                accounts.Items.Clear();
-                if (labels.Length > 0) accounts.Items.AddRange(labels);
-            } finally { accounts.EndUpdate(); }
-        }
-        int nextIndex = publicIds.Length > 0 && labels.Length > 0 ? Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected))) : -1;
-        if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
+            int nextIndex = publicIds.Length > 0 && labels.Length > 0 ? Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected))) : -1;
+            if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
+        } finally { syncingAccounts = false; }
         string m = TextValue(message, "mode");
         int targetMode = m == "unrestricted" ? 2 : m == "routine" ? 1 : 0;
         int msgSeq = 0;
@@ -1482,39 +1513,17 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var overview = Page(tabs, "Overview");
         overviewTab = overview.Parent as TabPage;
         var overviewChatGptCard = CardOf("ChatGPT access");
-        SetLabel(overviewChatGptState, "Loading ChatGPT access\u2026", 14);
-        overviewChatGptDot.Margin = new Padding(0, 5, 10, 0);
+        overviewChatGptState.Text = "Loading ChatGPT access\u2026";
         overviewChatGptDot.AccessibleName = "ChatGPT access indicator";
-        var overviewChatGptRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
-        overviewChatGptRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        overviewChatGptRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        overviewChatGptState.Margin = new Padding(0, 0, 0, 2);
-        overviewChatGptDetail.AutoSize = true; overviewChatGptDetail.ForeColor = Muted; overviewChatGptDetail.BackColor = Color.Transparent;
-        overviewChatGptDetail.Font = UiFont(9.5f); overviewChatGptDetail.MaximumSize = new Size(660, 0);
-        overviewChatGptDetail.Margin = new Padding(0, 0, 0, 10); wrappingLabels.Add(overviewChatGptDetail);
-        overviewChatGptRow.Controls.Add(overviewChatGptDot, 0, 0);
-        overviewChatGptRow.Controls.Add(overviewChatGptState, 1, 0);
-        overviewChatGptRow.Controls.Add(overviewChatGptDetail, 1, 1);
-        Add(overviewChatGptCard, overviewChatGptRow);
+        Add(overviewChatGptCard, StateRow(overviewChatGptDot, overviewChatGptState, overviewChatGptDetail, 14, 5, 10, 9.5f, 10));
         overviewChatGptBtn = ButtonOf("Open ChatGPT", () => tabs.SelectedTab = chatGptTab, true);
         Add(overviewChatGptCard, Row(overviewChatGptBtn));
         Add(overview, overviewChatGptCard);
 
         var overviewStatusCard = CardOf("Application status");
-        SetLabel(overviewTunnelState, "Private Tunnel: Loading\u2026", 11);
-        overviewTunnelDot.Margin = new Padding(0, 4, 9, 0);
+        overviewTunnelState.Text = "Private Tunnel: Loading\u2026";
         overviewTunnelDot.AccessibleName = "Private Tunnel indicator";
-        var overviewTunnelRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
-        overviewTunnelRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        overviewTunnelRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        overviewTunnelState.Margin = new Padding(0, 0, 0, 2);
-        overviewTunnelDetail.AutoSize = true; overviewTunnelDetail.ForeColor = Muted; overviewTunnelDetail.BackColor = Color.Transparent;
-        overviewTunnelDetail.Font = UiFont(9f); overviewTunnelDetail.MaximumSize = new Size(660, 0);
-        overviewTunnelDetail.Margin = new Padding(0, 0, 0, 6); wrappingLabels.Add(overviewTunnelDetail);
-        overviewTunnelRow.Controls.Add(overviewTunnelDot, 0, 0);
-        overviewTunnelRow.Controls.Add(overviewTunnelState, 1, 0);
-        overviewTunnelRow.Controls.Add(overviewTunnelDetail, 1, 1);
-        Add(overviewStatusCard, overviewTunnelRow);
+        Add(overviewStatusCard, StateRow(overviewTunnelDot, overviewTunnelState, overviewTunnelDetail, 11, 4, 9, 9f, 6));
         overviewAppMeta.AutoSize = true; overviewAppMeta.ForeColor = Muted; overviewAppMeta.BackColor = Color.Transparent;
         overviewAppMeta.Font = UiFont(9f); overviewAppMeta.MaximumSize = new Size(660, 0);
         overviewAppMeta.Margin = new Padding(0, 0, 0, 8); wrappingLabels.Add(overviewAppMeta);
@@ -1544,19 +1553,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var chatGpt = Page(tabs, "ChatGPT");
         chatGptTab = chatGpt.Parent as TabPage;
         var publicStatusCard = CardOf("Connection status");
-        SetLabel(publicStatusState, "Loading ChatGPT access\u2026", 14);
-        publicStatusDot.Margin = new Padding(0, 5, 10, 0);
+        publicStatusState.Text = "Loading ChatGPT access\u2026";
         publicStatusDot.AccessibleName = "ChatGPT connection indicator";
-        var publicStateRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
-        publicStateRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        publicStateRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        publicStatusState.Margin = new Padding(0, 0, 0, 2);
-        publicInfo = LabelOf("Checking configured connections\u2026", false, wrappingLabels);
-        publicInfo.Margin = new Padding(0, 0, 0, 8);
-        publicStateRow.Controls.Add(publicStatusDot, 0, 0);
-        publicStateRow.Controls.Add(publicStatusState, 1, 0);
-        publicStateRow.Controls.Add(publicInfo, 1, 1);
-        Add(publicStatusCard, publicStateRow);
+        publicInfo = new Label { Text = "Checking configured connections\u2026" };
+        Add(publicStatusCard, StateRow(publicStatusDot, publicStatusState, publicInfo, 14, 5, 10, 9f, 8));
         publicUnconfiguredTunnelBtn = ButtonOf("Open Private Tunnel", () => tabs.SelectedTab = tunnelTab);
         publicUnconfiguredTunnelBtn.Visible = false;
         Add(publicStatusCard, Row(publicUnconfiguredTunnelBtn));
@@ -1576,6 +1576,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         accounts.Font = UiFont(10f);
         accounts.Visible = false;
         accounts.SelectedIndexChanged += delegate {
+            if (syncingAccounts) return;
             UpdatePublicSummary();
             UpdateButtons();
         };
@@ -1648,18 +1649,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(publicModeCard, publicModeSummary);
         Add(chatGpt, publicModeCard);
 
-        publicUnrestrictedBanner = Card(WarningSoft, WarningBorder, 10f);
-        publicUnrestrictedNote.Text = "Unrestricted mode is active for ALL linked ChatGPT accounts on this computer. Local approval prompts, output reviews, and desktop access restrictions are disabled.";
-        publicUnrestrictedNote.AutoSize = true;
-        publicUnrestrictedNote.ForeColor = WarningInk;
-        publicUnrestrictedNote.BackColor = Color.Transparent;
-        publicUnrestrictedNote.Font = UiFont(9.5f, FontStyle.Bold);
-        publicUnrestrictedNote.Margin = Padding.Empty;
-        publicUnrestrictedNote.MaximumSize = new Size(660, 0);
-        publicUnrestrictedNote.Visible = false;
-        wrappingLabels.Add(publicUnrestrictedNote);
-        Add(publicUnrestrictedBanner, publicUnrestrictedNote);
-        publicUnrestrictedBanner.Visible = false;
+        publicUnrestrictedBanner = WarningBanner(publicUnrestrictedNote, "Unrestricted mode is active for ALL linked ChatGPT accounts on this computer. Local approval prompts, output reviews, and desktop access restrictions are disabled.");
         Add(chatGpt, publicUnrestrictedBanner);
 
         var peers = Page(tabs, "Devices");
@@ -1858,17 +1848,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(workspaceCard, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
         Add(general, workspaceCard);
 
-        var unrestrictedBanner = Card(WarningSoft, WarningBorder, 10f);
-        unrestrictedSettingsNote.Text = "Private Tunnel is set to Unrestricted mode, which disables approval and restriction options. Anyone with tunnel access has full Windows account access.";
-        unrestrictedSettingsNote.AutoSize = true; unrestrictedSettingsNote.ForeColor = WarningInk; unrestrictedSettingsNote.BackColor = Color.Transparent;
-        unrestrictedSettingsNote.Font = UiFont(9.5f, FontStyle.Bold);
-        unrestrictedSettingsNote.Margin = Padding.Empty;
-        unrestrictedSettingsNote.MaximumSize = new Size(660, 0);
-        unrestrictedSettingsNote.Visible = false;
-        wrappingLabels.Add(unrestrictedSettingsNote);
-        Add(unrestrictedBanner, unrestrictedSettingsNote);
-        unrestrictedBanner.Visible = false;
-        Add(general, unrestrictedBanner);
+        Add(general, WarningBanner(unrestrictedSettingsNote, "Private Tunnel is set to Unrestricted mode, which disables approval and restriction options. Anyone with tunnel access has full Windows account access."));
 
         Action<Control> addRestriction = c => { restrictionControls.Add(c); Add(general, c); };
         var accessCard = CardOf("File and output access");
@@ -1955,19 +1935,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(privateTunnel, LabelOf("Optional alternative to the public ChatGPT connection. Uses your own OpenAI tunnel and keeps its own approval mode.", false, wrappingLabels));
 
         var statusCard = CardOf("Tunnel status");
-        SetLabel(state, "Loading connection\u2026", 14);
-        statusDot.Margin = new Padding(0, 5, 10, 0);
+        state.Text = "Loading connection\u2026";
         statusDot.AccessibleName = "Private Tunnel connection indicator";
-        var stateRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = Padding.Empty };
-        stateRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        stateRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        state.Margin = new Padding(0, 0, 0, 2);
-        detail.AutoSize = true; detail.ForeColor = Muted; detail.BackColor = Color.Transparent; detail.Font = UiFont(9.5f); detail.MaximumSize = new Size(660, 0);
-        detail.Margin = new Padding(0, 0, 0, 10); wrappingLabels.Add(detail);
-        stateRow.Controls.Add(statusDot, 0, 0);
-        stateRow.Controls.Add(state, 1, 0);
-        stateRow.Controls.Add(detail, 1, 1);
-        Add(statusCard, stateRow);
+        Add(statusCard, StateRow(statusDot, state, detail, 14, 5, 10, 9.5f, 10));
         connect = ButtonOf("Connect", async () => {
             if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
             await Run("start");
@@ -1997,8 +1967,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         };
         tips.SetToolTip(startup, "Start the Private Tunnel automatically when you sign in to Windows.");
         tips.SetToolTip(connectOnOpen, "Connect the Private Tunnel automatically when you open Private Desktop (hold Shift to skip once).");
-        connectionActionRow = Row(connect, disconnect, startup, connectOnOpen);
-        Add(statusCard, connectionActionRow);
+        Add(statusCard, Row(connect, disconnect, startup, connectOnOpen));
         Add(privateTunnel, statusCard);
 
         var profileCard = CardOf("Connection profile");
@@ -2127,6 +2096,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             }
         };
         FormClosed += delegate { Application.RemoveMessageFilter(this); controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
+        dropdowns = new[] { mode, publicModeBox, accounts, sshHostCombo };
         UpdateButtons();
         Application.AddMessageFilter(this);
     }

@@ -108,7 +108,6 @@ internal static class ManagerTests
             "Tab strip overflowed minimum width: " + (tabs.ItemSize.Width * tabs.TabCount) + " > " + tabs.ClientSize.Width);
         app.Size = prevSize; Application.DoEvents();
 
-        // Simulate public ChatGPT host updates, mode-seq race protection, and independent Settings visibility.
         SetField("publicHostConfigured", true);
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
         Check(Field<ComboBox>("accounts").Items.Count == 2 &&
@@ -119,28 +118,23 @@ internal static class ManagerTests
         Field<ComboBox>("accounts").SelectedIndex = 1; Application.DoEvents();
         Check(Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-22222222-2222-2222-2222-222222222222"),
             "Switching linked account did not update shared folder path.");
-        // A stale status emitted while mode request #2 is in flight must not snap the dropdown backward.
         SetField("publicModeSeq", 2);
         CallMethod("ApplyPublicModeSelection", 2);
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":1}");
         Check(Field<ComboBox>("publicModeBox").SelectedIndex == 2,
             "Stale status reverted in-flight ChatGPT mode selection.");
-        // Once seq #2 arrives with the persisted fallback mode (e.g. failed write), UI resyncs cleanly.
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
         Check(Field<ComboBox>("publicModeBox").SelectedIndex == 0 && Field<int>("lastPublicMode") == 0 && Field<int>("pendingPublicMode") == -1,
             "Authoritative mode response did not resync ChatGPT mode dropdown.");
-        // Pending revocation with zero active accounts must not show the initial setup hint or misleading empty copy.
         CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":1,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
         Check(Field<Label>("publicStatusState").Text == "Pending revocation" &&
             Field<Label>("publicEmptyLabel").Text.Contains("pending revocation") &&
             Field<Label>("notice").Text != "Open the ChatGPT tab to link your ChatGPT account and get started.",
             "Pending revocation with no active accounts showed misleading copy.");
-        // Verify independent Settings visibility when only one connection is Unrestricted vs both.
         tabs.SelectedTab = settingsTab; Application.DoEvents();
         var restrictionsList = Field<System.Collections.Generic.List<Control>>("restrictionControls");
         var bannerNote = Field<Label>("unrestrictedSettingsNote");
         var tunnelMode = Field<ComboBox>("mode");
-        var pubMode = Field<ComboBox>("publicModeBox");
         int savedTunnelIdx = tunnelMode.SelectedIndex;
         SetField("unrestrictedWarned", true);
         CallMethod("ApplyPublicModeSelection", 2);
@@ -165,7 +159,6 @@ internal static class ManagerTests
         tabs.SelectedTab = devicesTab;
         Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");
         Check(Field<string>("originalDevices")=="[]","Expected empty device list.");
-        // Verify existing SSH (without install) and direct devices load cleanly and preserve fields on save without confirmation.
         string peersFile = Path.Combine(Root,"peers.json");
         string seedPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         string seedJson = "[{\"id\":\"office\",\"name\":\"Office PC\",\"transport\":\"direct\",\"endpoints\":[\"192.168.1.42:47832\"],\"certPin\":\"" + seedPin + "\"},{\"id\":\"laptop\",\"name\":\"My Laptop\",\"host\":\"alice@192.168.1.99:2222\"}]";
@@ -341,7 +334,6 @@ internal static class ManagerTests
             Console.WriteLine("Passed " + action + " window behavior.");
         }
 
-        // Disconnecting from the UI must stop the connection while keeping the UI open.
         File.WriteAllText(Started,"x");
         Environment.SetEnvironmentVariable("PRIVATE_MANAGER_ALLOW_STOP","1");
         try {
