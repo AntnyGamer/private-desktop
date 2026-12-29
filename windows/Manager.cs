@@ -272,11 +272,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
     private Process controllerProcess, publicHost;
-    private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections" };
+    private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private CardPanel publicCard;
+    private Button publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
     private string publicWorkspace;
     private Label publicInfo;
+    private const string PublicSetupHint = "Connect your ChatGPT account under Devices \u2192 ChatGPT access to get started.";
 
     private void PublicAction(string action)
     {
@@ -305,13 +307,34 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicWorkspace = TextValue(message, "workspace");
         publicIds = Values(message, "ids");
         string[] labels = Values(message, "labels");
-        accounts.Items.Clear();
-        accounts.Items.AddRange(labels);
-        if (publicIds.Length > 0 && labels.Length > 0) accounts.SelectedIndex = Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected)));
+        if (accounts.Items.Count == labels.Length) {
+            for (int i = 0; i < labels.Length; i++) {
+                if (!Equals(accounts.Items[i], labels[i])) accounts.Items[i] = labels[i];
+            }
+        } else {
+            accounts.BeginUpdate();
+            try {
+                accounts.Items.Clear();
+                if (labels.Length > 0) accounts.Items.AddRange(labels);
+            } finally { accounts.EndUpdate(); }
+        }
+        int nextIndex = publicIds.Length > 0 && labels.Length > 0 ? Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected))) : -1;
+        if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
         accounts.Visible = publicIds.Length > 0;
-        publicInfo.Text = TextValue(message, "pending") == "0"
-            ? "Keep this app open. Each account has a separate shared folder. Private tunnel settings are independent."
-            : "Access stopped locally. Keep this app open to finish revocation when online.";
+        bool hasPending = TextValue(message, "pending") != "0";
+        publicInfo.Text = hasPending
+            ? "Access stopped locally. Keep this app open to finish revocation when online."
+            : publicIds.Length == 0
+                ? "Connect ChatGPT to use Private Desktop. Click Link account to sign in, then authorize Private Desktop in ChatGPT with the same account."
+                : "Connected. Keep this app open while using ChatGPT. Each account has a separate shared folder.";
+        if (publicIds.Length == 0 && !valid && !running && !busy && string.IsNullOrEmpty(notice.Text)) {
+            notice.Text = PublicSetupHint;
+            notice.ForeColor = Accent;
+        } else if (publicIds.Length > 0 && notice.Text == PublicSetupHint) {
+            notice.Text = "";
+            notice.ForeColor = Muted;
+        }
+        UpdateButtons();
     }
     private void StartPublicHost(string node)
     {
@@ -1300,17 +1323,24 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var peers = Page(tabs, "Devices");
         publicCard = CardOf("ChatGPT access");
         publicCard.Visible = false;
-        publicInfo = LabelOf("Loading connections…", false, wrappingLabels);
+        publicInfo = LabelOf("Loading connections…");
+        publicInfo.MaximumSize = new Size(640, 0);
+        publicCard.SizeChanged += delegate {
+            int max = Math.Max(260, publicCard.ClientSize.Width - publicCard.Padding.Horizontal - 4);
+            if (publicInfo.MaximumSize.Width != max) publicInfo.MaximumSize = new Size(max, 0);
+        };
         Add(publicCard, publicInfo);
-        Add(publicCard, Row(accounts, ButtonOf("Link account", () => PublicAction("add"), true),
-            ButtonOf("Shared folder", () => {
-                if (accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length) Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
-            }), ButtonOf("Revoke", () => {
-                int i = accounts.SelectedIndex;
-                if (i < 0 || i >= publicIds.Length || i >= accounts.Items.Count) return;
-                string id = publicIds[i];
-                if (Confirm("Revoke this PC for " + accounts.Items[i] + "? Shared files stay on this PC.")) PublicAction(id);
-            })));
+        publicSharedBtn = ButtonOf("Shared folder", () => {
+            if (!string.IsNullOrEmpty(publicWorkspace) && accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length)
+                Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
+        });
+        publicRevokeBtn = ButtonOf("Revoke", () => {
+            int i = accounts.SelectedIndex;
+            if (i < 0 || i >= publicIds.Length || i >= accounts.Items.Count) return;
+            string id = publicIds[i];
+            if (Confirm("Revoke this PC for " + accounts.Items[i] + "? Shared files stay on this PC (re-linking creates a new shared folder).")) PublicAction(id);
+        });
+        Add(publicCard, Row(accounts, ButtonOf("Link account", () => PublicAction("add"), true), publicSharedBtn, publicRevokeBtn));
         Add(peers, publicCard);
         var addPeerCard = CardOf("Add another PC");
         Add(addPeerCard, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));
@@ -1880,6 +1910,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool devicesLoaded = ready && originalDevices != null;
         pairCode.Enabled = pairBtn.Enabled = toggleSshBtn.Enabled = ready;
         sshHostCombo.Enabled = sshNameBox.Enabled = sshInstallBox.Enabled = addSshBtn.Enabled = saveSshOfflineBtn.Enabled = ready;
+        bool hasPublicAccount = publicIds.Length > 0;
+        if (publicSharedBtn != null) publicSharedBtn.Enabled = ready && hasPublicAccount && !string.IsNullOrEmpty(publicWorkspace);
+        if (publicRevokeBtn != null) publicRevokeBtn.Enabled = ready && hasPublicAccount;
         checkDevicesBtn.Enabled = devicesLoaded && devices.Rows.Count > 0;
         saveDevicesBtn.Enabled = devicesLoaded && devicesEdited;
         removeDeviceBtn.Enabled = devicesLoaded && devices.CurrentRow != null && !devices.CurrentRow.IsNewRow;
