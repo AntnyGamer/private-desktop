@@ -338,12 +338,14 @@ function Get-AppVersion([string]$pkgPath) {
     $script:versionCache[$pkgPath] = @{stamp=$stamp; version=$ver}
     return $ver
 }
-function Get-AutoConnect {
+function Get-TogglePreference([string]$path) {
     try {
-        $file = [IO.FileInfo]::new($preferencePath)
-        return $file.Exists -and $file.Length -eq 2 -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($preferencePath) -ceq 'on'
+        $file = [IO.FileInfo]::new($path)
+        return $file.Exists -and $file.Length -eq 2 -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($path) -ceq 'on'
     } catch { return $false }
 }
+function Get-AutoConnect { return Get-TogglePreference $preferencePath }
+function Get-AutoCloseChatGpt { return Get-TogglePreference $autoCloseChatGptPath }
 # A local display preference, separate from access policy and compatible with rollback.
 function Get-DetailedActivity {
     try {
@@ -474,7 +476,7 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
     $payload = @{
         saved=$saved; valid=$valid; mode=$mode; tunnel=$id; latestLog=$latestLog
         running=($running -or $taskRunning -or $remaining); managed=$taskRunning
-        ready=$ready; failed=$failed; started=$script:started; autoConnect=(Get-AutoConnect); detailedActivity=(Get-DetailedActivity)
+        ready=$ready; failed=$failed; started=$script:started; autoConnect=(Get-AutoConnect); autoCloseChatGpt=(Get-AutoCloseChatGpt); detailedActivity=(Get-DetailedActivity)
         startup=($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1)
         state=$state; detail=$detail
         version=$appVer
@@ -638,6 +640,7 @@ try {
         if (-not (IsInstallation $root)) { Fail 'Select the existing Private Desktop installation folder.' }
         $runtime = Join-Path $root '.runtime'
         $preferencePath = Join-Path $runtime ('connect-on-open-' + $identity.User.Value + '.txt')
+        $autoCloseChatGptPath = Join-Path $runtime ('auto-close-chatgpt-' + $identity.User.Value + '.txt')
         $activityPath = Join-Path $runtime 'activity-display.txt'
         $profilePath = Join-Path $runtime 'connection-profile.dpapi'
         $idPath = Join-Path $runtime 'tunnel.id'
@@ -647,7 +650,7 @@ try {
         $t = $null
         $preloadedTask = $null
         $hasPreloaded = $false
-        if ($action -notin @('status','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay','exportReport')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
+        if ($action -notin @('status','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay','autoCloseChatGpt','exportReport')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
         switch ($action) {
             'discover' {}
             'status' {}
@@ -683,6 +686,12 @@ try {
                 if ($request.enabled -isnot [bool]) { Fail 'Choose whether to connect on open.' }
                 $preference = if ($request.enabled) { 'on' } else { 'off' }
                 Write-Atomic $preferencePath $preference
+            }
+            'autoCloseChatGpt' {
+                if ($request.enabled -isnot [bool]) { Fail 'Choose whether to auto-close when the ChatGPT console starts.' }
+                if ([IO.File]::GetAttributes($runtime) -band [IO.FileAttributes]::ReparsePoint) { Fail 'The runtime folder is linked.' }
+                $preference = if ($request.enabled) { 'on' } else { 'off' }
+                Write-Atomic $autoCloseChatGptPath $preference
             }
             'activityDisplay' {
                 if ($request.enabled -isnot [bool]) { Fail 'Choose detailed or compact activity.' }
