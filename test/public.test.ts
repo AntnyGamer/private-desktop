@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
-import { requestFrame } from "../src/public-tools.ts";
+import { parsePublicModeAction, requestFrame } from "../src/public-tools.ts";
 
 test("public relay frame accepts full desktop tool calls strictly", () => {
   const id = randomUUID();
@@ -13,6 +13,17 @@ test("public relay frame accepts full desktop tool calls strictly", () => {
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "start_process", args: { shell: "powershell", command: "Get-Date" } } }).success, true);
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "BAD-NAME!", args: {} } }).success, false);
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "read_file", args: {} }, extra: 1 }).success, false);
+});
+
+test("public mode command parser accepts plain and sequenced modes strictly", () => {
+  assert.deepEqual(parsePublicModeAction("mode:review"), { mode: "review" });
+  assert.deepEqual(parsePublicModeAction("mode:routine"), { mode: "routine" });
+  assert.deepEqual(parsePublicModeAction("mode:unrestricted"), { mode: "unrestricted" });
+  assert.deepEqual(parsePublicModeAction("mode:unrestricted:42"), { mode: "unrestricted", seq: 42 });
+  assert.deepEqual(parsePublicModeAction("mode:routine:1"), { mode: "routine", seq: 1 });
+  for (const invalid of ["mode:trust", "mode:review:0", "mode:review:-1", "mode:review:abc", "mode:review:1234567890", "mode:review:1:extra", ""]) {
+    assert.equal(parsePublicModeAction(invalid), null, invalid);
+  }
 });
 
 test("Windows grants keep DPAPI round-trip intact and desktop() serves workspace fixtures", {

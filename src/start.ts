@@ -320,7 +320,7 @@ async function main() {
   });
   audit("mode." + mode);
   if(pc){
-    console.log("Activity display: "+(detailedActivity?"detailed":"compact")+" | Settings > Activity display");
+    console.log("Activity display: "+(detailedActivity?"detailed":"compact")+" | Private Tunnel > Console activity");
     watchFile(activityPreference,{persistent:false,interval:1500},refreshActivity);
   }
   const initialHousekeeping = !local ? setTimeout(() => { void pruneOldSessions().catch(() => {}); }, 2000) : undefined;

@@ -12,7 +12,7 @@ import { desktop } from "./desktop.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
 import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
-import type { RelayRequest } from "./public-tools.ts";
+import { parsePublicModeAction, type PublicMode, type RelayRequest } from "./public-tools.ts";
 
 const consoleMode = process.argv.includes("--console");
 const consolePidFile = join(base, ".runtime", "public-console.json");
@@ -32,10 +32,11 @@ const record = credential.extend({
 type Link = z.infer<typeof record>;
 const store = join(base, ".runtime", "chatgpt.dpapi");
 const modeFile = join(base, ".runtime", "public-mode.txt");
-let publicMode: "review" | "routine" = "review";
+let publicMode: PublicMode = "review";
+let lastModeSeq = 0;
 try {
   const saved = (await readFile(modeFile, "utf8")).trim();
-  if (saved === "routine" || saved === "review") publicMode = saved;
+  if (saved === "routine" || saved === "review" || saved === "unrestricted") publicMode = saved;
 } catch {}
 let links: Link[] = [];
 try {
@@ -70,7 +71,7 @@ function getDesktop(link: Link) {
       if (consoleMode) logLine(`${link.email} disconnected via shutdown tool.`);
       else status();
     };
-    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, false);
+    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, publicMode === "unrestricted");
     desktops.set(link.id, instance);
   }
   return instance;
@@ -122,7 +123,8 @@ function status() {
     labels: visible.map(link => link.email + (online.has(link.id) ? " (online)" : " (offline)")),
     pending: links.length - visible.length,
     workspace: root,
-    mode: publicMode
+    mode: publicMode,
+    modeSeq: lastModeSeq
   });
 }
 
@@ -209,12 +211,28 @@ function signIn() {
 }
 
 async function action(line: string) {
-  if (line === "mode:review" || line === "mode:routine") {
-    const next = line === "mode:routine" ? "routine" : "review";
-    if (next === publicMode) return;
-    await atomicWriteText(modeFile, next);
-    publicMode = next;
-    await Promise.all(Array.from(desktops.keys(), id => closeDesktop(id)));
+  if (closing) return;
+  const modeCmd = parsePublicModeAction(line);
+  if (modeCmd) {
+    if (modeCmd.seq !== undefined) lastModeSeq = Math.max(lastModeSeq, modeCmd.seq);
+    if (modeCmd.mode === publicMode) {
+      status();
+      return;
+    }
+    try {
+      await atomicWriteText(modeFile, modeCmd.mode);
+    } catch {
+      if (!consoleMode && !closing) {
+        send({ error: "Could not save the ChatGPT approval mode. The previous mode is still active." });
+      }
+      status();
+      return;
+    }
+    publicMode = modeCmd.mode;
+    // Clear cached instances synchronously so no new call can mix the new mode with an old session.
+    const stale = Array.from(desktops.values());
+    desktops.clear();
+    await Promise.all(stale.map(instance => instance.close().catch(() => {})));
     status();
     return;
   }
@@ -264,7 +282,8 @@ async function action(line: string) {
 let queue = Promise.resolve();
 function serialize(task: () => Promise<void>) {
   queue = queue.then(task).catch(() => {
-    send({ error: "Could not save the connection change. Check the network and local installation before reopening." });
+    if (consoleMode) logLine("Could not save the connection change. Check the network and local installation before reopening.");
+    else if (!closing) send({ error: "Could not save the connection change. Check the network and local installation before reopening." });
   });
 }
 

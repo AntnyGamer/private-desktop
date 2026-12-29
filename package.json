@@ -10,6 +10,8 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
+    "test:relay": "node --test relay/test.mjs",
+    "catalog": "node scripts/Export-Public-Catalog.ts",
     "local": "node src/start.ts --local"
   },
   "dependencies": {

@@ -1,11 +1,27 @@
 # Changelog
 
+## Version 2.0.0
+
+- **Public remote MCP relay & plugin builder (#18, #20, #23):** Added optional Cloudflare Workers Free relay (`relay/worker.mjs`, `relay/catalog.json`, `relay/test.mjs`), Auth0 OAuth 2.1 + PKCE integration, plugin packager (`plugin/`), and Windows host modules (`src/public-host.ts`, `src/public-link.ts`, `src/public-login.ts`, `src/public-tools.ts`). Exposed all 60 tools (`get_profile`, `list_computers`, 56 model-visible desktop tools, and 2 app-only review tools) generated directly from `src/desktop.ts` via `scripts/Export-Public-Catalog.ts` (`npm run catalog`), with the static review UI resource (`ui://private-desktop/device-review-v9.html`) served at the edge and lazy catalog serialization.
+- **Free-tier hardening & reliability (#18, #20, #21):** Added RFC 6455 protocol ping (`0x9`) keepalives (85–95 s jittered, preventing drift), `DEVICE_KEY` HMAC edge gating (with `DEVICE_KEY_PREV` rotation), per-PoP rate limits (`45/min` account, `20/min` device, `5/min` `/pair`), `512 KiB` request / `1 MiB` reply caps, `8` concurrent calls per PC (`24` per account), `500`/day fair-use cap (review and result calls exempt), `403 X-Device-State: absent` stop handling, Error `1027` UTC-reset backoff, SSE keepalive cancellation/response cleanup, JSON Schema regex compatibility without `/u`, and resilient DOM snapshots.
+- **Windows manager, onboarding & docs (#18–#24):** Restructured the Windows manager into six tabs (**Overview**, **ChatGPT**, **Devices**, **Settings**, **Advanced**, **Private Tunnel**) so public ChatGPT access is the primary connection method while the private MCP tunnel remains an independent option. Added a **Review** / **Routine** / **Unrestricted** mode selector on the **ChatGPT** tab (local confirmation for Unrestricted, persisted across restarts, recreating desktop sessions, and applying to all linked ChatGPT accounts on that computer); fixed button state flicker during background polling, queued explicit **Refresh** clicks during in-flight polls, and synchronized mode switches with sequence tracking; kept linked ChatGPT access running in a visible console window after closing the manager; styled the OAuth callback page; converted **Enable startup** to a **Run on Windows startup** checkbox; updated privacy/terms/listing pages and reviewer docs; added `scripts/Prepare-Reviewer-Environment.ps1`; and updated live relay references to `private-desktop.private-desktop-pdrelay.workers.dev`.
+
 ## Version 1.4.2
 
 - **Tunnel diagnostics & resilience:** Added allowlisted failure reasons (`probeReady`) to local `/readyz` checks, required two consecutive failed probes before flipping a healthy tunnel to `waiting` (recording `tunnel.readiness_transient` and `tunnel.readiness_reason` keyed per event/reason), kept transient misses quiet in the console while formatting failure reasons cleanly, and removed the duplicate `ready` wiring in `start.ts`.
 - **Terminal & command startup:** Added a single-use pre-warmed PowerShell standby (matching `cwd` and hardening mode with exact cold `-EncodedCommand` exit-code parity) that cuts sequential PowerShell launch latency from ~560 ms to ~160 ms while keeping full process isolation; released stale standbys on `cwd` mismatch and before `transfer_file(mode="move")` and `remove_directory` so Windows directory handles are not held; raised `start_process` default `wait_ms` from 1,500 to 5,000; surfaced `emptyPolls` and polling guidance on repeated empty terminal waits; and switched stale-TTL Windows registry env refreshes to non-blocking background `reg.exe` queries with generation guarding.
 - **Browser attachment reuse:** Reused active matching attached tabs in `browser_attach` (with unified `matchesTabUrl` handling and single validation lookup) without reconnecting, and ensured aborts/errors after a reused attach never close the existing session.
 - **Search & directory performance:** Fixed `start_search` on single files and missing paths, added a fast raw-buffer prefilter for literal searches (with exact `U+212A` Kelvin-sign lower-case parity), batched unrestricted file reads in a 64-wide shared queue (flushing at 64 files or 250 ms) with shared `readHandleBytes` / `checkContentSize` / `classifyContentBuffer` helpers, added `exclude_directories` guidance on large unnarrowed searches, and skipped `stat()` before `offset` in unrestricted `browse()` listings.
+
+## Version 1.4.1.1
+
+- Left-aligned manager action controls and updated four-part version comparison support in `scripts/Update-Private-Desktop.ps1`.
+- Rendered updater errors without ANSI escapes and standardized PowerShell 7.2+ detection and `winget` upgrade guidance across Windows scripts (#16).
+
+## Version 1.4.1
+
+- Bounded and streamed diagnostic log reads/hashes in `src/diagnostics-report.ts`, omitted truncated lines before redaction, prevented report collisions, and rejected symlinked diagnostic logs (#14).
+- Removed unused terminal output bookkeeping in `src/sessions.ts` and pruned brittle presentation/implementation tests (#14).
 
 ## Version 1.4.0
 

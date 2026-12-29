@@ -23,6 +23,14 @@ internal static class ManagerTests
     {
         return (T)app.GetType().GetField(name,BindingFlags.NonPublic | BindingFlags.Instance).GetValue(app);
     }
+    static void SetField(string name, object value)
+    {
+        app.GetType().GetField(name,BindingFlags.NonPublic | BindingFlags.Instance).SetValue(app,value);
+    }
+    static object CallMethod(string name, params object[] args)
+    {
+        return app.GetType().GetMethod(name,BindingFlags.NonPublic | BindingFlags.Instance).Invoke(app,args);
+    }
     static void Check(bool ok, string message)
     {
         if (!ok) throw new Exception(message + " " + Field<Label>("notice").Text);
@@ -69,10 +77,88 @@ internal static class ManagerTests
         Open();
         Check(!Field<CheckBox>("connectOnOpen").Checked && !Field<Button>("connect").Enabled,"Unsafe defaults.");
         var tabs = Field<TabControl>("tabs");
-        tabs.SelectedIndex = 3;
+        var overviewTab = Field<TabPage>("overviewTab");
+        var chatGptTab = Field<TabPage>("chatGptTab");
+        var devicesTab = Field<TabPage>("devicesTab");
+        var settingsTab = Field<TabPage>("settingsTab");
+        var advancedTab = Field<TabPage>("advancedTab");
+        var tunnelTab = Field<TabPage>("tunnelTab");
+        Check(tabs.TabCount == 6 &&
+            tabs.TabPages[0] == overviewTab && overviewTab.Text == "Overview" &&
+            tabs.TabPages[1] == chatGptTab && chatGptTab.Text == "ChatGPT" &&
+            tabs.TabPages[2] == devicesTab && devicesTab.Text == "Devices" &&
+            tabs.TabPages[3] == settingsTab && settingsTab.Text == "Settings" &&
+            tabs.TabPages[4] == advancedTab && advancedTab.Text == "Advanced" &&
+            tabs.TabPages[5] == tunnelTab && tunnelTab.Text == "Private Tunnel",
+            "Unexpected tab count or ordering.");
+        Check(tabs.SelectedTab == overviewTab, "Expected Overview as the landing tab.");
+        Check(Field<Label>("overviewChatGptState").Text == "Not configured in this build",
+            "Overview did not report unconfigured ChatGPT state cleanly.");
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
+        Check(!Field<Button>("publicLinkBtn").Enabled && !Field<Button>("publicSharedBtn").Enabled &&
+            !Field<Button>("publicRevokeBtn").Enabled && !Field<ComboBox>("publicModeBox").Enabled &&
+            Field<Button>("publicUnconfiguredTunnelBtn").Visible,
+            "Unconfigured ChatGPT tab did not report unavailable state cleanly.");
+        tabs.SelectedTab = overviewTab; Application.DoEvents();
+        Check(tabs.ItemSize.Width * tabs.TabCount <= tabs.ClientSize.Width + 2,
+            "Tab strip overflowed default width: " + (tabs.ItemSize.Width * tabs.TabCount) + " > " + tabs.ClientSize.Width);
+        var prevSize = app.Size;
+        app.Size = app.MinimumSize; Application.DoEvents();
+        Check(tabs.ItemSize.Width * tabs.TabCount <= tabs.ClientSize.Width + 2,
+            "Tab strip overflowed minimum width: " + (tabs.ItemSize.Width * tabs.TabCount) + " > " + tabs.ClientSize.Width);
+        app.Size = prevSize; Application.DoEvents();
+
+        SetField("publicHostConfigured", true);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
+        Check(Field<ComboBox>("accounts").Items.Count == 2 &&
+            Field<Label>("overviewChatGptState").Text.Contains("1 of 2 online") &&
+            Field<Label>("overviewChatGptDetail").Text.Contains("all linked accounts") &&
+            Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-11111111-1111-1111-1111-111111111111"),
+            "Public status did not populate ChatGPT and Overview summaries.");
+        Field<ComboBox>("accounts").SelectedIndex = 1; Application.DoEvents();
+        Check(Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-22222222-2222-2222-2222-222222222222"),
+            "Switching linked account did not update shared folder path.");
+        SetField("publicModeSeq", 2);
+        CallMethod("ApplyPublicModeSelection", 2);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":1}");
+        Check(Field<ComboBox>("publicModeBox").SelectedIndex == 2,
+            "Stale status reverted in-flight ChatGPT mode selection.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
+        Check(Field<ComboBox>("publicModeBox").SelectedIndex == 0 && Field<int>("lastPublicMode") == 0 && Field<int>("pendingPublicMode") == -1,
+            "Authoritative mode response did not resync ChatGPT mode dropdown.");
+        CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":1,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
+        Check(Field<Label>("publicStatusState").Text == "Pending revocation" &&
+            Field<Label>("publicEmptyLabel").Text.Contains("pending revocation") &&
+            Field<Label>("notice").Text != "Open the ChatGPT tab to link your ChatGPT account and get started.",
+            "Pending revocation with no active accounts showed misleading copy.");
+        tabs.SelectedTab = settingsTab; Application.DoEvents();
+        var restrictionsList = Field<System.Collections.Generic.List<Control>>("restrictionControls");
+        var bannerNote = Field<Label>("unrestrictedSettingsNote");
+        var tunnelMode = Field<ComboBox>("mode");
+        int savedTunnelIdx = tunnelMode.SelectedIndex;
+        SetField("unrestrictedWarned", true);
+        CallMethod("ApplyPublicModeSelection", 2);
+        CallMethod("UpdateModeVisibility");
+        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("ChatGPT is set to Unrestricted"),
+            "ChatGPT Unrestricted hid Settings restrictions still used by Private Tunnel.");
+        SetField("updating", true); tunnelMode.SelectedIndex = 2; SetField("updating", false);
+        CallMethod("UpdateModeVisibility");
+        Check(restrictionsList.TrueForAll(c => !c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("Both ChatGPT and Private Tunnel"),
+            "Both Unrestricted did not hide Settings restrictions.");
+        CallMethod("ApplyPublicModeSelection", 0);
+        CallMethod("UpdateModeVisibility");
+        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("Private Tunnel is set to Unrestricted"),
+            "Private Tunnel Unrestricted hid Settings restrictions still used by ChatGPT.");
+        SetField("updating", true); tunnelMode.SelectedIndex = savedTunnelIdx; SetField("updating", false);
+        SetField("unrestrictedWarned", false);
+        SetField("publicHostConfigured", false);
+        CallMethod("ResetPublicHostState", false);
+        CallMethod("UpdateModeVisibility");
+        Console.WriteLine("Passed six-tab order, unconfigured/public ChatGPT summaries, modeSeq sync, and independent Settings checks.");
+
+        tabs.SelectedTab = devicesTab;
         Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");
         Check(Field<string>("originalDevices")=="[]","Expected empty device list.");
-        // Verify existing SSH (without install) and direct devices load cleanly and preserve fields on save without confirmation.
         string peersFile = Path.Combine(Root,"peers.json");
         string seedPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         string seedJson = "[{\"id\":\"office\",\"name\":\"Office PC\",\"transport\":\"direct\",\"endpoints\":[\"192.168.1.42:47832\"],\"certPin\":\"" + seedPin + "\"},{\"id\":\"laptop\",\"name\":\"My Laptop\",\"host\":\"alice@192.168.1.99:2222\"}]";
@@ -81,7 +167,24 @@ internal static class ManagerTests
         Until(() => !Field<bool>("busy") && Field<DataGridView>("devices").Rows.Count == 2,"Existing devices did not load.");
         var grid = Field<DataGridView>("devices");
         Check(Convert.ToString(grid.Rows[0].Cells["transport"].Value)=="Direct" && Convert.ToString(grid.Rows[1].Cells["transport"].Value)=="SSH","Device types incorrect.");
+        int saveBtnFlips = 0, refreshBtnFlips = 0;
+        var saveDevicesButton = Field<Button>("saveDevicesBtn");
+        var refreshButton = Field<Button>("refresh");
+        EventHandler countSave = delegate { saveBtnFlips++; };
+        EventHandler countRefresh = delegate { refreshBtnFlips++; };
+        saveDevicesButton.EnabledChanged += countSave;
+        refreshButton.EnabledChanged += countRefresh;
+        try {
+            var passivePoll = (Task)CallMethod("RefreshStatus", false, false);
+            Until(() => passivePoll.IsCompleted && !Field<bool>("refreshing"), "Passive poll did not complete.");
+            Check(saveBtnFlips == 0 && refreshBtnFlips == 0,
+                "Passive background poll toggled button Enabled state (save=" + saveBtnFlips + ", refresh=" + refreshBtnFlips + ").");
+        } finally {
+            saveDevicesButton.EnabledChanged -= countSave;
+            refreshButton.EnabledChanged -= countRefresh;
+        }
         grid.Rows[1].Cells["name"].Value = "Work Laptop";
+        Check(devicesTab.Text == "Devices \u2022", "Devices dirty dot did not appear.");
         Field<Button>("saveDevicesBtn").PerformClick();
         Until(() => !Field<bool>("busy") && !Field<bool>("devicesEdited"),"Devices save failed or unexpectedly prompted.");
         string savedPeers = File.ReadAllText(peersFile);
@@ -90,14 +193,19 @@ internal static class ManagerTests
         File.WriteAllText(peersFile, "[]");
         Field<Button>("reloadDevicesBtn").PerformClick();
         Until(() => !Field<bool>("busy") && Field<DataGridView>("devices").Rows.Count == 0,"Could not reset devices list.");
-        Console.WriteLine("Passed Devices preservation, direct+SSH display, and no-confirm save checks.");
-        tabs.SelectedIndex = 0;
+        Console.WriteLine("Passed Devices preservation, direct+SSH display, no-flicker polling, and no-confirm save checks.");
+        tabs.SelectedTab = tunnelTab;
         Toggle();
         Check(!File.Exists(Started),"Checking the option must not launch a task.");
         app.Close();
         Open();
+        tabs = Field<TabControl>("tabs");
+        tunnelTab = Field<TabPage>("tunnelTab");
+        overviewTab = Field<TabPage>("overviewTab");
         Check(Field<CheckBox>("connectOnOpen").Checked && !File.Exists(Started),"No saved profile should mean no launch.");
+        tabs.SelectedTab = tunnelTab; Application.DoEvents();
         Field<TextBox>("tunnel").Text = "tunnel_0123456789abcdef0123456789abcdef";
+        Check(tunnelTab.Text == "Private Tunnel \u2022", "Private Tunnel dirty dot did not appear.");
         Field<TextBox>("key").Text = "disposable-local-test-value";
         Field<Button>("saveProfile").PerformClick();
         Until(() => Field<Button>("connect").Enabled,"Profile did not save.");
@@ -108,6 +216,10 @@ internal static class ManagerTests
         string outage = Path.Combine(Root,"unavailable");
         File.WriteAllText(outage,"test");
         Open(true);
+        tabs = Field<TabControl>("tabs");
+        chatGptTab = Field<TabPage>("chatGptTab");
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
+        Check(tabs.SelectedTab == Field<TabPage>("overviewTab"), "Selecting a disabled tab while unloaded was not prevented.");
         Check(Field<Button>("refresh").Enabled && !Field<Button>("saveReconnect").Enabled,"No safe retry after startup failure.");
         File.Delete(outage);
         Field<Button>("refresh").PerformClick();
@@ -152,13 +264,20 @@ internal static class ManagerTests
             Check(!app.IsDisposed && Field<Button>("disconnect").Enabled && File.ReadAllText(Started) == "x","Reopening lost controls or connected twice.");
             int beforeFailedPoll = requests;
             healthy = false;
+            var firstPoll = (Task)CallMethod("RefreshStatus", false, false);
+            Check(Field<bool>("refreshing"), "Expected passive poll to be in flight.");
             Field<Button>("refresh").PerformClick();
-            Until(() => requests > beforeFailedPoll && !Field<bool>("refreshing"),"Manual refresh did not complete a live health request.");
+            Check(Field<bool>("queuedManualRefresh"), "Manual Refresh click during passive poll was silently ignored.");
+            Until(() => firstPoll.IsCompleted && requests >= beforeFailedPoll + 2 && !Field<bool>("refreshing"),
+                "Queued manual refresh did not execute after in-flight passive poll.");
             Check(Field<Label>("state").Text == "Tunnel unavailable","A failed live health check was masked while the connection was running.");
+            Check(Field<Label>("overviewTunnelState").Text == "Private Tunnel: Tunnel unavailable","Overview did not reflect Private Tunnel status.");
             Check(Field<Button>("disconnect").Enabled,"A transient health failure incorrectly disconnected the running host.");
             Check(Field<Button>("saveSettings").Enabled && Field<Button>("saveAdvanced").Enabled,"Cannot save while connected.");
             Check(Field<CheckBox>("autoDelete").Checked,"Saved choices were lost while connected.");
             tabs = Field<TabControl>("tabs"); // Open() replaced the original manager instance.
+            settingsTab = Field<TabPage>("settingsTab");
+            tunnelTab = Field<TabPage>("tunnelTab");
             var modeBox = Field<ComboBox>("mode");
             Check(modeBox.Items.Count == 3,"Unrestricted mode missing from dropdown.");
             var warnedField = app.GetType().GetField("unrestrictedWarned",BindingFlags.NonPublic | BindingFlags.Instance);
@@ -166,26 +285,29 @@ internal static class ManagerTests
             var note = Field<Label>("unrestrictedSettingsNote");
             Func<Control,bool> selfVisible = c => c.Visible;
             int prevMode = modeBox.SelectedIndex;
-            tabs.SelectedIndex = 1; Application.DoEvents();
+            tabs.SelectedTab = settingsTab; Application.DoEvents();
             warnedField.SetValue(app,true);
             modeBox.SelectedIndex = 2; Application.DoEvents();
             var restrictedOptions = new[]{"writable","review","autoDelete","autoPreview","autoBrowser","autoGitHub","ps","cmd","ssh"};
             Func<Control,bool> settingsVisible = c => c.Visible;
             Check(restrictions.Count > 0 && restrictions.TrueForAll(c => !selfVisible(c)) && selfVisible(note) &&
-                Array.TrueForAll(restrictedOptions, optionName => !settingsVisible(Field<CheckBox>(optionName))) && settingsVisible(Field<CheckBox>("detailedActivity")),
+                Array.TrueForAll(restrictedOptions, optionName => !settingsVisible(Field<CheckBox>(optionName))),
                 "Unrestricted mode did not hide restriction checkboxes. mode=" + modeBox.SelectedIndex +
                 " visibleRestrictions=" + restrictions.FindAll(c => selfVisible(c)).Count +
                 " total=" + restrictions.Count + " note=" + selfVisible(note));
+            tabs.SelectedTab = tunnelTab; Application.DoEvents();
+            Check(settingsVisible(Field<CheckBox>("detailedActivity")), "Console activity option missing on Private Tunnel tab.");
+            tabs.SelectedTab = settingsTab; Application.DoEvents();
             modeBox.SelectedIndex = prevMode; Application.DoEvents();
             Check(restrictions.TrueForAll(c => selfVisible(c)) && !selfVisible(note) &&
                 Array.TrueForAll(restrictedOptions, optionName => settingsVisible(Field<CheckBox>(optionName))),"Switching back from Unrestricted did not restore restriction checkboxes.");
             warnedField.SetValue(app,false);
-            tabs.SelectedIndex = 0; Application.DoEvents();
+            tabs.SelectedTab = tunnelTab; Application.DoEvents();
             Toggle();
             app.Close();
             lease.ReleaseMutex();
         }
-        Console.WriteLine("Passed auto-connect, stale health, retry numbering, offline, ready and reopen checks.");
+        Console.WriteLine("Passed auto-connect, queued manual refresh, stale health, retry numbering, offline, ready and reopen checks.");
 
         foreach (var action in new[]{"connect","saveReconnect","unsaved","failed"}) {
             File.Delete(Started);
@@ -193,6 +315,7 @@ internal static class ManagerTests
             Check(!File.Exists(Started) && !Field<CheckBox>("connectOnOpen").Checked,"Opt-out was lost.");
             if (action == "unsaved") Field<TextBox>("drives").Text = "D";
             healthy = false;
+            Field<TabControl>("tabs").SelectedTab = Field<TabPage>("tunnelTab"); Application.DoEvents();
             Field<Button>(action == "saveReconnect" ? action : "connect").PerformClick();
             Until(() => File.Exists(Started) && Field<Stopwatch>("connecting").IsRunning,"No manual start.");
             if (action == "failed") {
@@ -211,7 +334,6 @@ internal static class ManagerTests
             Console.WriteLine("Passed " + action + " window behavior.");
         }
 
-        // Disconnecting from the UI must stop the connection while keeping the UI open.
         File.WriteAllText(Started,"x");
         Environment.SetEnvironmentVariable("PRIVATE_MANAGER_ALLOW_STOP","1");
         try {

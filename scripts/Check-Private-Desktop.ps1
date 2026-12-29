@@ -31,7 +31,7 @@ try{
     }
     $pyExe = Join-Path $installRoot '.runtime\formats-env\Scripts\python.exe'
     $reqsPath = Join-Path $installRoot 'src\formats-requirements.txt'
-    & $pyExe -I -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in pathlib.Path('src').glob('*.py')]; print('Python source syntax verified.')"
+    & $pyExe -I -c "import ast, pathlib; paths = sorted(pathlib.Path('src').glob('*.py')); pb = pathlib.Path('plugin/build.py'); paths += [pb] if pb.is_file() else []; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in paths]; print('Python source syntax verified.')"
     if($LASTEXITCODE){throw 'Python source syntax check failed.'}
     if(-not (Test-FormatsVenvPackages $pyExe $reqsPath)){throw 'Python dependency consistency check failed.'}
     & $pyExe -I -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pip') is not None else 1)" 2>$null
