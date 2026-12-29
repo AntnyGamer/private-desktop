@@ -285,6 +285,7 @@
     finished=true;
     recheck.hidden=true;
     clearInterval(timer);
+    clearTimeout(layoutRetry);
     el("timer").textContent="";
     view.hidden=true;
     el("target").textContent="";
@@ -390,7 +391,7 @@
       }else{
         const titles={fill:"Fill browser field",select:"Select dropdown option",check:"Check browser control",uncheck:"Uncheck browser control",
           hover:"Hover browser element",press:"Press key on element",click:"Click browser element"};
-        title=prefix+titles[args.action];
+        title=prefix+(titles[args.action]??"Browser action");
         target=describeTarget(args);
       }
       note=typeof args.page_url==="string"?args.page_url:"";
@@ -439,10 +440,8 @@
     if(seconds<=0){end("Expired","","expired");return;}
     el("timer").textContent=Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
   }
-  function reveal(item){
-    if(finished||busy||submittedProofs.has(item.proof))return;
+  function showCard(item,enabled){
     const info=describe(item);
-    review=Object.freeze(item);
     view.dataset.phase=item.phase;
     view.dataset.delete=String(info.deletion);
     el("eyebrow").textContent=info.output?"Output sharing review":info.recycle?"Recycle Bin":info.deletion?"Permanent deletion":"Action review";
@@ -457,44 +456,61 @@
     el("exact").scrollTop=0;
     details.open=false;
     allow.textContent=info.output?"Share once":info.recycle?"Move to Recycle Bin":info.deletion?"Delete permanently":"Run once";
-    deny.disabled=allow.disabled=false;
+    deny.disabled=allow.disabled=!enabled;
     setStatus("");
     view.hidden=false;
+    notifySize();
+  }
+  function reveal(item){
+    if(finished||busy||submittedProofs.has(item.proof))return;
+    review=Object.freeze(item);
+    if(view.hidden)showCard(item,true);
+    else deny.disabled=allow.disabled=false;
     clearInterval(timer);
     timer=setInterval(tick,1000);
     tick();
-    notifySize();
   }
-  // Always verify via review_status BEFORE revealing controls so a remounted or
+  let layoutRetry;
+  // Always verify via review_status BEFORE enabling controls so a remounted or
   // cached review never flashes enabled buttons after a decision was submitted.
-  function verifyAndReveal(item){
+  async function verifyAndReveal(item){
     if(finished||busy||submittedProofs.has(item.proof))return;
-    if(!ready){pendingCandidate=item;return;}
+    pendingCandidate=item;
+    if(!ready)return;
     if(verifyingProof===item.proof||review?.proof===item.proof)return;
-    pendingCandidate=undefined;
+    if(!document.documentElement.getClientRects().length){
+      clearTimeout(layoutRetry);
+      layoutRetry=setTimeout(()=>{
+        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy)verifyAndReveal(pendingCandidate);
+      },300);
+      return;
+    }
+    clearTimeout(layoutRetry);
     recheck.hidden=true;
     verifyingProof=item.proof;
-    requestAnimationFrame(async()=>{
+    // Show the preview immediately with disabled controls so the user is not stuck on "Loading…".
+    el("timer").textContent="Checking…";
+    showCard(item,false);
+    try{
+      const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}},6000);
       if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-      if(!document.documentElement.getClientRects().length){verifyingProof=undefined;return;}
-      try{
-        const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}});
-        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-        const st=status?.structuredContent?.status;
-        if(!st||status.structuredContent.callId!==item.id)throw new Error("Missing status");
-        verifyingProof=undefined;
-        if(status.isError){end("No longer pending","","done");return;}
-        if(st==="awaiting_user")reveal(item);
-        else show(status);
-      }catch{
-        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-        verifyingProof=undefined;
-        // A cached card can outlive its approval. Retry only the read-only status check.
-        pendingCandidate=item;
-        recheck.hidden=false;
-        setStatus("Could not confirm this review is still pending.","err");
-      }
-    });
+      const st=status?.structuredContent?.status;
+      if(!st||status.structuredContent.callId!==item.id)throw new Error("Missing status");
+      verifyingProof=undefined;
+      pendingCandidate=undefined;
+      if(status.isError){end("No longer pending","","done");return;}
+      if(st==="awaiting_user")reveal(item);
+      else show(status);
+    }catch{
+      if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
+      verifyingProof=undefined;
+      // A cached card can outlive its approval. Retry only the read-only status check.
+      pendingCandidate=item;
+      view.hidden=true;
+      el("timer").textContent="";
+      recheck.hidden=false;
+      setStatus("Could not confirm this review is still pending.","err");
+    }
   }
   function terminalMessage(data){
     const reason={approval_declined:"denied",approval_expired:"expired",approval_cancelled:"cancelled"};
@@ -559,6 +575,7 @@
     busy=true;
     submittedProofs.add(active.proof);
     clearInterval(timer);
+    clearTimeout(layoutRetry);
     el("timer").textContent="";
     deny.disabled=allow.disabled=true;
     view.hidden=true;
@@ -628,7 +645,17 @@
       ready=true;
       applyHostContext(init?.hostContext);
       send({method:"ui/notifications/initialized",params:{}});
-      new ResizeObserver(notifySize).observe(document.getElementById("root"));
+      new ResizeObserver(()=>{
+        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&document.documentElement.getClientRects().length){
+          verifyAndReveal(pendingCandidate);
+        }
+        notifySize();
+      }).observe(document.getElementById("root"));
+      document.addEventListener("visibilitychange",()=>{
+        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&document.visibilityState!=="hidden"){
+          verifyAndReveal(pendingCandidate);
+        }
+      });
       notifySize();
       if(pendingCandidate&&!finished&&!busy){verifyAndReveal(pendingCandidate);}
       else if(!review&&!verifyingProof&&!finished){

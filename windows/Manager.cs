@@ -524,12 +524,25 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             try { publicPipeWriter.WriteLine(line); return true; } catch { return false; }
         }
     }
+    private static bool IsNodeProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        try {
+            using (var p = Process.GetProcessById(pid)) {
+                return !p.HasExited && string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase);
+            }
+        } catch { return false; }
+    }
     private async Task<bool> ConnectAndListenPublicPipeAsync(int gen, int timeoutMs, bool isAttach = false)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!controllerDisposed && gen == publicPipeGen && DateTime.UtcNow <= deadline) {
             int pid; string pipeName; string token;
-            if (TryReadPublicConsoleDescriptor(out pid, out pipeName, out token)) {
+            if (!TryReadPublicConsoleDescriptor(out pid, out pipeName, out token)) {
+                if (isAttach) return false;
+            } else if (isAttach && !IsNodeProcessAlive(pid)) {
+                return false;
+            } else {
                 string shortName = pipeName.Substring(@"\\.\pipe\".Length);
                 NamedPipeClientStream client = null;
                 StreamWriter writer = null;
@@ -936,7 +949,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateButtons();
         Task.Run(async () => {
             // Attach seamlessly to an already-running ChatGPT console before launching a new one.
-            if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 450, true)) return;
+            if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 2000, true)) return;
             if (controllerDisposed || gen != publicPipeGen) return;
             StopLegacyPublicConsole();
             if (!LaunchPublicConsole()) {
