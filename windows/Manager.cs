@@ -327,10 +327,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             : publicIds.Length == 0
                 ? "Connect ChatGPT to use Private Desktop. Click Link account to sign in, then authorize Private Desktop in ChatGPT with the same account."
                 : "Connected. Keep this app open while using ChatGPT. Each account has a separate shared folder.";
-        if (publicIds.Length == 0 && !valid && !running && !busy && string.IsNullOrEmpty(notice.Text)) {
+        if (publicIds.Length == 0 && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
             notice.Text = PublicSetupHint;
             notice.ForeColor = Accent;
-        } else if (publicIds.Length > 0 && notice.Text == PublicSetupHint) {
+        } else if ((publicIds.Length > 0 || valid || running) && notice.Text == PublicSetupHint) {
             notice.Text = "";
             notice.ForeColor = Muted;
         }
@@ -351,7 +351,15 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 if (controllerDisposed || !IsHandleCreated) return;
                 try { BeginInvoke((Action)(() => {
                     if (proc != publicHost || controllerDisposed) return;
-                    if (e.Data == null) { publicInfo.Text = "ChatGPT access stopped. Reopen Private Desktop."; return; }
+                    if (e.Data == null) {
+                        publicHost = null;
+                        try { proc.Dispose(); } catch {}
+                        publicIds = new string[0];
+                        accounts.Visible = false;
+                        publicInfo.Text = "ChatGPT access stopped. Reopen Private Desktop.";
+                        UpdateButtons();
+                        return;
+                    }
                     PublicMessage(e.Data);
                 })); } catch (InvalidOperationException) {}
             };
@@ -1083,7 +1091,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         };
         header.Controls.Add(iconBox, 0, 0); header.SetRowSpan(iconBox, 2);
         var title = new Label { Text = "Private Desktop", AutoSize = true, Font = DisplayFont(17f, FontStyle.Bold), ForeColor = Ink, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 0) };
-        var subtitle = new Label { Text = "Manage access to this PC through your private ChatGPT tunnel.", AutoSize = true, Font = UiFont(9f), ForeColor = Muted, BackColor = Color.Transparent, Margin = new Padding(0, 1, 0, 0) };
+        var subtitle = new Label { Text = "Manage ChatGPT access to this Windows PC.", AutoSize = true, Font = UiFont(9f), ForeColor = Muted, BackColor = Color.Transparent, Margin = new Padding(0, 1, 0, 0) };
         header.Controls.Add(title, 1, 0);
         header.Controls.Add(subtitle, 1, 1);
         version.Text = "Local manager"; version.Visible = false;
@@ -1838,6 +1846,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         string profileText = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
         string startupText = autoStart ? "Connects at Windows sign-in" : "Windows startup off";
         profileState.Text = profileText + "   \u2022   " + startupText;
+        if ((valid || running) && notice.Text == PublicSetupHint) { notice.Text = ""; notice.ForeColor = Muted; }
         if (loadProfile) {
             updating = true;
             try {
@@ -1911,8 +1920,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         pairCode.Enabled = pairBtn.Enabled = toggleSshBtn.Enabled = ready;
         sshHostCombo.Enabled = sshNameBox.Enabled = sshInstallBox.Enabled = addSshBtn.Enabled = saveSshOfflineBtn.Enabled = ready;
         bool hasPublicAccount = publicIds.Length > 0;
-        if (publicSharedBtn != null) publicSharedBtn.Enabled = ready && hasPublicAccount && !string.IsNullOrEmpty(publicWorkspace);
-        if (publicRevokeBtn != null) publicRevokeBtn.Enabled = ready && hasPublicAccount;
+        publicSharedBtn.Enabled = ready && hasPublicAccount && publicHost != null && !string.IsNullOrEmpty(publicWorkspace);
+        publicRevokeBtn.Enabled = ready && hasPublicAccount && publicHost != null;
         checkDevicesBtn.Enabled = devicesLoaded && devices.Rows.Count > 0;
         saveDevicesBtn.Enabled = devicesLoaded && devicesEdited;
         removeDeviceBtn.Enabled = devicesLoaded && devices.CurrentRow != null && !devices.CurrentRow.IsNewRow;
