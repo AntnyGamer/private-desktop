@@ -101,7 +101,6 @@ async function invokeDesktop(link: Link, req: RelayRequest, signal: AbortSignal)
   const webReq = new Request("http://internal/mcp", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify(body),
     signal
   });
   try {

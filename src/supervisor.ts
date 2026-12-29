@@ -31,6 +31,18 @@ export async function supervise(options:{
   };
   let failures=0,attempt=0;
   let lastLoopTime=Date.now(),expectedSleepMs=0;
+  const waitAfterFailure=async(limitMessage:string):Promise<boolean>=>{
+    if(!persistent&&++failures>=maxFailures){
+      audit(limitMessage);
+      return false;
+    }
+    if(persistent)failures=Math.min(12,failures+1);
+    const delay=backoffFor(failures);
+    expectedSleepMs=delay;
+    audit("tunnel.reconnecting | delay_ms="+delay+" | consecutive_failures="+failures);
+    await sleep(delay,undefined,{signal}).catch(()=>{});
+    return true;
+  };
   while(!signal.aborted){
     const current=++attempt;
     const nowStart=Date.now();
@@ -50,15 +62,7 @@ export async function supervise(options:{
     let child:ChildProcess;
     try{child=options.launch(current);}catch{
       audit("tunnel.launch_failed | attempt="+current);
-      if(!persistent&&++failures>=maxFailures){
-        audit("tunnel.restart_limit | Repeated launch failures.");
-        return false;
-      }
-      if(persistent)failures=Math.min(12,failures+1);
-      const delay=backoffFor(failures);
-      expectedSleepMs=delay;
-      audit("tunnel.reconnecting | delay_ms="+delay+" | consecutive_failures="+failures);
-      await sleep(delay,undefined,{signal}).catch(()=>{});
+      if(!await waitAfterFailure("tunnel.restart_limit | Repeated launch failures."))return false;
       continue;
     }
     let ended=false;
@@ -147,15 +151,7 @@ export async function supervise(options:{
     if(shutdownFailed)return false;
     if(signal.aborted)return true;
     audit("tunnel.exited | attempt="+current+" | exit_code="+(exitCode??"none")+" | signal="+(exitSignal??"none"));
-    if(!persistent&&++failures>=maxFailures){
-      audit("tunnel.restart_limit | Repeated failures; restart the launcher after checking the configuration.");
-      return false;
-    }
-    if(persistent)failures=Math.min(12,failures+1);
-    const delay=backoffFor(failures);
-    expectedSleepMs=delay;
-    audit("tunnel.reconnecting | delay_ms="+delay+" | consecutive_failures="+failures);
-    await sleep(delay,undefined,{signal}).catch(()=>{});
+    if(!await waitAfterFailure("tunnel.restart_limit | Repeated failures; restart the launcher after checking the configuration."))return false;
   }
   return true;
 }

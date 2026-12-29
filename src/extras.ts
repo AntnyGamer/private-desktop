@@ -5,7 +5,7 @@ import { readFile, writeFile, unlink, lstat, statfs, opendir, mkdir, rm } from "
 import { randomUUID } from "node:crypto";
 import { join, extname, dirname, relative, isAbsolute, basename } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry, setChildRef } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, copyResolved, putBinary, makeTree, scanMatches, maxSearchLimit, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
@@ -29,13 +29,6 @@ type FormatWorker={
 };
 const idleFormatWorkers:FormatWorker[]=[];
 let formatPoolGen=0;
-function setFormatRef(worker:FormatWorker,active:boolean){
-  const fn=active?"ref":"unref";
-  worker.child[fn]();
-  for(const stream of [worker.child.stdin,worker.child.stdout,worker.child.stderr]){
-    (stream as {ref?:()=>void;unref?:()=>void})[fn]?.();
-  }
-}
 function destroyFormatWorker(worker:FormatWorker){
   worker.dead=true;
   if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
@@ -47,7 +40,7 @@ function acquireFormatWorker():FormatWorker{
     const worker=idleFormatWorkers.pop()!;
     if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
     if(!worker.dead&&worker.child.exitCode===null&&worker.child.signalCode===null&&worker.child.stdin.writable){
-      setFormatRef(worker,true);
+      setChildRef(worker.child,true);
       return worker;
     }
     destroyFormatWorker(worker);
@@ -71,7 +64,7 @@ function releaseFormatWorker(worker:FormatWorker,recycle:boolean){
     destroyFormatWorker(worker);
   },formatIdleMs);
   worker.timer.unref();
-  setFormatRef(worker,false);
+  setChildRef(worker.child,false);
   idleFormatWorkers.push(worker);
 }
 export function closeFormatWorkers(){

@@ -14,7 +14,7 @@ import { safeEqual } from "./runtime-config.ts";
 
 export const localHeader = "X-Private-PC";
 const probeMaxBody = 64 * 1024;
-const knownRpcMethods = new Set(["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"]);
+export const knownRpcMethods = new Set(["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"]);
 
 function deny(res: ServerResponse, status: number) {
   if (res.headersSent) return res.destroy();

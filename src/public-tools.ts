@@ -3,7 +3,6 @@
 import { z } from "zod";
 
 export const toolName = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
-export const computer = z.uuid().describe("Optional PC ID from list_computers.");
 
 export const callFrame = z.strictObject({
   tool: toolName,
@@ -16,7 +15,6 @@ export const requestFrame = z.strictObject({
   call: callFrame
 });
 
-export type DesktopCall = z.infer<typeof callFrame>;
 export type RelayRequest = z.infer<typeof requestFrame>;
 export type PublicMode = "review" | "routine" | "unrestricted";
 export type PublicLogLevel = "standard" | "detailed";

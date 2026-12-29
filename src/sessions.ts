@@ -402,18 +402,19 @@ export class Sessions {
       }
       return undefined;
     };
-    const readyPrompt=()=>!!candidate()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
     const fresh=()=>requestedCursor<s.dropped+s.text.length;
     const idle=()=>fresh()&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=quietMs;
-    const satisfied=()=>s.done|| (waitFor==="prompt"?readyPrompt():waitFor==="idle"?idle():waitFor==="output"&&fresh());
-    while(!satisfied()&&!signal.aborted){
+    const isReadyPrompt=(cand:string|undefined)=>!!cand&&s.lastOutput!==undefined&&Date.now()-s.lastOutput>=promptQuietMs;
+    let currentCandidate=candidate();
+    while(!s.done&&!(waitFor==="prompt"?isReadyPrompt(currentCandidate):waitFor==="idle"?idle():waitFor==="output"&&fresh())&&!signal.aborted){
       const left=waitMs-(performance.now()-began);
       if(left<=0)break;
-      const settle=waitFor==="prompt"&&candidate()?promptQuietMs:waitFor==="idle"&&fresh()?quietMs:undefined;
+      const settle=waitFor==="prompt"&&currentCandidate?promptQuietMs:waitFor==="idle"&&fresh()?quietMs:undefined;
       const delay=settle!==undefined&&s.lastOutput!==undefined?Math.min(left,settle-(Date.now()-s.lastOutput)):left;
       const wake=AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.ceil(delay)))]);
       // A large build may produce thousands of chunks before it exits.
       await once(s.changed,waitFor==="exit"?"exit":"output",{signal:wake}).catch(()=>{});
+      currentCandidate=candidate();
     }
     signal.throwIfAborted();
     if(tailChars!==undefined)cursor=s.dropped+Math.max(0,s.text.length-Math.min(tailChars,maxChars));
@@ -424,13 +425,14 @@ export class Sessions {
     let end=Math.min(s.text.length,from+maxChars);
     if(end<s.text.length && s.text.charCodeAt(end)>=0xDC00 && s.text.charCodeAt(end)<=0xDFFF)end--;
     // A prompt is only a heuristic; shell output can resemble a prompt.
-    const promptKind=readyPrompt()?candidate():undefined;
+    const promptKind=isReadyPrompt(currentCandidate)?currentCandidate:undefined;
     const promptDetected=promptKind!==undefined;
+    const waitSatisfied=s.done||(waitFor==="prompt"?promptDetected:waitFor==="idle"?idle():waitFor==="output"&&fresh());
     const render=()=>{
       const raw=s.text.slice(from,end);
-      const plain=options.plain||options.clean?stripVTControlCharacters(raw).replace(/\r\n/g,"\n"):raw;
-      const cleaned=options.clean?cleanTerminalOutput(plain,s.dropped+from===s.shareFrom||cursor===0?s.lastInput:undefined,end===s.text.length&&promptDetected&&(promptKind==="shell"||promptKind==="repl"||promptKind==="database")):plain;
-      return redact(cleaned);
+      if(options.clean)return redact(cleanTerminalOutput(raw,s.dropped+from===s.shareFrom||cursor===0?s.lastInput:undefined,end===s.text.length&&promptDetected&&(promptKind==="shell"||promptKind==="repl"||promptKind==="database")));
+      const plain=options.plain?stripVTControlCharacters(raw).replace(/\r\n/g,"\n"):raw;
+      return redact(plain);
     };
     let output=render();
     // Escaped control characters can make a JSON response much larger than its source text.
@@ -464,7 +466,7 @@ export class Sessions {
       ...(filteredMeta?{filtered:true,...filteredMeta}:{}),
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,
       state:s.done?(s.launchFailed?"launch_failed":s.stopReason||s.status===null?"terminated":s.status===0?"completed":"failed"):"running",
-      possiblePrompt:promptDetected,promptKind,waitFor,waitSatisfied:satisfied(),waitedMs,
+      possiblePrompt:promptDetected,promptKind,waitFor,waitSatisfied,waitedMs,
       ...(!s.done&&s.emptyReads>=2?{emptyPolls:s.emptyReads}:{}),
       inputOpen:!s.done&&!s.stopReason&&s.child.stdin.writable,stopReason:s.stopReason,firstOutputMs:s.firstOutput===undefined?null:s.firstOutput-s.created,idleMs:s.lastOutput===undefined?null:(s.finished??Date.now())-s.lastOutput,
       elapsedMs:(s.finished??Date.now())-s.created,

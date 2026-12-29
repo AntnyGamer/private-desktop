@@ -42,7 +42,7 @@ test("legacy XLS native edit on a disposable workbook",{skip:excelRegistered?fal
   assert.deepEqual(read.rows,[["A","B"],[2,9]]);
 });
 
-import {parsePeers,parseSshTarget,suggestDeviceName,generateDeviceId} from "../src/peer-policy.ts";
+import {parsePeers,parseEndpoint,parseSshTarget,suggestDeviceName,generateDeviceId} from "../src/peer-policy.ts";
 import {classifySshError,PipeError} from "../src/peer.ts";
 import {
   callLocalPeerControl,
@@ -91,6 +91,8 @@ test("device aliases stay unique and remote paths use a single Windows represent
   assert.throws(()=>parsePeers([{...direct,token:"must-not-be-in-peers-json"}]));
   assert.throws(()=>parsePeers([{...direct,endpoints:["bad-endpoint"]}]));
   assert.throws(()=>parsePeers([{...direct,certPin:"short"}]));
+  assert.deepEqual(parseEndpoint("[::1]:47832"),{host:"::1",port:47832});
+  assert.equal(parseEndpoint("[::1]:99999"),null);
 });
 
 test("SSH errors produce clear actionable messages without leaking secrets",()=>{

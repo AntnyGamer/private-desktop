@@ -21,6 +21,35 @@ const UNUSED_RUNTIME_GRACE_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSION_TOTAL_BYTES = 50 * 1024 * 1024;
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const HOUSEKEEPING_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const AUDIT_STAGE_RE = /^tool\.[a-z0-9_]+\.([a-z_.]+) \|/;
+const AUDIT_LABELS: Record<string, string> = {
+  "bridge.started": "Local bridge listening (loopback only).",
+  "resources/read": "Client requested a component resource.",
+  "access.denied": "Unauthenticated request rejected (expected during startup doctor).",
+  "doctor.passed": "Tunnel preflight checks passed.",
+  "tunnel.waiting": "Waiting for the secure tunnel to connect or reconnect.",
+  "tunnel.ready": "Tunnel client reports ready.",
+  "initialize": "MCP client initialized.",
+  "tools/list": "MCP client requested the tool list.",
+  "bridge.stopped": "Local bridge stopped.",
+  "tunnel.exited": "Tunnel client exited unexpectedly.",
+  "request.failed": "HTTP/MCP request failed before a tool response.",
+  "mode.routine": "ROUTINE mode: non-dangerous authorized tools run automatically; dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT.",
+  "mode.review": "REVIEW mode: actions require approval in ChatGPT (system metadata and safe teardown controls run without prompts).",
+  "mode.trusted": "One-session TRUST mode; sensitive operations still require review.",
+  "mode.unrestricted": "UNRESTRICTED mode: local approvals, path, shell, MCP output redaction, and browser/URL restrictions are turned off.",
+  "mode.probe": "Connection test only."
+};
+const AUDIT_STAGE_LABELS: Record<string, string> = {
+  "requested": "Request received from MCP.",
+  "approval.waiting": "Queued for ChatGPT review. No decision yet.",
+  "approval.granted": "Approval received from ChatGPT.",
+  "approval.not_required": "Allowed by the current approval policy.",
+  "execution.started": "Running the requested operation.",
+  "execution.completed": "Local operation finished.",
+  "returned": "Response prepared for ChatGPT.",
+  "failed": "Request ended unsuccessfully. Check stage, reason, and whether the operation may have run."
+};
 
 async function readCredentials() {
   // The Windows launcher supplies the non-secret ID and masked key through a pipe.
@@ -264,36 +293,8 @@ async function main() {
     // Metadata only: fixed labels, generated counters/IDs and safe operation summaries. No raw arguments or outputs.
     // Keep recording after the earlier 4096-event ceiling, within a bounded session log.
     count++;
-    const labels:Record<string,string>={
-      "bridge.started":"Local bridge listening (loopback only).",
-      "resources/read":"Client requested a component resource.",
-      "access.denied":"Unauthenticated request rejected (expected during startup doctor).",
-      "doctor.passed":"Tunnel preflight checks passed.",
-      "tunnel.waiting":"Waiting for the secure tunnel to connect or reconnect.",
-      "tunnel.ready":"Tunnel client reports ready.",
-      "initialize":"MCP client initialized.",
-      "tools/list":"MCP client requested the tool list.",
-      "bridge.stopped":"Local bridge stopped.",
-      "tunnel.exited":"Tunnel client exited unexpectedly.",
-      "request.failed":"HTTP/MCP request failed before a tool response.",
-      "mode.routine":"ROUTINE mode: non-dangerous authorized tools run automatically; dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT.",
-      "mode.review":"REVIEW mode: actions require approval in ChatGPT (system metadata and safe teardown controls run without prompts).",
-      "mode.trusted":"One-session TRUST mode; sensitive operations still require review.",
-      "mode.unrestricted":"UNRESTRICTED mode: local approvals, path, shell, MCP output redaction, and browser/URL restrictions are turned off.",
-      "mode.probe":"Connection test only."
-    };
-    const stageLabels:Record<string,string>={
-      "requested":"Request received from MCP.",
-      "approval.waiting":"Queued for ChatGPT review. No decision yet.",
-      "approval.granted":"Approval received from ChatGPT.",
-      "approval.not_required":"Allowed by the current approval policy.",
-      "execution.started":"Running the requested operation.",
-      "execution.completed":"Local operation finished.",
-      "returned":"Response prepared for ChatGPT.",
-      "failed":"Request ended unsuccessfully. Check stage, reason, and whether the operation may have run."
-    };
-    const stage=/^tool\.[a-z0-9_]+\.([a-z_.]+) \|/.exec(event)?.[1];
-    const description=labels[event]??(stage?stageLabels[stage]:undefined);
+    const stage = AUDIT_STAGE_RE.exec(event)?.[1];
+    const description = AUDIT_LABELS[event] ?? (stage ? AUDIT_STAGE_LABELS[stage] : undefined);
     const line = new Date().toISOString()+" "+event+(description?" | "+description:"");
     // A full or unavailable diagnostic disk must not turn an already committed action into a failed tool call.
     if (!logFailed && count <= 50000 && logBytes < MAX_LOG_BYTES) {

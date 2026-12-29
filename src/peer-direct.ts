@@ -18,7 +18,7 @@ import {
   PeerRpcError,
   type LoopbackBridgeEndpoint
 } from "./peer-rpc.ts";
-import { isValidEndpoint } from "./peer-policy.ts";
+import { isValidEndpoint, parseEndpoint } from "./peer-policy.ts";
 
 export const DEFAULT_DIRECT_PORT = 47832;
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -236,20 +236,9 @@ export function formatEndpoint(host: string, port: number): string {
 }
 
 export function splitEndpoint(endpoint: string): { host: string; port: number } {
-  const trimmed = endpoint.trim();
-  if (trimmed.startsWith("[")) {
-    const m = /^\[([0-9A-Fa-f:]+)\]:([1-9][0-9]{0,4})$/.exec(trimmed);
-    if (!m) throw new DirectPeerError("invalid_endpoint", "Invalid peer endpoint: " + trimmed, true);
-    return { host: m[1]!, port: Number(m[2]) };
-  }
-  const colon = trimmed.lastIndexOf(":");
-  if (colon <= 0) throw new DirectPeerError("invalid_endpoint", "Invalid peer endpoint: " + trimmed, true);
-  const host = trimmed.slice(0, colon);
-  const port = Number(trimmed.slice(colon + 1));
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new DirectPeerError("invalid_endpoint", "Invalid peer endpoint: " + trimmed, true);
-  }
-  return { host, port };
+  const parsed = parseEndpoint(endpoint);
+  if (!parsed) throw new DirectPeerError("invalid_endpoint", "Invalid peer endpoint: " + endpoint.trim(), true);
+  return parsed;
 }
 
 const pairingCodeSchema = z.strictObject({

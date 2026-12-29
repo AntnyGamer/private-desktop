@@ -366,10 +366,6 @@ export async function readLinesBatch(sections:{path:string;line_offset:number;li
   }finally{reader.close();}
   return results;
 }
-export async function info(path: string, includeSha256=false, signal?:AbortSignal) {
-  const p = file(path,true);
-  return guard([p===root ? root : dirname(p)],()=>metadata(p,path,includeSha256,signal),signal);
-}
 async function metadata(p:string,path:string,includeSha256=false,signal?:AbortSignal){
     const s=await checked(p);
     const base={ path, type:s.isDirectory() ? "directory" : "file", bytes:Number(s.size),
@@ -589,22 +585,27 @@ export async function change(path: string, op: "create"|"replace"|"append"|"edit
       const diffResult=includeDiff&&changed&&op!=="create"?computeUnifiedDiff(old,next,path,path+" (proposed)",3,12000):undefined;
       return {path,bytes:data.length,sha256:sha(data),preview:true,changed,...(encoding!=="utf-8"?{encoding}:{}),...(diffResult?{added:diffResult.added,removed:diffResult.removed,diff:diffResult.diff,diffTruncated:diffResult.truncated}:{})};
     }
-    const temp=join(dirname(p),".private-pc-"+randomUUID());
-    const h=await open(temp,"wx");
-    try {
-      try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
-      signal?.throwIfAborted();
-      if (op==="create") await link(temp,p);
-      else {
-        if(stampOf(await checked(p))!==originalStamp)reject("File changed during edit. Read it again.");
-        signal?.throwIfAborted();
-        await renameWithRetry(temp,p);
-      }
-    } finally { await unlink(temp).catch(()=>{}); }
+    await writeTempAndCommit(p,data,op==="create"?undefined:originalStamp,signal,"File changed during edit. Read it again.");
     return {path,bytes:data.length,sha256:sha(data),...(encoding!=="utf-8"?{encoding}:{}),...(op==="edit"&&firstEdit?{context:editContextSnippet(old,next,firstEdit.old_text,firstEdit.new_text)}:{})};
   },signal);
 }
 type Mover=(p:string,to:string,directory:boolean,signal?:AbortSignal)=>Promise<void>;
+async function finalizeTempFile(temp:string,target:string,expectedStamp:string|undefined,signal:AbortSignal|undefined,staleMessage="File changed during edit."){
+  signal?.throwIfAborted();
+  if(expectedStamp){
+    if(stampOf(await checked(target))!==expectedStamp)reject(staleMessage);
+    signal?.throwIfAborted();
+    await renameWithRetry(temp,target);
+  }else await link(temp,target);
+}
+async function writeTempAndCommit(target:string,data:Buffer,expectedStamp:string|undefined,signal:AbortSignal|undefined,staleMessage?:string){
+  const temp=join(dirname(target),".private-pc-"+randomUUID());
+  const h=await open(temp,"wx");
+  try{
+    try{await h.writeFile(data);await h.sync();}finally{await h.close();}
+    await finalizeTempFile(temp,target,expectedStamp,signal,staleMessage);
+  }finally{await unlink(temp).catch(()=>{});}
+}
 // .NET Framework File.Move/Directory.Move fail atomically with IOException if
 // the destination already exists, avoiding PowerShell startup (~320 ms).
 const encodeMoveLine=(p:string,to:string,directory:boolean)=>
@@ -916,17 +917,7 @@ export async function putBinary(path:string,data:Buffer,expected?:string,signal?
       if(current.sha256!==expected) reject("File changed. Read it again.");
       originalStamp=current.stamp;
     } else if(!(await missing(p))) reject("Destination exists. Supply current SHA-256 to replace.");
-    const temp=join(dirname(p),".private-pc-"+randomUUID());
-    const h=await open(temp,"wx");
-    try {
-      try {await h.writeFile(data);await h.sync();} finally {await h.close();}
-      signal?.throwIfAborted();
-      if(expected) {
-        if(stampOf(await checked(p))!==originalStamp) reject("File changed during edit.");
-        signal?.throwIfAborted();
-        await renameWithRetry(temp,p);
-      } else await link(temp,p);
-    } finally {await unlink(temp).catch(()=>{});}
+    await writeTempAndCommit(p,data,originalStamp,signal,"File changed during edit.");
     return {path,bytes:data.length,sha256:sha(data)};
   },signal);
 }
@@ -978,11 +969,7 @@ export async function copyResolved(source:string,target:string,destination:strin
       signal?.throwIfAborted();
       const sha256=hash.digest("hex");
       if(options.digest&&sha256!==options.digest)reject("Staged archive data changed.");
-      if(targetStamp){
-        if(stampOf(await checked(target))!==targetStamp)reject("File changed during edit.");
-        signal?.throwIfAborted();
-        await renameWithRetry(temp,target);
-      }else await link(temp,target);
+      await finalizeTempFile(temp,target,targetStamp,signal,"File changed during edit.");
       return {path:destination,bytes:size,sha256};
     }finally{
       await output?.close().catch(()=>{});
@@ -1171,15 +1158,10 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
       const committed:object[]=[];
       for(const [index,item] of staged.entries()){
         signal.throwIfAborted();
-        const temp=join(dirname(item.p),".private-pc-"+randomUUID());
         try{
-          const h=await open(temp,"wx");
-          try{await h.writeFile(item.data);await h.sync();}finally{await h.close();}
-          if(stampOf(await checked(item.p))!==item.stamp)reject("File changed during write.");
-          await renameWithRetry(temp,item.p);
+          await writeTempAndCommit(item.p,item.data,item.stamp,signal,"File changed during write.");
           committed.push({path:item.path,sha256:sha(item.data),replacements:item.replacements,...(item.encoding!=="utf-8"?{encoding:item.encoding}:{})});
         }catch(e){
-          await unlink(temp).catch(()=>{});
           return {status:"partial_or_failed",committed,failedPath:item.path,remaining:staged.slice(index+1).map(x=>x.path),
             error:fileError(e),note:"Earlier commits are preserved. Inspect the failed file before retrying."};
         }
@@ -1403,14 +1385,12 @@ const knownBinaryExtensions=new Set([
   ".pyc",".pyo",".pyd",".pyz",".class",".jar",".war",".apk",".appx",".msix",".bin",".iso",".img",".vhd",".vhdx",
   ".sqlite",".sqlite3",".db",".db-wal",".db-shm",".mdb",".accdb"
 ]);
-export const officeExtensions=new Set([".xlsx",".xlsm",".xls",".docx"]);
-const searchableDocExtensions=new Set([".xlsx",".xlsm",".xls",".docx",".pdf"]);
 export const documentExtensions=new Set([".pdf",".docx",".xlsx",".xlsm",".xls"]);
 export const imageExtensions=new Set([".png",".jpg",".jpeg",".webp",".bmp",".gif",".tif",".tiff",".ico",".avif"]);
 const textLineCountLimit=2*1024*1024;
 export async function countTextLines(path:string,signal?:AbortSignal):Promise<number|undefined>{
   const ext=extname(path).toLowerCase();
-  if(knownBinaryExtensions.has(ext)||officeExtensions.has(ext)||ext===".pdf")return undefined;
+  if(knownBinaryExtensions.has(ext)||documentExtensions.has(ext))return undefined;
   const p=file(path);
   return guard([dirname(p)],async()=>{
     const s=await checked(p);
@@ -1457,7 +1437,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   const needles=[query,...(filters.alternatives??[])];
   const maxMatches=(filters.resultLimit??maxSearchLimit)+1;
   const explicitTarget=Boolean(filters.extensions?.length||filters.globs?.length);
-  const wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>searchableDocExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
+  const wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>documentExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
   const requestedMiB=filters.maxFileMiB??defaultSearchMiB;
   const officeCap=Math.min(requestedMiB,policy.editMiB)*1024*1024;
   const docCap=(ext:string)=>ext===".pdf"?Math.min(requestedMiB,Math.max(policy.editMiB,32))*1024*1024:officeCap;
@@ -1813,7 +1793,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     | { kind:"text"; name:string; b:Buffer; text:string };
   const checkContentSize=(name:string,st:Awaited<ReturnType<typeof checked>>):{isDoc:boolean;ext:string}|undefined=>{
     const ext=extname(name).toLowerCase();
-    if(wantDocs&&searchableDocExtensions.has(ext)){
+    if(wantDocs&&documentExtensions.has(ext)){
       if(st.size>BigInt(docCap(ext))){stats.oversize++;noteSkip(stats,"oversize");return undefined;}
       return {isDoc:true,ext};
     }
@@ -1999,7 +1979,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
           const lowerExt=entry.isFile()?extname(entry.name).toLowerCase():"";
           if(entry.isFile()&&extensions.size&&!extensions.has(lowerExt))continue;
           if(contents&&entry.isFile()&&!explicitTarget&&knownBinaryExtensions.has(lowerExt)){noteSkip(stats,"binary");continue;}
-          if(contents&&entry.isFile()&&!wantDocs&&searchableDocExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
+          if(contents&&entry.isFile()&&!wantDocs&&documentExtensions.has(lowerExt)&&!explicitTarget){noteSkip(stats,"binary");continue;}
           if(!contents&&filters.nameOnly&&!filters.regex&&!filters.globs?.length&&!filters.excludeGlobs?.length&&entry.isFile()&&matchAt(entry.name)<0)continue;
           try {
             const full=join(dir,entry.name);

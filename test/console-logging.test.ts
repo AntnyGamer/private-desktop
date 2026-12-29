@@ -165,6 +165,8 @@ test("approval decisions, non-zero exit, failure, cancellation, concurrency, mid
 test("sensitive redaction, nested device_call protection, diff/search masking, surrogate safety, and colors", () => {
   assert.equal(isSensitiveCommand("Get-Date; hostname"), false);
   assert.equal(isSensitiveCommand("Get-Content .env.example"), false);
+  assert.equal(isSensitiveCommand("curl https://example.com/sign-up"), false);
+  assert.equal(redactConsoleText("curl https://example.com/sign-up"), "curl https://example.com/sign-up");
   assert.equal(isSensitiveCommand("Get-Content .env"), true);
   assert.equal(isSensitiveCommand("gh auth token"), true);
   assert.equal(isSensitiveCommand("ConvertTo-SecureString 'abc' -AsPlainText -Force"), true);

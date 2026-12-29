@@ -99,18 +99,52 @@ function Remaining-Helpers {
     $procs = @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
     if (-not $procs.Count) { return @() }
     # Ignore non-tunnel helper invocations (e.g., "public" ChatGPT console, "peer", or "guard-stream").
-    $cmdById = @{}
-    try {
-        foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name = 'PrivatePC-v2.exe'" -ErrorAction Stop)) {
-            $cmdById[[int]$row.ProcessId] = [string]$row.CommandLine
+    # Cache immutable command lines by PID + StartTimeUtc.Ticks to avoid polling WMI every cycle.
+    if ($null -eq $script:helperCmdCache) { $script:helperCmdCache = @{} }
+    $liveKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $needWmi = $false
+    foreach ($p in $procs) {
+        if ($p.PSObject.Properties['HasExited'] -and $p.HasExited) { continue }
+        $hasId = $p.PSObject.Properties['Id'] -and $null -ne $p.Id
+        $hasStart = $p.PSObject.Properties['StartTime'] -and $null -ne $p.StartTime
+        if ($hasId -and $hasStart) {
+            try {
+                $key = "$($p.Id)|$($p.StartTime.ToUniversalTime().Ticks)"
+                [void]$liveKeys.Add($key)
+                if (-not $script:helperCmdCache.ContainsKey($key)) { $needWmi = $true }
+            } catch { $needWmi = $true }
+        } else {
+            $needWmi = $true
         }
-    } catch {}
+    }
+    foreach ($oldKey in @($script:helperCmdCache.Keys)) {
+        if (-not $liveKeys.Contains($oldKey)) { $script:helperCmdCache.Remove($oldKey) }
+    }
+    $cmdById = @{}
+    if ($needWmi) {
+        try {
+            foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name = 'PrivatePC-v2.exe'" -ErrorAction Stop)) {
+                $cmdById[[int]$row.ProcessId] = [string]$row.CommandLine
+            }
+        } catch {}
+    }
     @($procs | Where-Object {
         if ($_.PSObject.Properties['HasExited'] -and $_.HasExited) { return $false }
         $procId = $null
         if ($_.PSObject.Properties['Id'] -and $null -ne $_.Id) { $procId = [int]$_.Id }
-        if ($null -ne $procId -and $cmdById.ContainsKey($procId)) {
-            $cmd = $cmdById[$procId].Trim()
+        $cacheKey = $null
+        if ($null -ne $procId -and $_.PSObject.Properties['StartTime'] -and $null -ne $_.StartTime) {
+            try { $cacheKey = "$procId|$($_.StartTime.ToUniversalTime().Ticks)" } catch {}
+        }
+        $rawCmd = $null
+        if ($null -ne $cacheKey -and $script:helperCmdCache.ContainsKey($cacheKey)) {
+            $rawCmd = $script:helperCmdCache[$cacheKey]
+        } elseif ($null -ne $procId -and $cmdById.ContainsKey($procId)) {
+            $rawCmd = $cmdById[$procId]
+            if ($null -ne $cacheKey) { $script:helperCmdCache[$cacheKey] = $rawCmd }
+        }
+        if ($null -ne $rawCmd) {
+            $cmd = $rawCmd.Trim()
             $exePrefix = if ($cmd.StartsWith('"' + $hostPath + '"', [StringComparison]::OrdinalIgnoreCase)) {
                 $cmd.Substring($hostPath.Length + 2)
             } elseif ($cmd.StartsWith($hostPath, [StringComparison]::OrdinalIgnoreCase)) {
@@ -239,37 +273,43 @@ function Get-CachedSettings([string]$path) {
     $script:settingsCache[$path] = @{stamp=$stamp; text=$text}
     return $text
 }
+function Get-CachedFileValue([string]$path, [scriptblock]$parse) {
+    if ($null -eq $script:updateMetaCache) { $script:updateMetaCache = @{} }
+    $info = [IO.FileInfo]::new($path)
+    if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $script:updateMetaCache.Remove($path)
+        return $null
+    }
+    $stamp = "$($info.Length):$($info.LastWriteTimeUtc.Ticks)"
+    $hit = $script:updateMetaCache[$path]
+    if ($hit -and $hit.stamp -ceq $stamp) { return $hit.value }
+    $value = & $parse ([IO.File]::ReadAllText($path))
+    $script:updateMetaCache[$path] = @{stamp=$stamp; value=$value}
+    return $value
+}
 function Get-UpdateMeta([string]$runtimeDir, [string]$currentVer) {
     $meta = @{updateAvailable=$false; latestVersion=''; rollbackAvailable=$false; rollbackVersion=''; lastUpdateError=''; interruptedUpdate=$false}
     try {
-        $bm = Join-Path $runtimeDir 'update-backup\previous\backup-meta.json'
-        if ([IO.File]::Exists($bm) -and -not (([IO.File]::GetAttributes($bm) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        $bm = Get-CachedFileValue (Join-Path $runtimeDir 'update-backup\previous\backup-meta.json') { param($raw) $raw | ConvertFrom-Json }
+        if ($null -ne $bm) {
             $meta.rollbackAvailable = $true
-            $meta.rollbackVersion = [string]([IO.File]::ReadAllText($bm) | ConvertFrom-Json).version
+            $meta.rollbackVersion = [string]$bm.version
         }
     } catch {}
     try {
-        $uc = Join-Path $runtimeDir 'update-check.json'
-        if ([IO.File]::Exists($uc) -and -not (([IO.File]::GetAttributes($uc) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            $cached = [IO.File]::ReadAllText($uc) | ConvertFrom-Json
-            if ($cached.currentVersion -eq $currentVer) {
-                $meta.updateAvailable = [bool]$cached.updateAvailable
-                $meta.latestVersion = [string]$cached.latestVersion
-            }
+        $cached = Get-CachedFileValue (Join-Path $runtimeDir 'update-check.json') { param($raw) $raw | ConvertFrom-Json }
+        if ($null -ne $cached -and $cached.currentVersion -eq $currentVer) {
+            $meta.updateAvailable = [bool]$cached.updateAvailable
+            $meta.latestVersion = [string]$cached.latestVersion
         }
     } catch {}
     try {
-        $le = Join-Path $runtimeDir 'update-last-error.txt'
-        if ([IO.File]::Exists($le) -and -not (([IO.File]::GetAttributes($le) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            $meta.lastUpdateError = [IO.File]::ReadAllText($le).Trim()
-        }
+        $le = Get-CachedFileValue (Join-Path $runtimeDir 'update-last-error.txt') { param($raw) $raw.Trim() }
+        if ($null -ne $le) { $meta.lastUpdateError = $le }
     } catch {}
     try {
-        $st = Join-Path $runtimeDir 'update-state.json'
-        if ([IO.File]::Exists($st) -and -not (([IO.File]::GetAttributes($st) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            $stateObj = [IO.File]::ReadAllText($st) | ConvertFrom-Json
-            if ($stateObj.phase -and $stateObj.phase -notin @('complete','rolled_back')) { $meta.interruptedUpdate = $true }
-        }
+        $stateObj = Get-CachedFileValue (Join-Path $runtimeDir 'update-state.json') { param($raw) $raw | ConvertFrom-Json }
+        if ($null -ne $stateObj -and $stateObj.phase -and $stateObj.phase -notin @('complete','rolled_back')) { $meta.interruptedUpdate = $true }
     } catch {}
     return $meta
 }
@@ -327,15 +367,16 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
     $remaining = $helpers.Count -gt 0
     $ready = $failed = $false
     $latestLog = ''
+    $sessionDirs = $null
     try {
         $rtStamp = [IO.DirectoryInfo]::new($runtime).LastWriteTimeUtc.Ticks.ToString()
         $now = [DateTime]::UtcNow
         if (-not $taskRunning -and $script:latestLogCache.stamp -ceq $rtStamp -and ($now - $script:latestLogCache.at).TotalSeconds -lt 15 -and (-not $script:latestLogCache.path -or [IO.File]::Exists($script:latestLogCache.path))) {
             $latestLog = $script:latestLogCache.path
         } else {
-            $newestSession = Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
-                Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            $sessionDirs = @(Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+                Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+            $newestSession = $sessionDirs | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
             if ($newestSession) {
                 $candidateLog = Join-Path $newestSession.FullName 'events.log'
                 if ([IO.File]::Exists($candidateLog)) {
@@ -359,8 +400,10 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         # never skip health checks just because an unrelated/starting host is also present.
         $sessions = @()
         $usedSessions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        $sessionDirs = @(Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
-            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        if ($null -eq $sessionDirs) {
+            $sessionDirs = @(Get-ChildItem -LiteralPath $runtime -Directory -Filter 'session-*' -ErrorAction SilentlyContinue |
+                Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        }
         foreach ($helper in ($helpers | Sort-Object StartTime)) {
             $since = $helper.StartTime.ToUniversalTime()
             $candidate = $sessionDirs | Where-Object {

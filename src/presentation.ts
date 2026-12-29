@@ -140,53 +140,56 @@ export function activityRequest(name: string, a: Record<string, unknown>): strin
   }
 }
 
+const activityResultTools = new Set(["start_process", "send_input", "read_process_output", "start_search", "get_more_search_results", "edit_files", "replace_in_files", "read_files", "read_file_lines", "file_info", "list_directory", "transfer_file", "delete_file", "read_sqlite", "device_status"]);
+
+function activityResultData(name: string, d: any): string {
+  if (!activityResultTools.has(name) || !d || typeof d !== "object") return "";
+  if (name === "start_process" || name === "send_input" || name === "read_process_output") {
+    const exit = typeof d.exit === "number" && Number.isSafeInteger(d.exit) ? d.exit : undefined;
+    const state = d.done === true ? (exit === undefined ? "process ended" : "process exited " + exit) : d.possiblePrompt === true ? "prompt detected; process still running" : "process still running";
+    return state + "; " + quantity(typeof d.output === "string" ? d.output.length : 0, "character") + (d.more === true ? "; more output available" : "");
+  }
+  if (name === "start_search" || name === "get_more_search_results") {
+    const available = amount(d.available) ?? countOf(d.results);
+    return quantity(available, "match") + (d.error ? "; search ended with an error" : d.done === true ? "; search finished" : "; search continuing") + (d.truncated === true ? "; results truncated" : "") + (amount(d.scanned) !== undefined ? "; " + quantity(amount(d.scanned)!, "entry") + " scanned" : "");
+  }
+  if (name === "edit_files") {
+    if (Array.isArray(d.committed)) return quantity(d.committed.length, "file") + " saved" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
+    return "edit preview returned";
+  }
+  if (name === "replace_in_files") {
+    if (d.status === "preview") return quantity(amount(d.totalFiles) ?? 0, "file") + "; " + quantity(amount(d.totalReplacements) ?? 0, "replacement") + " previewed";
+    if (Array.isArray(d.committed)) return quantity(d.committed.length, "file") + " updated" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
+    return "batch replace completed";
+  }
+  if (name === "read_sqlite") {
+    if (d.action === "tables") return quantity(amount(d.count) ?? 0, "table");
+    if (d.action === "query") return quantity(amount(d.rowCount) ?? 0, "row") + (d.truncated === true ? "; truncated" : "");
+    return "schema returned";
+  }
+  if (name === "read_file_lines") {
+    const rows = Array.isArray(d) ? d : [d];
+    const total = rows.reduce((n: number, v: any) => n + (amount(v?.lineCount) ?? 0), 0);
+    return quantity(total, "line") + " returned" + (rows.some((v: any) => v && v.error !== undefined) ? "; some reads failed" : "");
+  }
+  if (name === "read_files" || name === "file_info") {
+    const rows = Array.isArray(d) ? d : [d];
+    return quantity(rows.length, "result") + (rows.some((v: any) => v && v.error !== undefined) ? "; some requests failed" : "");
+  }
+  if (name === "list_directory") return quantity(amount(d.entries) ?? countOf(d.results), "entry") + (d.complete === false || d.truncated === true ? "; more may be available" : "");
+  if (name === "device_status") {
+    const rows = Array.isArray(d.devices) ? d.devices : [d];
+    return rows.filter((v: any) => v?.online === true).length + " of " + rows.length + " online";
+  }
+  if (Array.isArray(d.completed)) return quantity(d.completed.length, "item") + " completed" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
+  return "";
+}
+
 export function activityResult(name: string, text: string): string {
   // Parse only already-returnable JSON. Pick fixed labels and numeric counts,
   // never an arbitrary message or string from a result.
-  if (!["start_process", "send_input", "read_process_output", "start_search", "get_more_search_results", "edit_files", "replace_in_files", "read_files", "read_file_lines", "file_info", "list_directory", "transfer_file", "delete_file", "read_sqlite", "device_status"].includes(name)) return "";
-  try {
-    const d = JSON.parse(text);
-    if (!d || typeof d !== "object") return "";
-    if (name === "start_process" || name === "send_input" || name === "read_process_output") {
-      const exit = typeof d.exit === "number" && Number.isSafeInteger(d.exit) ? d.exit : undefined;
-      const state = d.done === true ? (exit === undefined ? "process ended" : "process exited " + exit) : d.possiblePrompt === true ? "prompt detected; process still running" : "process still running";
-      return state + "; " + quantity(typeof d.output === "string" ? d.output.length : 0, "character") + (d.more === true ? "; more output available" : "");
-    }
-    if (name === "start_search" || name === "get_more_search_results") {
-      const available = amount(d.available) ?? countOf(d.results);
-      return quantity(available, "match") + (d.error ? "; search ended with an error" : d.done === true ? "; search finished" : "; search continuing") + (d.truncated === true ? "; results truncated" : "") + (amount(d.scanned) !== undefined ? "; " + quantity(amount(d.scanned)!, "entry") + " scanned" : "");
-    }
-    if (name === "edit_files") {
-      if (Array.isArray(d.committed)) return quantity(d.committed.length, "file") + " saved" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
-      return "edit preview returned";
-    }
-    if (name === "replace_in_files") {
-      if (d.status === "preview") return quantity(amount(d.totalFiles) ?? 0, "file") + "; " + quantity(amount(d.totalReplacements) ?? 0, "replacement") + " previewed";
-      if (Array.isArray(d.committed)) return quantity(d.committed.length, "file") + " updated" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
-      return "batch replace completed";
-    }
-    if (name === "read_sqlite") {
-      if (d.action === "tables") return quantity(amount(d.count) ?? 0, "table");
-      if (d.action === "query") return quantity(amount(d.rowCount) ?? 0, "row") + (d.truncated === true ? "; truncated" : "");
-      return "schema returned";
-    }
-    if (name === "read_file_lines") {
-      const rows = Array.isArray(d) ? d : [d];
-      const total = rows.reduce((n: number, v: any) => n + (amount(v?.lineCount) ?? 0), 0);
-      return quantity(total, "line") + " returned" + (rows.some((v: any) => v && v.error !== undefined) ? "; some reads failed" : "");
-    }
-    if (name === "read_files" || name === "file_info") {
-      const rows = Array.isArray(d) ? d : [d];
-      return quantity(rows.length, "result") + (rows.some((v: any) => v && v.error !== undefined) ? "; some requests failed" : "");
-    }
-    if (name === "list_directory") return quantity(amount(d.entries) ?? countOf(d.results), "entry") + (d.complete === false || d.truncated === true ? "; more may be available" : "");
-    if (name === "device_status") {
-      const rows = Array.isArray(d.devices) ? d.devices : [d];
-      return rows.filter((v: any) => v?.online === true).length + " of " + rows.length + " online";
-    }
-    if (Array.isArray(d.completed)) return quantity(d.completed.length, "item") + " completed" + (d.status === "partial_or_failed" ? "; incomplete batch" : "");
-  } catch {}
-  return "";
+  if (!activityResultTools.has(name)) return "";
+  try { return activityResultData(name, JSON.parse(text)); } catch { return ""; }
 }
 
 // --- Shared console logging (used by both ChatGPT relay console and Private Tunnel console) ---
@@ -260,31 +263,58 @@ function safeSlice(value: string, maxChars: number): string {
   return value.slice(0, last >= 0xD800 && last <= 0xDBFF ? maxChars - 1 : maxChars);
 }
 
-function truncateBlock(raw: string, maxChars: number, maxLines: number): { lines: string[]; note?: string } {
-  const normalized = sanitizeConsoleText(raw, true).replace(/\n+$/g, "");
+function truncateBlock(raw: string, maxChars: number, maxLines: number, redact = false): { lines: string[]; note?: string } {
+  // For very large strings without a PEM header, redact only a bounded prefix extended to the next
+  // whitespace/newline boundary so we don't scan up to 1 MiB only to show 12-30 lines.
+  let source = raw;
+  let clippedBeforeSanitize = false;
+  let rawTotalLines: number | undefined;
+  const rawTotalChars = raw.length;
+  if (redact && raw.length > maxChars + 8192 && !/-----BEGIN /i.test(raw)) {
+    let cut = maxChars + 4096;
+    while (cut < raw.length && !/[\s]/.test(raw[cut]!)) cut++;
+    source = redactConsoleText(raw.slice(0, cut));
+    clippedBeforeSanitize = true;
+    rawTotalLines = 1;
+    for (let i = 0; i < raw.length; i++) if (raw.charCodeAt(i) === 10) rawTotalLines++;
+  } else if (redact) {
+    source = redactConsoleText(raw);
+  }
+  const normalized = sanitizeConsoleText(source, true).replace(/\n+$/g, "");
   if (!normalized) return { lines: [] };
-  const totalChars = normalized.length;
-  const allLines = normalized.split("\n");
-  const totalLines = allLines.length;
+  const totalChars = clippedBeforeSanitize ? rawTotalChars : normalized.length;
   const out: string[] = [];
   let usedChars = 0;
-  let truncated = false;
-  for (let i = 0; i < totalLines; i++) {
-    if (out.length >= maxLines) { truncated = true; break; }
-    let line = allLines[i]!;
-    const sep = out.length > 0 ? 1 : 0;
-    const remaining = maxChars - usedChars - sep;
-    if (remaining <= 0) { truncated = true; break; }
-    if (line.length > remaining) {
-      line = safeSlice(line, remaining);
+  let truncated = clippedBeforeSanitize;
+  let totalLines = 0;
+  let start = 0;
+  while (start <= normalized.length) {
+    const nl = normalized.indexOf("\n", start);
+    const end = nl < 0 ? normalized.length : nl;
+    totalLines++;
+    if (out.length < maxLines && !truncated) {
+      let line = normalized.slice(start, end);
+      const sep = out.length > 0 ? 1 : 0;
+      const remaining = maxChars - usedChars - sep;
+      if (remaining <= 0) {
+        truncated = true;
+      } else {
+        if (line.length > remaining) {
+          line = safeSlice(line, remaining);
+          truncated = true;
+        }
+        out.push(line);
+        usedChars += sep + line.length;
+      }
+    } else if (out.length >= maxLines) {
       truncated = true;
     }
-    out.push(line);
-    usedChars += sep + line.length;
-    if (truncated) break;
+    if (nl < 0) break;
+    start = nl + 1;
+    if (clippedBeforeSanitize && out.length >= maxLines) break;
   }
   if (!truncated) return { lines: out };
-  const hiddenLines = totalLines - out.length;
+  const hiddenLines = (rawTotalLines ?? totalLines) - out.length;
   const parts: string[] = [];
   if (usedChars < totalChars) parts.push(`${usedChars.toLocaleString("en-US")} of ${totalChars.toLocaleString("en-US")} chars shown`);
   if (hiddenLines > 0) parts.push(`+${hiddenLines.toLocaleString("en-US")} more line${hiddenLines === 1 ? "" : "s"}`);
@@ -522,29 +552,30 @@ type ProcessOutcome = {
   possiblePrompt: boolean;
 };
 
-function parseProcessOutcome(tool: string, text: string | undefined): ProcessOutcome | undefined {
-  if (!text || (tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output")) return undefined;
-  try {
-    const data = JSON.parse(text);
-    if (!data || typeof data !== "object" || typeof data.done !== "boolean") return undefined;
-    const exitCode = typeof data.exit === "number" && Number.isSafeInteger(data.exit) ? data.exit : undefined;
-    const done = data.done;
-    const launchFailed = data.state === "launch_failed";
-    const stopReason = typeof data.stopReason === "string" && data.stopReason ? safeInline(data.stopReason, 40) : undefined;
-    const terminated = done && !launchFailed && (data.state === "terminated" || stopReason !== undefined || exitCode === undefined);
-    return {
-      exitCode,
-      running: !done,
-      terminated,
-      launchFailed,
-      stopReason,
-      sessionId: typeof data.session === "string" ? data.session : undefined,
-      more: data.more === true,
-      possiblePrompt: data.possiblePrompt === true
-    };
-  } catch {
+function parseProcessOutcomeData(tool: string, data: any): ProcessOutcome | undefined {
+  if ((tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output") || !data || typeof data !== "object" || typeof data.done !== "boolean") {
     return undefined;
   }
+  const exitCode = typeof data.exit === "number" && Number.isSafeInteger(data.exit) ? data.exit : undefined;
+  const done = data.done;
+  const launchFailed = data.state === "launch_failed";
+  const stopReason = typeof data.stopReason === "string" && data.stopReason ? safeInline(data.stopReason, 40) : undefined;
+  const terminated = done && !launchFailed && (data.state === "terminated" || stopReason !== undefined || exitCode === undefined);
+  return {
+    exitCode,
+    running: !done,
+    terminated,
+    launchFailed,
+    stopReason,
+    sessionId: typeof data.session === "string" ? data.session : undefined,
+    more: data.more === true,
+    possiblePrompt: data.possiblePrompt === true
+  };
+}
+
+function parseProcessOutcome(tool: string, text: string | undefined): ProcessOutcome | undefined {
+  if (!text || (tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output")) return undefined;
+  try { return parseProcessOutcomeData(tool, JSON.parse(text)); } catch { return undefined; }
 }
 
 type ResultOutcome = "ok" | "running" | "warning" | "error";
@@ -555,7 +586,8 @@ function formatResultDetails(
   args: Record<string, unknown> | undefined,
   hasImage: boolean,
   responseBytes: number,
-  suppressSensitiveOutput: boolean
+  suppressSensitiveOutput: boolean,
+  preParsed?: any
 ): { lines: string[]; note?: string; outcome?: ResultOutcome; exitCode?: number; sessionId?: string; sensitivePrompt?: boolean; running?: boolean; terminated?: boolean; launchFailed?: boolean; stopReason?: string; more?: boolean; possiblePrompt?: boolean } {
   if (hasImage) {
     let meta = "";
@@ -571,10 +603,12 @@ function formatResultDetails(
     } catch {}
     return { lines: [`[image${meta ? " " + meta : ""}: ${formatBytes(responseBytes)}]`], outcome: "ok" };
   }
-  if (!text) return { lines: [], outcome: "ok" };
+  if (!text && preParsed === undefined) return { lines: [], outcome: "ok" };
 
-  let data: any;
-  try { data = JSON.parse(text); } catch { data = undefined; }
+  let data: any = preParsed;
+  if (data === undefined && text) {
+    try { data = JSON.parse(text); } catch { data = undefined; }
+  }
 
   const target = effectiveCall(tool, args);
   if (tool === "device_call") {
@@ -582,14 +616,13 @@ function formatResultDetails(
     if (!isProcessTarget && (suppressSensitiveOutput || hasSensitiveTargetPath(tool, args, data))) {
       return { lines: ["[output hidden: possible sensitive value]"], outcome: "ok" };
     }
-    const innerText = data && typeof data === "object" ? JSON.stringify(data) : undefined;
-    if (innerText && target.tool !== "device_call") {
-      return formatResultDetails(target.tool, innerText, target.args, false, responseBytes, suppressSensitiveOutput);
+    if (data && typeof data === "object" && target.tool !== "device_call") {
+      return formatResultDetails(target.tool, undefined, target.args, false, responseBytes, suppressSensitiveOutput, data);
     }
   }
 
   if (tool === "start_process" || tool === "send_input" || tool === "read_process_output") {
-    const proc = parseProcessOutcome(tool, text);
+    const proc = parseProcessOutcomeData(tool, data);
     if (!proc) return { lines: [] };
     const outcome: ResultOutcome = proc.launchFailed ? "error"
       : proc.running ? "running"
@@ -600,26 +633,15 @@ function formatResultDetails(
     if (suppressSensitiveOutput || sensitivePrompt) {
       return {
         lines: [sensitivePrompt ? "[output hidden: sensitive prompt detected]" : "[output hidden: possible sensitive value]"],
-        outcome, exitCode: proc.exitCode, sessionId: proc.sessionId, sensitivePrompt,
-        running: proc.running, terminated: proc.terminated, launchFailed: proc.launchFailed,
-        stopReason: proc.stopReason, more: proc.more, possiblePrompt: proc.possiblePrompt
+        outcome, sensitivePrompt, ...proc
       };
     }
     if (!rawOut.trim()) {
       const hint = proc.running ? `session ${shortId(proc.sessionId)} still running` : "no output";
-      return {
-        lines: [hint], outcome, exitCode: proc.exitCode, sessionId: proc.sessionId,
-        running: proc.running, terminated: proc.terminated, launchFailed: proc.launchFailed,
-        stopReason: proc.stopReason, more: proc.more, possiblePrompt: proc.possiblePrompt
-      };
+      return { lines: [hint], outcome, ...proc };
     }
-    const clipped = truncateBlock(redactConsoleText(rawOut), 2000, 30);
-    return {
-      lines: clipped.lines, note: clipped.note, outcome, exitCode: proc.exitCode,
-      sessionId: proc.sessionId, running: proc.running, terminated: proc.terminated,
-      launchFailed: proc.launchFailed, stopReason: proc.stopReason, more: proc.more,
-      possiblePrompt: proc.possiblePrompt
-    };
+    const clipped = truncateBlock(rawOut, 2000, 30, true);
+    return { lines: clipped.lines, note: clipped.note, outcome, ...proc };
   }
 
   if (tool === "read_binary") {
@@ -634,7 +656,7 @@ function formatResultDetails(
     const items: any[] = Array.isArray(data.results) ? data.results : Array.isArray(data.entries) ? data.entries : [];
     const total = amount(data.entries) ?? items.length;
     if (typeof data.tree === "string") {
-      const clipped = truncateBlock(redactConsoleText(data.tree), 1200, 20);
+      const clipped = truncateBlock(data.tree, 1200, 20, true);
       return { lines: clipped.lines, note: clipped.note };
     }
     const names = items.slice(0, 12).map((item: any) => {
@@ -649,7 +671,7 @@ function formatResultDetails(
 
   if ((tool === "start_search" || tool === "get_more_search_results") && data && typeof data === "object") {
     const matches: any[] = Array.isArray(data.results) ? data.results : [];
-    const header = activityResult(tool, text) || quantity(matches.length, "match");
+    const header = activityResultData(tool, data) || quantity(matches.length, "match");
     const lines = [header];
     for (const m of matches.slice(0, 8)) {
       if (typeof m === "string") {
@@ -680,15 +702,15 @@ function formatResultDetails(
         if (typeof data.bytes === "number") meta.push(formatBytes(data.bytes));
         if (typeof data.lineCount === "number") meta.push(quantity(data.lineCount, "line"));
         if (data.next !== null && data.next !== undefined) meta.push(`next: ${data.next}`);
-        const clipped = truncateBlock(redactConsoleText(data.content), 900, 14);
+        const clipped = truncateBlock(data.content, 900, 14, true);
         return { lines: meta.length ? [meta.join(", "), ...clipped.lines] : clipped.lines, note: clipped.note, outcome };
       }
       if (typeof data.xml === "string") {
-        const clipped = truncateBlock(redactConsoleText(data.xml), 900, 14);
+        const clipped = truncateBlock(data.xml, 900, 14, true);
         return { lines: clipped.lines, note: clipped.note, outcome };
       }
     }
-    const summary = activityResult(tool, text);
+    const summary = activityResultData(tool, data);
     if (hasErrors && summary) return { lines: [summary], outcome };
   }
 
@@ -701,27 +723,27 @@ function formatResultDetails(
       : Array.isArray(data.previews) ? data.previews.map((p: any) => typeof p?.diff === "string" ? p.diff : "").filter(Boolean).join("\n")
       : "";
     if (diffText) {
-      const clipped = truncateBlock(redactConsoleText(diffText), 1500, 24);
-      const summary = activityResult(tool, text);
+      const clipped = truncateBlock(diffText, 1500, 24, true);
+      const summary = activityResultData(tool, data);
       return { lines: summary ? [summary, ...clipped.lines] : clipped.lines, note: clipped.note, outcome };
     }
-    if (outcome === "warning") return { lines: [activityResult(tool, text) || "incomplete batch"], outcome };
+    if (outcome === "warning") return { lines: [activityResultData(tool, data) || "incomplete batch"], outcome };
   }
 
   if (tool === "file_info" && Array.isArray(data)) {
     const hasErrors = data.some((row: any) => row && row.error !== undefined);
-    const summary = activityResult(tool, text);
+    const summary = activityResultData(tool, data);
     if (summary) return { lines: [summary], outcome: hasErrors ? "warning" : "ok" };
   }
 
   if ((tool === "replace_in_files" || tool === "transfer_file" || tool === "delete_file") && data && typeof data === "object") {
     const outcome: ResultOutcome = data.status === "partial_or_failed" ? "warning" : "ok";
-    const summary = activityResult(tool, text);
+    const summary = activityResultData(tool, data);
     if (summary) return { lines: [summary], outcome };
   }
 
   if (tool === "read_sqlite" && data && typeof data === "object") {
-    const summary = activityResult(tool, text);
+    const summary = activityResultData(tool, data);
     if (Array.isArray(data.tables)) {
       const names = data.tables.slice(0, 12).map((t: any) => safeInline(String(t?.name ?? t), 80)).join(", ");
       return { lines: [summary, names + (data.tables.length > 12 ? ` (+${data.tables.length - 12} more)` : "")].filter(Boolean) };
@@ -758,7 +780,7 @@ function formatResultDetails(
     if (typeof data.url === "string") parts.push(sanitizeConsoleText(sanitizeConsoleUrl(data.url), false).slice(0, 160));
     const lines = parts.length ? [parts.join(" | ")] : [];
     if (typeof data.text === "string" && data.text.trim()) {
-      const clipped = truncateBlock(redactConsoleText(data.text), 800, 12);
+      const clipped = truncateBlock(data.text, 800, 12, true);
       return { lines: [...lines, ...clipped.lines], note: clipped.note };
     }
     return { lines: lines.length ? lines : [formatBytes(responseBytes)] };
@@ -785,7 +807,7 @@ function formatResultDetails(
     return { lines: parts.length ? [parts.join(", ")] : [formatBytes(responseBytes)] };
   }
 
-  const summary = activityResult(tool, text);
+  const summary = activityResultData(tool, data);
   if (summary) return { lines: [summary] };
 
   if (data && typeof data === "object") {
@@ -874,7 +896,6 @@ type CallTrack = {
   label: string;
   sensitiveCommand?: boolean;
   pendingApproval?: { phase: "request" | "output"; source: "chatgpt" | "peer" };
-  startedPrinted?: boolean;
 };
 
 const failureDescriptions: Record<string, string> = {
@@ -1036,7 +1057,6 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
 
       if (event.type === "started") {
         const t = track(event.callId, event.tool, event.args);
-        t.startedPrinted = true;
         const target = effectiveCall(event.tool, event.args);
         if (hasSensitiveCommandOrInput(event.tool, event.args)) {
           t.sensitiveCommand = true;

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { localHeader, type startBridge } from "./bridge.ts";
+import { knownRpcMethods, localHeader, type startBridge } from "./bridge.ts";
 import { sha256Hex, tunnelExePath } from "./runtime-config.ts";
 import { runWithAbortableTimeout } from "./vendor/desktop-commander/timeout.ts";
 
@@ -61,10 +61,6 @@ export function doctor(config: Options, stop?: AbortSignal) {
 
 // Emit only fixed event names, HTTP status codes, and allowlisted diagnostic tokens from tunnel-client JSON logs.
 // Never log raw messages, URLs, headers, tunnel IDs, keys, request IDs, or response bodies.
-const allowedRpcMethods = new Set([
-  "server/discover", "initialize", "tools/list", "tools/call",
-  "resources/list", "resources/read", "ping", "notifications/initialized"
-]);
 const allowedFailureSources = new Set([
   "target_http", "target_transport", "tunnel_client", "control_plane"
 ]);
@@ -139,7 +135,7 @@ export function createTunnelLogParser(emit: (event: string) => void) {
     const rawErrorKind = typeof obj.transport_error_kind === "string" ? obj.transport_error_kind.toLowerCase() : "";
     const errorKind = allowedErrorKinds.has(rawErrorKind) ? rawErrorKind : undefined;
     const rawMethod = typeof obj.rpc_method === "string" ? obj.rpc_method : "";
-    const rpcMethod = rawMethod ? (allowedRpcMethods.has(rawMethod) ? rawMethod : "other") : undefined;
+    const rpcMethod = rawMethod ? (knownRpcMethods.has(rawMethod) ? rawMethod : "other") : undefined;
 
     const isLocalBridge = failureSource === "target_http" || failureSource === "target_transport" ||
       /\bdispatcher received MCP (?:upstream|session termination upstream) error\b/i.test(msg);

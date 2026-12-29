@@ -1245,34 +1245,38 @@ export class BrowserSessions{
           return await capture(type,quality,12000,"disabled");
         }
       };
+      const reply=(image:string,mime?:"image/png",scaled?:{previewWidth:number;previewHeight:number})=>
+        new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(scaled?{previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight}:{}),...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},image,mime);
       try{
         if(wantPng||wantAuto){
           const png=await captureWithRetry("png",100);
           assertUnchanged();
-          if(png.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},png.toString("base64"),"image/png");
+          if(png.length<=85000)return reply(png.toString("base64"),"image/png");
           if(wantPng){
             const scaled=await this.downscale(png,signal,maxDim,"png");
             assertUnchanged();
-            return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},scaled.image,"image/png");
+            return reply(scaled.image,"image/png",scaled);
           }
         }
         const primary=await captureWithRetry("jpeg",75);
         assertUnchanged();
-        if(primary.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},primary.toString("base64"));
+        if(primary.length<=85000)return reply(primary.toString("base64"));
+        let scaled:{image:string;previewWidth:number;previewHeight:number}|undefined;
+        let downscaleError:unknown;
         try{
-          const scaled=await this.downscale(primary,signal,maxDim);
-          assertUnchanged();
-          return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,previewWidth:scaled.previewWidth,previewHeight:scaled.previewHeight,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},scaled.image);
-        }catch(downscaleError){
-          if(signal.aborted||!(downscaleError instanceof Refusal))throw downscaleError;
-          if(/^(?:Page changed|Page is outside|Browser session closed)/.test(downscaleError.message))throw downscaleError;
-          for(const quality of [45,20]){
-            const fallback=await captureWithRetry("jpeg",quality);
-            assertUnchanged();
-            if(fallback.length<=85000)return new ImageResult({browser:id,url:this.shownUrl(e.page.url()),...size,...(fullPage?{fullPage:true}:{}),...(recovered?{recovered:true}:{})},fallback.toString("base64"));
-          }
-          throw downscaleError;
+          scaled=await this.downscale(primary,signal,maxDim);
+        }catch(err){
+          if(signal.aborted||!(err instanceof Refusal))throw err;
+          downscaleError=err;
         }
+        assertUnchanged();
+        if(scaled)return reply(scaled.image,undefined,scaled);
+        for(const quality of [45,20]){
+          const fallback=await captureWithRetry("jpeg",quality);
+          assertUnchanged();
+          if(fallback.length<=85000)return reply(fallback.toString("base64"));
+        }
+        throw downscaleError;
       }catch(err){
         signal.throwIfAborted();
         if(err instanceof Refusal||err instanceof BrowserFailure)throw err;

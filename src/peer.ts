@@ -184,6 +184,64 @@ export function isUnknownHostKeyError(stderr: string): boolean {
     lower.includes("authenticity of host");
 }
 
+function parsePeerErrorCode(raw: string): string {
+  if (!raw.trim().startsWith("{")) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.code === "string" ? parsed.code : "";
+  } catch {
+    return "";
+  }
+}
+
+function peerErrorMessage(code: string, name: string, transport: "ssh" | "direct" | "ssh-prefix"): string | undefined {
+  if (code === "peer_not_running") {
+    return transport === "ssh-prefix"
+      ? "Connected over SSH to " + name + ", but the Private Desktop peer isn't running there. Open Devices -> Start sharing (or run Start-Private-PC-Peer.cmd) on " + name + "."
+      : "The peer launcher isn't running on " + name + ". Open Devices -> Start sharing (or run Start-Private-PC-Peer.cmd) on that PC.";
+  }
+  if (code === "peer_auth_failed") {
+    if (transport === "direct") return "This PC is no longer paired with " + name + ". Pair it again on the Devices tab.";
+    return transport === "ssh-prefix"
+      ? "Connected over SSH to " + name + ", but the local peer rejected authentication. Restart the peer launcher on " + name + "."
+      : "Connected to " + name + ", but the peer rejected local authentication. Restart the peer launcher.";
+  }
+  if (code === "peer_timeout") {
+    return transport === "ssh-prefix"
+      ? "Connected over SSH to " + name + ", but the peer timed out responding."
+      : name + " timed out responding. Check the target before retrying.";
+  }
+  if (code === "response_too_large") return "Device response exceeded the size limit.";
+  return undefined;
+}
+
+function wrapHostTrustError(err: unknown, displayHost: string, port: number | undefined): Error | undefined {
+  if (!(err instanceof PipeError) || !isUnknownHostKeyError(err.stderr)) return undefined;
+  const e = new Error(classifySshError(displayHost, port, err, false)) as Error & { needsHostTrust?: boolean };
+  e.needsHostTrust = true;
+  return e;
+}
+
+async function runSshProxy(
+  hostSpec: string,
+  nodePath: string,
+  install: string,
+  payload: object,
+  signal: AbortSignal,
+  timeoutMs: number,
+  trustNewHostKey: boolean
+): Promise<{ output?: string; error?: unknown; port: number | undefined; timedOut: boolean }> {
+  const remoteCmd = '"' + nodePath + '" "' + install + '/src/peer-proxy.ts"';
+  const ssh = buildSshArgs(hostSpec, remoteCmd, trustNewHostKey);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  try {
+    const output = await runPipe(resolveOpenSsh(env), ssh.args, JSON.stringify(payload), AbortSignal.any([signal, timeout]));
+    return { output, port: ssh.port, timedOut: false };
+  } catch (error) {
+    return { error, port: ssh.port, timedOut: timeout.aborted };
+  }
+}
+
 export function classifySshError(
   host: string,
   port: number | undefined,
@@ -203,22 +261,8 @@ export function classifySshError(
   const stderr = redact(err.stderr ?? "").trim();
   const lower = stderr.toLowerCase();
 
-  if (err.message.trim().startsWith("{")) {
-    try {
-      const parsed = JSON.parse(err.message);
-      const code = typeof parsed?.code === "string" ? parsed.code : "";
-      if (code === "peer_not_running") {
-        return "Connected over SSH to " + host + ", but the Private Desktop peer isn't running there. Open Devices -> Start sharing (or run Start-Private-PC-Peer.cmd) on " + host + ".";
-      }
-      if (code === "peer_auth_failed") {
-        return "Connected over SSH to " + host + ", but the local peer rejected authentication. Restart the peer launcher on " + host + ".";
-      }
-      if (code === "peer_timeout") {
-        return "Connected over SSH to " + host + ", but the peer timed out responding.";
-      }
-      if (code === "response_too_large") return "Device response exceeded the size limit.";
-    } catch {}
-  }
+  const codeMsg = peerErrorMessage(parsePeerErrorCode(err.message), host, "ssh-prefix");
+  if (codeMsg) return codeMsg;
 
   if (lower.includes("remote host identification has changed") || lower.includes("offending")) {
     return "SSH host key for " + host + " has changed! Verify the PC's identity before updating known_hosts.";
@@ -295,11 +339,8 @@ export async function detectRemoteInstall(
     65_536
   ).catch((err: unknown) => {
     signal.throwIfAborted();
-    if (err instanceof PipeError && isUnknownHostKeyError(err.stderr)) {
-      const e = new Error(classifySshError(parsed.displayHost, ssh.port, err, false)) as Error & { needsHostTrust?: boolean };
-      e.needsHostTrust = true;
-      throw e;
-    }
+    const trustErr = wrapHostTrustError(err, parsed.displayHost, ssh.port);
+    if (trustErr) throw trustErr;
     reject(classifySshError(parsed.displayHost, ssh.port, err, timeout.aborted));
   });
 
@@ -357,17 +398,12 @@ export async function probeSshPeer(
     version = detected.version;
   }
 
-  const remoteCmd = '"' + nodePath + '" "' + install + '/src/peer-proxy.ts"';
-  const ssh = buildSshArgs(hostSpec, remoteCmd, trustNewHostKey);
-  const timeout = AbortSignal.timeout(12_000);
-  try {
-    const answer = await runPipe(
-      resolveOpenSsh(env),
-      ssh.args,
-      JSON.stringify({ status: true }),
-      AbortSignal.any([signal, timeout])
-    );
-    const result = JSON.parse(answer);
+  const call = await runSshProxy(hostSpec, nodePath, install, { status: true }, signal, 12_000, trustNewHostKey);
+  if (call.output !== undefined) {
+    let result: any;
+    try { result = JSON.parse(call.output); } catch {
+      return { host: parsed.displayHost, install, hostname: remoteHostName, version, elapsedMs: Math.round(performance.now() - started), peerRunning: false, warning: "Invalid status response from peer." };
+    }
     if (!Array.isArray(result.tools)) {
       return { host: parsed.displayHost, install, hostname: remoteHostName, version, elapsedMs: Math.round(performance.now() - started), peerRunning: false, warning: "Invalid status response from peer." };
     }
@@ -379,33 +415,24 @@ export async function probeSshPeer(
       elapsedMs: Math.round(performance.now() - started),
       peerRunning: true
     };
-  } catch (err: unknown) {
-    signal.throwIfAborted();
-    if (err instanceof PipeError && isUnknownHostKeyError(err.stderr)) {
-      const e = new Error(classifySshError(parsed.displayHost, ssh.port, err, false)) as Error & { needsHostTrust?: boolean };
-      e.needsHostTrust = true;
-      throw e;
-    }
-    const reason = classifySshError(parsed.displayHost, ssh.port, err, timeout.aborted);
-    if (err instanceof PipeError && err.message.trim().startsWith("{")) {
-      try {
-        const parsedErr = JSON.parse(err.message);
-        if (parsedErr?.code === "peer_not_running") {
-          return {
-            host: parsed.displayHost,
-            install,
-            hostname: remoteHostName,
-            version,
-            elapsedMs: Math.round(performance.now() - started),
-            peerRunning: false,
-            warning: reason
-          };
-        }
-      } catch {}
-    }
-    // If an explicit install path wasn't found, surface that clearly instead of swallowing it.
-    throw new Error(reason);
   }
+  signal.throwIfAborted();
+  const trustErr = wrapHostTrustError(call.error, parsed.displayHost, call.port);
+  if (trustErr) throw trustErr;
+  const reason = classifySshError(parsed.displayHost, call.port, call.error, call.timedOut);
+  if (call.error instanceof PipeError && parsePeerErrorCode(call.error.message) === "peer_not_running") {
+    return {
+      host: parsed.displayHost,
+      install,
+      hostname: remoteHostName,
+      version,
+      elapsedMs: Math.round(performance.now() - started),
+      peerRunning: false,
+      warning: reason
+    };
+  }
+  // If an explicit install path wasn't found, surface that clearly instead of swallowing it.
+  throw new Error(reason);
 }
 
 async function exchangeSsh(peer: SshPeer, request: object, signal: AbortSignal, status: boolean): Promise<string> {
@@ -420,19 +447,12 @@ async function exchangeSsh(peer: SshPeer, request: object, signal: AbortSignal, 
     nodePath = detected.node;
   }
 
-  const runExchange = async (resolvedNode: string, resolvedInstall: string) => {
-    const timeout = AbortSignal.timeout(status ? 12_000 : 95_000);
-    const remote = '"' + resolvedNode + '" "' + resolvedInstall + '/src/peer-proxy.ts"';
-    const ssh = buildSshArgs(peer.host, remote, false);
-    return runPipe(resolveOpenSsh(env), ssh.args, JSON.stringify(request), AbortSignal.any([signal, timeout])).catch((err: unknown) => {
-      signal.throwIfAborted();
-      if (!peer.install) remoteInstallCache.delete(cacheKey);
-      const reason = classifySshError(parsed.displayHost, ssh.port, err, timeout.aborted);
-      reject(status ? reason : reason + " The operation may have run. Check the target before retrying.");
-    });
-  };
-
-  return runExchange(nodePath, install);
+  const call = await runSshProxy(peer.host, nodePath, install, request, signal, status ? 12_000 : 95_000, false);
+  if (call.output !== undefined) return call.output;
+  signal.throwIfAborted();
+  if (!peer.install) remoteInstallCache.delete(cacheKey);
+  const reason = classifySshError(parsed.displayHost, call.port, call.error, call.timedOut);
+  reject(status ? reason : reason + " The operation may have run. Check the target before retrying.");
 }
 
 async function exchange(device: string, request: object, signal: AbortSignal, approved: Peer) {
@@ -464,20 +484,8 @@ async function exchange(device: string, request: object, signal: AbortSignal, ap
   try { result = JSON.parse(answer); } catch { reject("Invalid peer response."); }
   if (result.error) {
     const code = typeof result.code === "string" ? result.code : "";
-    if (code === "peer_not_running") {
-      reject("The peer launcher isn't running on " + peer.name + ". Open Devices -> Start sharing (or run Start-Private-PC-Peer.cmd) on that PC.");
-    }
-    if (code === "peer_auth_failed") {
-      reject(isDirectPeer(peer)
-        ? "This PC is no longer paired with " + peer.name + ". Pair it again on the Devices tab."
-        : "Connected to " + peer.name + ", but the peer rejected local authentication. Restart the peer launcher.");
-    }
-    if (code === "peer_timeout") {
-      reject(peer.name + " timed out responding. Check the target before retrying.");
-    }
-    if (code === "response_too_large") {
-      reject("Device response exceeded the size limit.");
-    }
+    const codeMsg = peerErrorMessage(code, peer.name, isDirectPeer(peer) ? "direct" : "ssh");
+    if (codeMsg) reject(codeMsg);
     reject("Peer declined or failed the call. Check target state before retrying.");
   }
   if (result.result?.isError) {
