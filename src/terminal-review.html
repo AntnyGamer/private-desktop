@@ -479,10 +479,9 @@
     if(!ready)return;
     if(verifyingProof===item.proof||review?.proof===item.proof)return;
     if(!document.documentElement.getClientRects().length){
+      if(Date.now()>=item.expiresAt){end("Expired","","expired");return;}
       clearTimeout(layoutRetry);
-      layoutRetry=setTimeout(()=>{
-        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy)verifyAndReveal(pendingCandidate);
-      },300);
+      layoutRetry=setTimeout(()=>retryPending(()=>true),300);
       return;
     }
     clearTimeout(layoutRetry);
@@ -640,22 +639,19 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
+  function retryPending(check){
+    if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&check())verifyAndReveal(pendingCandidate);
+  }
   rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);
       send({method:"ui/notifications/initialized",params:{}});
       new ResizeObserver(()=>{
-        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&document.documentElement.getClientRects().length){
-          verifyAndReveal(pendingCandidate);
-        }
+        retryPending(()=>document.documentElement.getClientRects().length);
         notifySize();
       }).observe(document.getElementById("root"));
-      document.addEventListener("visibilitychange",()=>{
-        if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&document.visibilityState!=="hidden"){
-          verifyAndReveal(pendingCandidate);
-        }
-      });
+      document.addEventListener("visibilitychange",()=>retryPending(()=>document.visibilityState!=="hidden"));
       notifySize();
       if(pendingCandidate&&!finished&&!busy){verifyAndReveal(pendingCandidate);}
       else if(!review&&!verifyingProof&&!finished){
