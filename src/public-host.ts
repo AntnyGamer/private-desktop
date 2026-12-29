@@ -32,10 +32,10 @@ const record = credential.extend({
 type Link = z.infer<typeof record>;
 const store = join(base, ".runtime", "chatgpt.dpapi");
 const modeFile = join(base, ".runtime", "public-mode.txt");
-let publicMode: "review" | "routine" = "review";
+let publicMode: "review" | "routine" | "unrestricted" = "review";
 try {
   const saved = (await readFile(modeFile, "utf8")).trim();
-  if (saved === "routine" || saved === "review") publicMode = saved;
+  if (saved === "routine" || saved === "review" || saved === "unrestricted") publicMode = saved;
 } catch {}
 let links: Link[] = [];
 try {
@@ -70,7 +70,7 @@ function getDesktop(link: Link) {
       if (consoleMode) logLine(`${link.email} disconnected via shutdown tool.`);
       else status();
     };
-    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, false);
+    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, publicMode === "unrestricted");
     desktops.set(link.id, instance);
   }
   return instance;
@@ -209,8 +209,8 @@ function signIn() {
 }
 
 async function action(line: string) {
-  if (line === "mode:review" || line === "mode:routine") {
-    const next = line === "mode:routine" ? "routine" : "review";
+  if (line === "mode:review" || line === "mode:routine" || line === "mode:unrestricted") {
+    const next = line === "mode:unrestricted" ? "unrestricted" : line === "mode:routine" ? "routine" : "review";
     if (next === publicMode) return;
     await atomicWriteText(modeFile, next);
     publicMode = next;
