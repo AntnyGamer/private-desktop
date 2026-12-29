@@ -1,11 +1,11 @@
-import { openSync, writeSync, closeSync, mkdtempSync, lstatSync, readFileSync, watchFile, unwatchFile } from "node:fs";
+import { openSync, writeSync, closeSync, mkdtempSync, readFileSync, watchFile, unwatchFile } from "node:fs";
 import { readdir, lstat, realpath, rm, unlink } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { supervise } from "./supervisor.ts";
-import {consoleMessage} from "./presentation.ts";
+import { createConsoleLogger, readLogLevelPreference, shouldUseColor } from "./presentation.ts";
 import { once } from "node:events";
 import { startBridge } from "./bridge.ts";
 import { checkExecutable, clientOptions, doctor, probeReady, runClient, testId } from "./tunnel.ts";
@@ -21,6 +21,35 @@ const UNUSED_RUNTIME_GRACE_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSION_TOTAL_BYTES = 50 * 1024 * 1024;
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const HOUSEKEEPING_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const AUDIT_STAGE_RE = /^tool\.[a-z0-9_]+\.([a-z_.]+) \|/;
+const AUDIT_LABELS: Record<string, string> = {
+  "bridge.started": "Local bridge listening (loopback only).",
+  "resources/read": "Client requested a component resource.",
+  "access.denied": "Unauthenticated request rejected (expected during startup doctor).",
+  "doctor.passed": "Tunnel preflight checks passed.",
+  "tunnel.waiting": "Waiting for the secure tunnel to connect or reconnect.",
+  "tunnel.ready": "Tunnel client reports ready.",
+  "initialize": "MCP client initialized.",
+  "tools/list": "MCP client requested the tool list.",
+  "bridge.stopped": "Local bridge stopped.",
+  "tunnel.exited": "Tunnel client exited unexpectedly.",
+  "request.failed": "HTTP/MCP request failed before a tool response.",
+  "mode.routine": "ROUTINE mode: non-dangerous authorized tools run automatically; dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT.",
+  "mode.review": "REVIEW mode: actions require approval in ChatGPT (system metadata and safe teardown controls run without prompts).",
+  "mode.trusted": "One-session TRUST mode; sensitive operations still require review.",
+  "mode.unrestricted": "UNRESTRICTED mode: local approvals, path, shell, MCP output redaction, and browser/URL restrictions are turned off.",
+  "mode.probe": "Connection test only."
+};
+const AUDIT_STAGE_LABELS: Record<string, string> = {
+  "requested": "Request received from MCP.",
+  "approval.waiting": "Queued for ChatGPT review. No decision yet.",
+  "approval.granted": "Approval received from ChatGPT.",
+  "approval.not_required": "Allowed by the current approval policy.",
+  "execution.started": "Running the requested operation.",
+  "execution.completed": "Local operation finished.",
+  "returned": "Response prepared for ChatGPT.",
+  "failed": "Request ended unsuccessfully. Check stage, reason, and whether the operation may have run."
+};
 
 async function readCredentials() {
   // The Windows launcher supplies the non-secret ID and masked key through a pipe.
@@ -241,20 +270,19 @@ async function main() {
   }
   // A display-only preference lives outside policy settings so older versions
   // can still read settings.json after a rollback. Reload only this preference.
-  const activityPreference=join(runtime,"activity-display.txt");
-  function readDetailedActivity(){
-    try {
-      const info=lstatSync(activityPreference);
-      if(info.isFile()&&!info.isSymbolicLink()&&info.size<=8)return readFileSync(activityPreference,"utf8")!=="compact";
-    } catch {}
-    return true;
-  }
-  let detailedActivity=pc&&readDetailedActivity();
-  const refreshActivity=()=>{
-    const next=readDetailedActivity();
-    if(next===detailedActivity)return;
-    detailedActivity=next;
-    console.log(new Date().toISOString().slice(11,19)+" UTC  Activity display: "+(next?"detailed":"compact"));
+  const activityPreference = join(runtime, "activity-display.txt");
+  let activityLevel = pc ? readLogLevelPreference(activityPreference, "detailed") : "standard";
+  const consoleLogger = createConsoleLogger({
+    level: activityLevel,
+    write: line => console.log(line),
+    color: shouldUseColor(process.stdout)
+  });
+  const refreshActivity = () => {
+    const next = readLogLevelPreference(activityPreference, "detailed");
+    if (next === activityLevel) return;
+    activityLevel = next;
+    consoleLogger.setLevel(next);
+    consoleLogger.status("Activity display: " + (next === "detailed" ? "detailed" : "compact"));
   };
   const auditFile = join(session, "events.log");
   const fd = openSync(auditFile, "wx", 0o600);
@@ -265,36 +293,8 @@ async function main() {
     // Metadata only: fixed labels, generated counters/IDs and safe operation summaries. No raw arguments or outputs.
     // Keep recording after the earlier 4096-event ceiling, within a bounded session log.
     count++;
-    const labels:Record<string,string>={
-      "bridge.started":"Local bridge listening (loopback only).",
-      "resources/read":"Client requested a component resource.",
-      "access.denied":"Unauthenticated request rejected (expected during startup doctor).",
-      "doctor.passed":"Tunnel preflight checks passed.",
-      "tunnel.waiting":"Waiting for the secure tunnel to connect or reconnect.",
-      "tunnel.ready":"Tunnel client reports ready.",
-      "initialize":"MCP client initialized.",
-      "tools/list":"MCP client requested the tool list.",
-      "bridge.stopped":"Local bridge stopped.",
-      "tunnel.exited":"Tunnel client exited unexpectedly.",
-      "request.failed":"HTTP/MCP request failed before a tool response.",
-      "mode.routine":"ROUTINE mode: non-dangerous authorized tools run automatically; dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT.",
-      "mode.review":"REVIEW mode: actions require approval in ChatGPT (system metadata and safe teardown controls run without prompts).",
-      "mode.trusted":"One-session TRUST mode; sensitive operations still require review.",
-      "mode.unrestricted":"One-session UNRESTRICTED mode: all approval, path, shell, redaction, and browser/URL restrictions are disabled.",
-      "mode.probe":"Connection test only."
-    };
-    const stageLabels:Record<string,string>={
-      "requested":"Request received from MCP.",
-      "approval.waiting":"Queued for ChatGPT review. No decision yet.",
-      "approval.granted":"Approval received from ChatGPT.",
-      "approval.not_required":"Allowed by the current approval policy.",
-      "execution.started":"Running the requested operation.",
-      "execution.completed":"Local operation finished.",
-      "returned":"Response prepared for ChatGPT.",
-      "failed":"Request ended unsuccessfully. Check stage, reason, and whether the operation may have run."
-    };
-    const stage=/^tool\.[a-z0-9_]+\.([a-z_.]+) \|/.exec(event)?.[1];
-    const description=labels[event]??(stage?stageLabels[stage]:undefined);
+    const stage = AUDIT_STAGE_RE.exec(event)?.[1];
+    const description = AUDIT_LABELS[event] ?? (stage ? AUDIT_STAGE_LABELS[stage] : undefined);
     const line = new Date().toISOString()+" "+event+(description?" | "+description:"");
     // A full or unavailable diagnostic disk must not turn an already committed action into a failed tool call.
     if (!logFailed && count <= 50000 && logBytes < MAX_LOG_BYTES) {
@@ -309,18 +309,15 @@ async function main() {
       }
     }
     if (count === 50000) console.warn("Diagnostic file reached its event limit. Console summaries will continue.");
-    const message=consoleMessage(event,description,detailedActivity);
-    if(message) console.log(line.slice(11,19)+" UTC  "+message);
+    consoleLogger.audit(event, undefined, description);
   }
   console.log("Session log", auditFile);
   const mode = !pc ? "probe" : process.env.PRIVATE_PC_GRANT === "unrestricted" ? "unrestricted" : process.env.PRIVATE_PC_UNATTENDED !== "1" && process.env.PRIVATE_PC_GRANT === "trusted" ? "trusted" : process.env.PRIVATE_PC_GRANT === "routine" ? "routine" : "review";
   const controller = new AbortController();
-  const bridge = await startBridge(audit,mode,()=>controller.abort(),preview=>{
-    if(detailedActivity)console.log(new Date().toISOString().slice(11,19)+" UTC  Command: "+preview);
-  });
+  const bridge = await startBridge(audit, mode, () => controller.abort(), pc ? event => consoleLogger.activity(event) : undefined);
   audit("mode." + mode);
   if(pc){
-    console.log("Activity display: "+(detailedActivity?"detailed":"compact")+" | Private Tunnel > Console activity");
+    console.log("Activity display: " + (activityLevel === "detailed" ? "detailed" : "compact") + " | Private Tunnel > Console activity");
     watchFile(activityPreference,{persistent:false,interval:1500},refreshActivity);
   }
   const initialHousekeeping = !local ? setTimeout(() => { void pruneOldSessions().catch(() => {}); }, 2000) : undefined;

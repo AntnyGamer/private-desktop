@@ -16,7 +16,8 @@ import { peers, peerRequest, PeerReview } from "./peer.ts";
 import { allowedPeerTool } from "./peer-rpc.ts";
 import { editLegacyXls } from "./legacy-xls.ts";
 import {BrowserSessions,BrowserFailure,browserWaitStates,isolatedMinutes,attachedMinutes} from "./browser.ts";
-import {serverIcon,toolPresentation,activityRequest,activityResult,localCommandPreview} from "./presentation.ts";
+import {serverIcon,toolPresentation,activityRequest,activityResult,type ToolActivityEvent} from "./presentation.ts";
+import {redactText} from "./redact.ts";
 
 const duration=(m:typeof isolatedMinutes)=>m.idle+" min idle, "+m.max+" min maximum";
 const directoryPageLimit=1000, binaryPageBytes=72000, binaryWriteChars=262144;
@@ -112,9 +113,11 @@ export function needsOutputReview(a:{
   if(a.name==="read_process_output"&&a.routine)return !a.terminalStatusOnly;
   return a.reviewOutput||a.sharedSession||a.combined;
 }
-export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, routine=false, browsers?:BrowserSessions, unrestricted=false, displayCommand?:(preview:string)=>void) {
+export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, routine=false, browsers?:BrowserSessions, unrestricted=false, onActivity?:(event:ToolActivityEvent)=>void) {
   const browserSessions=browsers??new BrowserSessions(undefined,undefined,undefined,unrestricted);
   const fullAccess=unrestricted;
+  const modeName=fullAccess?"unrestricted":trusted?"trusted":routine?"routine":"review";
+  const emitActivity=(event:ToolActivityEvent)=>{if(!onActivity)return;try{onActivity(event);}catch{/* Console logging must not alter authorization or operation results. */}};
   const reviews=new Reviews();
   // Keep sensitive deliveries in memory briefly so a lost response is recoverable.
   const deliveries=new Map<string,{text:string;image?:ImageResult;expires:number}>();
@@ -255,7 +258,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
           let expectedInput:string|undefined,expectedRequest:string|undefined;
           let peerReview:PeerReview|undefined;
           let output:{text:string;image?:ImageResult}|undefined;
-          const deliver=(text:string,image?:ImageResult)=>{
+          const deliver=(text:string,image?:ImageResult,fromOutputReview=false)=>{
             entry.status="returned";entry.stage="complete";entry.elapsedMs=elapsed();
             totals.returned++;totals.elapsedMs+=entry.elapsedMs;
             const textBytes=Buffer.byteLength(text);
@@ -263,6 +266,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
             totals.responseBytes+=responseBytes;
             const summary=activityResult(name,text)||activityRequest(name,args);
             event("returned","response_bytes="+responseBytes+(image?" | image=true":"")+(summary?" | activity="+summary:""));
+            emitActivity({type:"completed",callId:entry.id,tool:name,mode:modeName,elapsedMs:entry.elapsedMs,responseBytes,hasImage:Boolean(image),summary:summary||undefined,args,text,fromOutputReview});
             if(!image && !name.startsWith("browser_") && !["read_binary","get_tool_result","list_remote_tool_calls","get_config","read_url"].includes(name))remember(entry.id,text,textBytes);
             if(entry.reviewed&&!results.has(entry.id)){
               pruneResults();
@@ -278,6 +282,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
             totals.reviews++;
             const summary=activityRequest(name,args);
             event("approval.waiting","phase="+phase+(summary?" | activity="+summary:""));
+            emitActivity({type:"approval_waiting",callId:entry.id,tool:name,mode:modeName,phase,summary:summary||undefined,args,...(phase==="output"?{elapsedMs:elapsed(),responseBytes:Buffer.byteLength(output?.text??"")+(output?.image?.data.length??0)}:{})});
             return queued;
           };
           const run=async(clientSignal:AbortSignal,decision?:Decision)=>{
@@ -298,7 +303,8 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 // The original operation has already run. Release exactly its held result.
                 totals.chatApproved++;
                 event("approval.granted","phase=output | source=chatgpt");
-                return deliver(output.text,output.image);
+                emitActivity({type:"approval_decided",callId:entry.id,tool:name,mode:modeName,phase:"output",decision:"allow",source:"chatgpt",args});
+                return deliver(output.text,output.image,true);
               }
               if(reviewLookup){
                 // The original result tool is also a review surface. A connector may
@@ -371,6 +377,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               }else if(peerReview){
                 totals.chatApproved++;
                 event("approval.granted","phase="+peerReview.phase+" | source=peer");
+                emitActivity({type:"approval_decided",callId:entry.id,tool:name,mode:modeName,phase:peerReview.phase,decision:"allow",source:"peer",args});
               }else if(verifiedDelete){
                 event("approval.not_required","phase=request | scope=verified_file_delete");
               }else if(autoPreview){
@@ -427,6 +434,7 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
                 if(expectedRequest!==JSON.stringify(preview))reject("Request changed during review. Inspect the current target.");
                 totals.chatApproved++;
                 event("approval.granted","phase=request | source=chatgpt");
+                emitActivity({type:"approval_decided",callId:entry.id,tool:name,mode:modeName,phase:"request",decision:"allow",source:"chatgpt",args});
               } else event("approval.not_required",outputOnly?"phase=request | output_review_required=true":"mode="+(trusted?"trusted":"routine"));
               requestSignal.throwIfAborted();
               executionDeadline=AbortSignal.timeout(name==="browser_open"?45000:105000);
@@ -437,10 +445,8 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               entry.operationMayHaveRun=name!=="browser_action";
               const actionSummary=activityRequest(name,args);
               event("execution.started",actionSummary?"activity="+actionSummary:"");
-              // A separate local-only callback keeps command text out of audit files and MCP replies.
-              if(name==="start_process"&&typeof args.command==="string"&&args.command&&displayCommand){
-                try{displayCommand(localCommandPreview(args.command));}catch{/* Display never blocks execution. */}
-              }
+              const approvalLabel=fullAccess?undefined:saved?"Saved command":githubWrite?"GitHub write":verifiedDelete?"Verified delete":automatic?"Diagnostic":(!routine&&!trusted&&(readOnlyMetaTools.has(name)||reviewExemptTools.has(name)))?"Exempt":undefined;
+              emitActivity({type:"started",callId:entry.id,tool:name,mode:modeName,approvalLabel,summary:actionSummary||undefined,args});
               const wasPeerApproved=Boolean(peerReview);
               const data=peerReview?await peerReview.decide("allow",signal):await fn(combinedStart||combinedInput?{...args,share_text_output:combined}:args,signal,approvedPeers??[],automatic||githubWrite,()=>{entry.operationMayHaveRun=true;});
               peerReview=undefined;
@@ -496,6 +502,8 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               failureCounts[code]=(failureCounts[code]??0)+1;
               const summary=activityRequest(name,args);
               event("failed","stage="+entry.stage+" | reason="+code+(e instanceof BrowserFailure?" | browser_stage="+e.stage+" | detail="+e.detail:"")+" | operation_may_have_run="+entry.operationMayHaveRun+(summary?" | activity="+summary:""));
+              const errorMessage=redactText(code==="execution_timeout"||code==="request_cancelled"?explanations[code]!:e instanceof Refusal||e instanceof BrowserFailure?e.message:explanations[code]??"Local operation failed.");
+              emitActivity({type:"failed",callId:entry.id,tool:name,mode:modeName,stage:entry.stage,failureCode:code,operationMayHaveRun:entry.operationMayHaveRun,elapsedMs:entry.elapsedMs,errorMessage,summary:summary||undefined,args});
               return reply({error:code==="execution_timeout"||code==="request_cancelled"?explanations[code]:e instanceof Refusal||e instanceof BrowserFailure?redact(e.message):explanations[code]??"Local operation failed.",
                 code,callId:entry.id,stage:entry.stage,...(e instanceof BrowserFailure?{browserStage:e.stage,detail:e.detail}:{}),elapsedMs:entry.elapsedMs,operationMayHaveRun:entry.operationMayHaveRun,recoverySession:recoverSession,
                 note:entry.operationMayHaveRun?"Check the current state before retrying. The operation may already have run; an output denial does not undo it.":"No operation was started by this request."},true);

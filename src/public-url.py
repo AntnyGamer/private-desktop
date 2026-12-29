@@ -16,13 +16,12 @@ def read_body_bounded(stream, encoding, limit, max_compressed_bytes=8*1024*1024)
     compressed_limit = min(max(limit * 4, 65536), max_compressed_bytes)
     if enc == "gzip":
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        raw_fallback = None
+        seen_chunks = None
     else:
         decompressor = zlib.decompressobj(zlib.MAX_WBITS)
-        raw_fallback = True
+        seen_chunks = []
     out = bytearray()
     compressed_read = 0
-    seen_chunks = [] if raw_fallback else None
     while len(out) <= limit:
         chunk = stream.read(8192)
         if not chunk:
@@ -48,9 +47,10 @@ def read_body_bounded(stream, encoding, limit, max_compressed_bytes=8*1024*1024)
                     raise ValueError("Unsupported Content-Encoding.")
                 decompressor = alt
                 seen_chunks = None
-                raw_fallback = False
                 continue
             raise ValueError("Unsupported Content-Encoding.")
+        if seen_chunks is not None and compressed_read >= 2 and piece:
+            seen_chunks = None
         out.extend(piece)
         if decompressor.unconsumed_tail and len(out) > limit:
             break

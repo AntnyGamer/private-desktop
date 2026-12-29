@@ -384,25 +384,25 @@ function Sync-ManagedTree([string]$fromRoot, [string]$toRoot) {
         Remove-EmptyDirs $dstDir
     }
 }
+function Copy-ManagedArtifacts([string]$sourceDir, [string]$targetDir) {
+    foreach ($extra in @('Private Desktop.exe','.runtime\PrivatePC-v2.exe','.runtime\.manager-build-hash','.runtime\.helper-build-hash')) {
+        $src = Join-Path $sourceDir $extra
+        if ([IO.File]::Exists($src)) { Copy-WithRetry $src (Join-Path $targetDir $extra) }
+    }
+}
 function Save-RollbackBackup([string]$currentVer) {
     New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
     $tempBackup = Join-Path $backupRoot ('staging-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tempBackup -Force | Out-Null
     try {
         Sync-ManagedTree $installRoot $tempBackup
-        foreach ($extra in @('Private Desktop.exe','.runtime\PrivatePC-v2.exe','.runtime\.manager-build-hash','.runtime\.helper-build-hash')) {
-            $src = Join-Path $installRoot $extra
-            if ([IO.File]::Exists($src)) { Copy-WithRetry $src (Join-Path $tempBackup $extra) }
-        }
+        Copy-ManagedArtifacts $installRoot $tempBackup
         $meta = [ordered]@{
             version = $currentVer
             createdUtc = [DateTime]::UtcNow.ToString('o')
         }
         Write-AtomicFile (Join-Path $tempBackup 'backup-meta.json') ($meta | ConvertTo-Json -Compress)
-        $oldBackup = Join-Path $backupRoot ('old-' + [Guid]::NewGuid().ToString('N'))
-        if ([IO.Directory]::Exists($backupDir)) { [IO.Directory]::Move($backupDir, $oldBackup) }
-        [IO.Directory]::Move($tempBackup, $backupDir)
-        if ([IO.Directory]::Exists($oldBackup)) { Remove-Item -LiteralPath $oldBackup -Recurse -Force -ErrorAction SilentlyContinue }
+        Move-DirectoryAtomic $backupRoot $tempBackup $backupDir 'old'
     } finally {
         if ([IO.Directory]::Exists($tempBackup)) { Remove-Item -LiteralPath $tempBackup -Recurse -Force -ErrorAction SilentlyContinue }
     }
@@ -442,10 +442,7 @@ function Restore-RollbackBackup {
     $meta = Get-Content -LiteralPath $backupMetaPath -Raw | ConvertFrom-Json
     Write-Host "Rolling back to version $($meta.version)..."
     Sync-ManagedTree $backupDir $installRoot
-    foreach ($extra in @('Private Desktop.exe','.runtime\PrivatePC-v2.exe','.runtime\.manager-build-hash','.runtime\.helper-build-hash')) {
-        $src = Join-Path $backupDir $extra
-        if ([IO.File]::Exists($src)) { Copy-WithRetry $src (Join-Path $installRoot $extra) }
-    }
+    Copy-ManagedArtifacts $backupDir $installRoot
     return [string]$meta.version
 }
 function Start-ManagerIfRequested {

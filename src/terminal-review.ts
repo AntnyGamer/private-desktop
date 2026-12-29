@@ -557,17 +557,21 @@ const exactPsDiagnostics=new Set([
   "$env:path","$env:pathext","$env:systemroot","$env:programfiles","$env:userprofile","$env:localappdata","$env:appdata"
 ]);
 
+const safeToolVersionAlt = "(?:node|npm|pnpm|yarn|bun|tsc|npx|tsx|pwsh|gh|rg|winget|code|cargo|rustc|uv|docker|oxipng|git)(?:\\.exe)? (?:-v|--version)|winget(?:\\.exe)? --info|docker(?:\\.exe)? (?:version|info|ps|images)|scoop (?:list|status)|choco list|npm (?:ls|list) --depth=0|(?:python|python3|py|pip|pip3)(?:\\.exe)? (?:-V|--version)|pip3?(?:\\.exe)? (?:list|freeze)|py(?:\\.exe)? (?:-0|-0p|--list|--list-paths)|go(?:\\.exe)? version|java(?:\\.exe)? (?:-version|--version)|ffmpeg(?:\\.exe)? -version|dotnet(?:\\.exe)? (?:--version|--list-sdks|--list-runtimes|--info)|git(?:\\.exe)? version";
+const safeCmdRe = new RegExp(`^(?:ver|cd|chdir|vol|chcp|tzutil \\/g|dir(?: \\/[ba])?|hostname|whoami|time \\/t|date \\/t|ipconfig(?: \\/all)?|systeminfo|tasklist|route print|netstat -ano|fsutil fsinfo drives|${safeToolVersionAlt}|where(?:\\.exe)? [a-z0-9][a-z0-9._-]{0,63}|echo [a-z0-9][a-z0-9 _.,:-]*)$`, "i");
+const safePsRe = new RegExp(`^(?:Get-Date -Format (?:'[A-Za-z0-9 :.,/_-]+'|"[A-Za-z0-9 :.,/_-]+")|Get-ChildItem(?: (?:-(?:Name|File|Directory)))*|Get-Command (?:[a-z0-9][a-z0-9._-]{0,63}|-Name [a-z0-9][a-z0-9._-]{0,63})(?: -CommandType Application)?(?: -All)?(?: -ErrorAction SilentlyContinue)?|${safeToolVersionAlt}|where\\.exe [a-z0-9][a-z0-9._-]{0,63}|(?:Write-Output|echo) (?:'[a-z0-9][a-z0-9 _.,:-]*'|"[a-z0-9][a-z0-9 _.,:-]*"))$`, "i");
+
 function isSafeSingleCommand(shell:string,s:string):boolean{
   if(!s||s.length>512||/[^\x20-\x7e]/.test(s))return false;
   if(shell==="cmd"){
-    if(/^(?:ver|cd|chdir|vol|chcp|tzutil \/g|dir(?: \/[ba])?|hostname|whoami|time \/t|date \/t|ipconfig(?: \/all)?|systeminfo|tasklist|route print|netstat -ano|fsutil fsinfo drives|(?:node|npm|pnpm|yarn|bun|tsc|npx|tsx|pwsh|gh|rg|winget|code|cargo|rustc|uv|docker|oxipng|git)(?:\.exe)? (?:-v|--version)|winget(?:\.exe)? --info|docker(?:\.exe)? (?:version|info|ps|images)|scoop (?:list|status)|choco list|npm (?:ls|list) --depth=0|(?:python|python3|py|pip|pip3)(?:\.exe)? (?:-V|--version)|pip3?(?:\.exe)? (?:list|freeze)|py(?:\.exe)? (?:-0|-0p|--list|--list-paths)|go(?:\.exe)? version|java(?:\.exe)? (?:-version|--version)|ffmpeg(?:\.exe)? -version|dotnet(?:\.exe)? (?:--version|--list-sdks|--list-runtimes|--info)|git(?:\.exe)? version|where(?:\.exe)? [a-z0-9][a-z0-9._-]{0,63}|echo [a-z0-9][a-z0-9 _.,:-]*)$/i.test(s))return true;
+    if(safeCmdRe.test(s))return true;
     const tokens=tokenizeSafeCommand("cmd",s);
     if(!tokens)return false;
     return isSafeGhTokens(tokens)||isSafeGitTokens(tokens);
   }
   if(shell!=="powershell")return false;
   if(exactPsDiagnostics.has(s.toLowerCase()))return true;
-  if(/^(?:Get-Date -Format (?:'[A-Za-z0-9 :.,/_-]+'|"[A-Za-z0-9 :.,/_-]+")|Get-ChildItem(?: (?:-(?:Name|File|Directory)))*|Get-Command (?:[a-z0-9][a-z0-9._-]{0,63}|-Name [a-z0-9][a-z0-9._-]{0,63})(?: -CommandType Application)?(?: -All)?(?: -ErrorAction SilentlyContinue)?|(?:node|npm|pnpm|yarn|bun|tsc|npx|tsx|pwsh|gh|rg|winget|code|cargo|rustc|uv|docker|oxipng|git)(?:\.exe)? (?:-v|--version)|winget(?:\.exe)? --info|docker(?:\.exe)? (?:version|info|ps|images)|scoop (?:list|status)|choco list|npm (?:ls|list) --depth=0|(?:python|python3|py|pip|pip3)(?:\.exe)? (?:-V|--version)|pip3?(?:\.exe)? (?:list|freeze)|py(?:\.exe)? (?:-0|-0p|--list|--list-paths)|go(?:\.exe)? version|java(?:\.exe)? (?:-version|--version)|ffmpeg(?:\.exe)? -version|dotnet(?:\.exe)? (?:--version|--list-sdks|--list-runtimes|--info)|git(?:\.exe)? version|where\.exe [a-z0-9][a-z0-9._-]{0,63}|(?:Write-Output|echo) (?:'[a-z0-9][a-z0-9 _.,:-]*'|"[a-z0-9][a-z0-9 _.,:-]*"))$/i.test(s))return true;
+  if(safePsRe.test(s))return true;
   const tokens=tokenizeSafeCommand("powershell",s);
   if(!tokens)return false;
   return isSafeGhTokens(tokens)||isSafeGitTokens(tokens);

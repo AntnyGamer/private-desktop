@@ -640,14 +640,14 @@ function Sync-FormatsDependencies([string]$installRoot, [string]$venvExe, [strin
         if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
         & $venvExe -m pip check
         if ($LASTEXITCODE -ne 0) { throw 'Python dependency consistency check failed.' }
-        Optimize-FormatsVenv $installRoot
+        Optimize-FormatsVenv $installRoot -SkipPackageCheck
         [IO.File]::WriteAllText($reqsMarker, $reqsFingerprint)
     } else {
-        Optimize-FormatsVenv $installRoot
+        Optimize-FormatsVenv $installRoot -SkipPackageCheck
         Write-Host 'Reusing installed Python dependencies for this requirements file.'
     }
 }
-function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip) {
+function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip, [switch]$SkipPackageCheck) {
     $venvDir = Join-Path $installRoot '.runtime\formats-env'
     $venvExe = Join-Path $venvDir 'Scripts\python.exe'
     $sitePackages = Join-Path $venvDir 'Lib\site-packages'
@@ -678,10 +678,13 @@ function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip) {
             Remove-Item -LiteralPath $unused -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    # Prune optional lxml subpackages only when etree exists and nothing outside lxml imports them.
+    # Prune optional lxml subpackages only when etree exists, at least one target exists, and nothing outside lxml imports them.
     $lxmlDir = Join-Path $sitePackages 'lxml'
     $lxmlEtree = @(Get-ChildItem -LiteralPath $lxmlDir -File -Filter 'etree*.pyd' -ErrorAction SilentlyContinue)
-    if ($lxmlEtree.Count -gt 0 -and -not (Test-ReparsePath $lxmlDir)) {
+    $hasLxmlTargets = (Test-Path -LiteralPath (Join-Path $lxmlDir 'html') -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $lxmlDir 'isoschematron') -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $lxmlDir -File -Filter 'objectify*.pyd' -ErrorAction SilentlyContinue).Count -gt 0
+    if ($lxmlEtree.Count -gt 0 -and $hasLxmlTargets -and -not (Test-ReparsePath $lxmlDir)) {
         $srcDir = Join-Path $installRoot 'src'
         $scanFiles = @(Get-ChildItem -LiteralPath $srcDir -File -Filter '*.py' -ErrorAction SilentlyContinue) +
             @(Get-ChildItem -LiteralPath $sitePackages -Recurse -File -Filter '*.py' -ErrorAction SilentlyContinue |
@@ -713,7 +716,7 @@ function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip) {
     $pipDir = Join-Path $sitePackages 'pip'
     if (Test-Path -LiteralPath $pipDir -PathType Container) {
         $canUninstallPip = $false
-        if (-not $KeepPip -and [IO.File]::Exists($venvExe) -and (Test-FormatsVenvPackages $venvExe $reqsPath)) {
+        if (-not $KeepPip -and [IO.File]::Exists($venvExe) -and ($SkipPackageCheck -or (Test-FormatsVenvPackages $venvExe $reqsPath))) {
             & $venvExe -I -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('ensurepip') is not None else 1)" 2>$null
             $canUninstallPip = $LASTEXITCODE -eq 0
         }

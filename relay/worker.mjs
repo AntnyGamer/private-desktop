@@ -157,6 +157,7 @@ function setCachedAccount(cacheScope, key, account, jwtExpSec) {
 
 function callWithKeepalive(promise) {
   let keepalive;
+  let cancelled = false;
   const stream = new ReadableStream({
     async start(controller) {
       keepalive = setInterval(() => {
@@ -164,13 +165,16 @@ function callWithKeepalive(promise) {
       }, 15000);
       try {
         const body = await promise;
-        controller.enqueue(encoder.encode(`event: message\ndata: ${body}\n\n`));
+        if (!cancelled) {
+          try { controller.enqueue(encoder.encode(`event: message\ndata: ${body}\n\n`)); } catch {}
+        }
       } finally {
         clearInterval(keepalive);
         try { controller.close(); } catch {}
       }
     },
     cancel() {
+      cancelled = true;
       clearInterval(keepalive);
     }
   });

@@ -37,7 +37,7 @@ if (-not $Force -and (Test-Path -LiteralPath $target -PathType Leaf) -and [IO.Fi
     } | Remove-Item -Force -ErrorAction SilentlyContinue
     $temp = Join-Path $root ('.manager-' + [Guid]::NewGuid().ToString('N') + '.exe')
     try {
-        & $csc /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ('/out:'+$temp) ('/win32icon:'+$icon) ('/resource:'+$controller+',Manager.ps1') ('/resource:'+$validator+',settings-policy.ts') ('/resource:'+$devices+',peer-policy.ts') $source
+        & $csc /nologo /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll ('/out:'+$temp) ('/win32icon:'+$icon) ('/resource:'+$controller+',Manager.ps1') ('/resource:'+$validator+',settings-policy.ts') ('/resource:'+$devices+',peer-policy.ts') $source
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temp -PathType Leaf)) { throw 'Could not compile Private Desktop.exe.' }
         $moved = $false
         for ($attempt = 1; $attempt -le 6 -and -not $moved; $attempt++) {

@@ -91,7 +91,7 @@ test("scoped proxy authenticates CONNECT and rejects unapproved and private dest
 });
 test("browser action rejects changed destination, external links, and credential fields",async t=>{
   const origin="https://fixture.invalid";
-  const html='<title>Target changes</title><a id="change" href="/first">Same label</a><a href="https://example.com/">External link</a><input name="api_key" aria-label="API key"><textarea name="ordinary" aria-label="Note">initial textarea content</textarea><script>setTimeout(()=>document.getElementById("change").setAttribute("href","/second"),1500)</script>';
+  const html='<title>Target changes</title><a id="change" href="/first">Same label</a><a href="https://example.com/">External link</a><input name="api_key" aria-label="API key"><textarea name="ordinary" aria-label="Note">initial textarea content</textarea><script>setTimeout(()=>document.getElementById("change").setAttribute("href","/second"),500)</script>';
   const manager=new BrowserSessions({origin,html});
   t.after(()=>manager.shutdown());
   const signal=AbortSignal.timeout(30000);
@@ -105,7 +105,7 @@ test("browser action rejects changed destination, external links, and credential
   assert.equal(note?.hasValue,true);
   const same=elements.find(e=>e.label==="Same label")!;
   const external=elements.find(e=>e.label==="External link")!;
-  await new Promise(resolve=>setTimeout(resolve,1800));
+  await new Promise(resolve=>setTimeout(resolve,1000));
   await assert.rejects(()=>manager.action(opened.browser,snap.snapshot,same.ref,snap.url,same.label,"click",undefined,signal),/Target changed/);
   await assert.rejects(()=>manager.action(opened.browser,snap.snapshot,external.ref,snap.url,external.label,"click",undefined,signal),/outside the approved website/);
   const refreshed=await manager.snapshot(opened.browser,0,8000,0,30,signal);
@@ -134,13 +134,13 @@ test("isolated browser dismisses blocking dialogs, captures redacted pageerrors,
   assert.ok(!JSON.stringify(consoleDiag).includes("sk-1234567890abcdef"));
   await manager.close(opened.browser);
 
-  const detachHtml='<title>Detach</title><button id="gone">Disappearing button</button><script>setTimeout(()=>document.getElementById("gone")?.remove(),600);</script>';
+  const detachHtml='<title>Detach</title><button id="gone">Disappearing button</button><script>setTimeout(()=>document.getElementById("gone")?.remove(),250);</script>';
   const detachManager=new BrowserSessions({origin,html:detachHtml});
   t.after(()=>detachManager.shutdown());
   const opened2=await detachManager.open(origin+"/",[],true,signal);
   const snap2=await detachManager.snapshot(opened2.browser,0,8000,0,30,signal);
   const btn=(snap2.elements as {ref:string;label:string}[]).find(e=>e.label==="Disappearing button")!;
-  await new Promise(r=>setTimeout(r,800));
+  await new Promise(r=>setTimeout(r,600));
   await assert.rejects(()=>detachManager.action(opened2.browser,snap2.snapshot,btn.ref,snap2.url,btn.label,"click",undefined,signal),/Target changed or (?:detached|is protected)/);
 });
 

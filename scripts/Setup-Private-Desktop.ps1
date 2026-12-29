@@ -100,14 +100,13 @@ try {
                 $tName = $st.Source.Substring(5)
                 $task = Get-ScheduledTask -TaskName $tName -TaskPath '\' -ErrorAction SilentlyContinue
                 if (-not $task) { continue }
-                $ownerSid = Get-TaskOwnerSid $task $identity
                 $expectedExe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-                $strictAction = $task.Actions.Count -eq 1 -and $task.Actions[0].Execute -ieq $expectedExe -and
-                    $task.Principal.RunLevel -eq 'Limited' -and $task.Principal.LogonType -eq 'Interactive' -and
-                    $ownerSid -eq $identity.User.Value -and
-                    ($task.Actions[0].Arguments -cmatch '^-NoLogo -NoProfile -File "(.+\\Start-Probe\.ps1)" -Desktop -Unattended$' -or
-                     $task.Actions[0].Arguments -cmatch '^-NoLogo -NoProfile -File "(.+\\Start-Private-PC-Peer\.ps1)" -Unattended$')
-                if ($strictAction) {
+                $check = if ($tName -eq 'Private PC - reviewed peer') {
+                    Test-OwnTaskStrict $task $installRoot $identity $expectedExe 'Start-Private-PC-Peer.ps1' ' -Unattended'
+                } else {
+                    Test-OwnTaskStrict $task $installRoot $identity $expectedExe
+                }
+                if ($check.Status -eq 'other_stale') {
                     Write-Warning "Detected stale scheduled task '$tName' belonging to your account for missing folder: $($st.Path)"
                     if ($Repair -or $ForceNewInstall) {
                         Stop-ScheduledTask -TaskName $tName -TaskPath '\' -ErrorAction SilentlyContinue

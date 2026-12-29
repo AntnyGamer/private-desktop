@@ -77,22 +77,26 @@ export function parseSshTarget(raw: string): ParsedSshTarget {
   return { target, ...(user ? { user } : {}), host: targetHost, ...(port ? { port } : {}), displayHost };
 }
 
-export function isValidEndpoint(raw: string): boolean {
+export function parseEndpoint(raw: string): { host: string; port: number } | null {
   const value = raw.trim();
-  if (!value || value.length > 265) return false;
+  if (!value || value.length > 265) return null;
   if (value.startsWith("[")) {
-    const match = /^(\[[0-9A-Fa-f:]{2,64}\]):([1-9][0-9]{0,4})$/.exec(value);
-    if (!match) return false;
+    const match = /^\[([0-9A-Fa-f:]{2,64})\]:([1-9][0-9]{0,4})$/.exec(value);
+    if (!match) return null;
     const port = Number(match[2]);
-    return port >= 1 && port <= 65535;
+    return port >= 1 && port <= 65535 ? { host: match[1]!, port } : null;
   }
   const colon = value.lastIndexOf(":");
-  if (colon <= 0 || value.indexOf(":") !== colon) return false;
+  if (colon <= 0 || value.indexOf(":") !== colon) return null;
   const host = value.slice(0, colon);
   const portText = value.slice(colon + 1);
-  if (!/^[1-9][0-9]{0,4}$/.test(portText)) return false;
+  if (!/^[1-9][0-9]{0,4}$/.test(portText)) return null;
   const port = Number(portText);
-  return port >= 1 && port <= 65535 && isValidHostToken(host);
+  return port >= 1 && port <= 65535 && isValidHostToken(host) ? { host, port } : null;
+}
+
+export function isValidEndpoint(raw: string): boolean {
+  return parseEndpoint(raw) !== null;
 }
 
 const installSchema = z.string().transform(v => {

@@ -48,7 +48,31 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     }
     return true;
   };
-  function describe(el:Control,preview=false):Descriptor{
+  function selectOptionsPreview(el:HTMLSelectElement,query:string|undefined):{options:ElementOption[];truncated:boolean}{
+    const allOpts=el.options;
+    const optQuery=norm(query??"").toLowerCase();
+    const picked=new Set<number>();
+    if(optQuery){
+      for(let i=0;i<allOpts.length&&picked.size<20;i++){
+        const o=allOpts[i]!;
+        const lbl=norm(o.label||o.textContent||"").toLowerCase();
+        if(o.value.toLowerCase().includes(optQuery)||lbl.includes(optQuery))picked.add(i);
+      }
+    }else{
+      for(const option of el.selectedOptions){if(picked.size===20)break;picked.add(option.index);}
+      for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
+    }
+    const ordered=[...picked].sort((a,b)=>a-b);
+    const options=ordered.map(i=>{
+      const o=allOpts[i]!;
+      const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
+      if(o.selected)opt.selected=true;
+      if(o.matches(":disabled"))opt.disabled=true;
+      return opt;
+    });
+    return {options,truncated:allOpts.length>ordered.length};
+  }
+  function describe(el:Control,containerCache?:Map<Element,string>):Descriptor{
     const tag=el.tagName.toLowerCase(),type=(el.getAttribute("type")??"").toLowerCase();
     const explicitRole=(el.getAttribute("role")??"").trim().toLowerCase();
     const name=el.getAttribute("name")??"";
@@ -116,7 +140,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
 
     let value:string|undefined,hasValue:boolean|undefined,valueTruncated:boolean|undefined,valueLength:number|undefined,protectedValue:boolean|undefined;
     let selectedOption:{value:string;label:string}|undefined,selectedOptions:{value:string;label:string}[]|undefined;
-    let options:ElementOption[]|undefined,totalOptions:number|undefined,optionsTruncated:boolean|undefined;
+    let totalOptions:number|undefined;
     if(isPassword){
       hasValue=(el as HTMLInputElement).value.length>0;
       protectedValue=true;
@@ -140,29 +164,6 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
           hasValue=Boolean(selectedOption&&(selectedOption.value!==""||selectedOption.label!==""));
           value=raw.slice(0,300);
         }
-        if(preview){
-          const optQuery=norm(optionQuery??"").toLowerCase();
-          const picked=new Set<number>();
-          if(optQuery){
-            for(let i=0;i<allOpts.length&&picked.size<20;i++){
-              const o=allOpts[i]!;
-              const lbl=norm(o.label||o.textContent||"").toLowerCase();
-              if(o.value.toLowerCase().includes(optQuery)||lbl.includes(optQuery))picked.add(i);
-            }
-          }else{
-            for(const option of el.selectedOptions){if(picked.size===20)break;picked.add(option.index);}
-            for(let i=0;i<allOpts.length&&picked.size<20;i++)picked.add(i);
-          }
-          const ordered=[...picked].sort((a,b)=>a-b);
-          options=ordered.map(i=>{
-            const o=allOpts[i]!;
-            const opt:ElementOption={value:o.value.slice(0,120),label:norm(o.label||o.textContent||"").slice(0,120)};
-            if(o.selected)opt.selected=true;
-            if(o.matches(":disabled"))opt.disabled=true;
-            return opt;
-          });
-          if(allOpts.length>ordered.length)optionsTruncated=true;
-        }
       }else if(el.hasAttribute("contenteditable")&&el.getAttribute("contenteditable")!=="false"&&(el as HTMLElement).isContentEditable){
         const raw=((el as HTMLElement).innerText??el.textContent??"").replace(/\r\n/g,"\n").trimEnd();
         hasValue=raw.length>0;
@@ -175,21 +176,24 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     let cur:Element|null=el.parentElement??(root instanceof ShadowRoot?root.host:null);
     for(let depth=0;cur&&depth<12;depth++){
       if(cur.matches(containerSelector)){
-        const cTag=cur.tagName.toLowerCase();
-        const cRole=(cur.getAttribute("role")??"").toLowerCase();
-        let candidate="";
-        const cLabel=cur.getAttribute("aria-label");
-        const cLabelled=resolveIds(cur.getAttribute("aria-labelledby"));
-        if(cLabel)candidate=cLabel;
-        else if(cLabelled)candidate=cLabelled;
-        else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");if(leg)candidate=leg.textContent??"";}
-        else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
-          candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
-        }else{
-          const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
-          if(heading)candidate=heading.textContent??"";
+        let candidate=containerCache?.get(cur);
+        if(candidate===undefined){
+          const cTag=cur.tagName.toLowerCase();
+          const cRole=(cur.getAttribute("role")??"").toLowerCase();
+          const cLabel=cur.getAttribute("aria-label");
+          const cLabelled=resolveIds(cur.getAttribute("aria-labelledby"));
+          if(cLabel)candidate=cLabel;
+          else if(cLabelled)candidate=cLabelled;
+          else if(cTag==="fieldset"){const leg=cur.querySelector(":scope > legend");candidate=leg?.textContent??"";}
+          else if(cTag==="tr"||cRole==="row"||cRole==="listitem"||cTag==="li"){
+            candidate=((cur as HTMLElement).innerText??cur.textContent??"").slice(0,220);
+          }else{
+            const heading=cur.querySelector("h1,h2,h3,h4,h5,h6,[role='heading']");
+            candidate=heading?.textContent??"";
+          }
+          candidate=norm(candidate).slice(0,120);
+          containerCache?.set(cur,candidate);
         }
-        candidate=norm(candidate).slice(0,120);
         if(candidate&&candidate.toLowerCase()!==label.toLowerCase()){context=candidate;break;}
       }
       const curRoot=cur.getRootNode();
@@ -206,9 +210,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     if(protectedValue)out.protectedValue=true;
     if(selectedOption)out.selectedOption=selectedOption;
     if(selectedOptions)out.selectedOptions=selectedOptions;
-    if(options)out.options=options;
     if(totalOptions!==undefined)out.totalOptions=totalOptions;
-    if(optionsTruncated)out.optionsTruncated=true;
     if(checked!==undefined)out.checked=checked;
     if(indeterminate)out.indeterminate=true;
     if(selected!==undefined)out.selected=selected;
@@ -259,6 +261,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     const q=norm(query??"").toLowerCase(),r=norm(role??"").toLowerCase(),t=norm(tag??"").toLowerCase();
     const unique=new Map<string,Descriptor>();
     const counts=new Map<string,number>();
+    const containerCache=new Map<Element,string>();
     const matches:{el:Control;desc:Descriptor;panel:boolean}[]=[];
     let totalCandidates=0,truncated=false,iframeCount=0,visited=0,skippedElements=0;
     for(const el of controls(()=>{iframeCount++;})){
@@ -269,7 +272,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
         if(totalCandidates===maxScan){truncated=true;break;}
         totalCandidates++;
         if(t&&el.tagName.toLowerCase()!==t)continue;
-        d=describe(el,true);
+        d=describe(el,containerCache);
       }catch{skippedElements++;continue;}
       if(d.blocked||r&&d.role!==r)continue;
       const key=identity(d),prior=unique.get(key);
@@ -295,6 +298,13 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       }
     }
     const slice=matches.slice(elementOffset,elementOffset+elementLimit);
+    for(const {el,desc} of slice){
+      if(el instanceof HTMLSelectElement&&!desc.blocked){
+        const preview=selectOptionsPreview(el,optionQuery);
+        desc.options=preview.options;
+        if(preview.truncated)desc.optionsTruncated=true;
+      }
+    }
     const body=includeText?document.body?.innerText??"":"";
     return {
       nodes:slice.map(item=>item.el),

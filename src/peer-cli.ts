@@ -30,13 +30,15 @@ import {
 } from "./peer-policy.ts";
 
 async function readStdin(): Promise<string> {
-  process.stdin.setEncoding("utf8");
-  let data = "";
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of process.stdin) {
-    data += chunk;
-    if (Buffer.byteLength(data) > 524_288) throw new Error("Request too large.");
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > 524_288) throw new Error("Request too large.");
+    chunks.push(buf);
   }
-  return data;
+  return Buffer.concat(chunks, size).toString("utf8");
 }
 
 async function readControl(signal: AbortSignal): Promise<LocalControlDescriptor | undefined> {

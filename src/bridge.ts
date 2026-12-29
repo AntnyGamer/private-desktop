@@ -9,11 +9,12 @@ import {
   WebStandardStreamableHTTPServerTransport
 } from "@modelcontextprotocol/server";
 import { createProbe, type Audit } from "./probe.ts";
+import { type ToolActivityEvent } from "./presentation.ts";
 import { safeEqual } from "./runtime-config.ts";
 
 export const localHeader = "X-Private-PC";
 const probeMaxBody = 64 * 1024;
-const knownRpcMethods = new Set(["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"]);
+export const knownRpcMethods = new Set(["server/discover", "initialize", "tools/list", "tools/call", "resources/list", "resources/read", "ping", "notifications/initialized"]);
 
 function deny(res: ServerResponse, status: number) {
   if (res.headersSent) return res.destroy();
@@ -21,11 +22,11 @@ function deny(res: ServerResponse, status: number) {
   res.end();
 }
 
-export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" | "unrestricted" = "probe", disconnect?:()=>void, displayCommand?:(preview:string)=>void) {
+export async function startBridge(sink: Audit, mode: "probe" | "review" | "trusted" | "routine" | "unrestricted" = "probe", disconnect?:()=>void, onActivity?:(event:ToolActivityEvent)=>void) {
   const audit:Audit=event=>{try{sink(event);}catch{/* Logging must not alter bridge behavior. */}};
   const maxBody = mode === "probe" ? probeMaxBody : 512 * 1024;
   const probe = mode === "probe" ? await createProbe(audit)
-    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine",mode === "unrestricted" ? new (await import("./browser.ts")).BrowserSessions(undefined,undefined,undefined,true) : undefined,mode === "unrestricted",displayCommand);
+    : (await import("./desktop.ts")).desktop(audit,mode === "trusted",disconnect,mode === "routine",mode === "unrestricted" ? new (await import("./browser.ts")).BrowserSessions(undefined,undefined,undefined,true) : undefined,mode === "unrestricted",onActivity);
   const secret = randomBytes(32).toString("base64url");
   const expected = Buffer.from(secret);
   let host: string;

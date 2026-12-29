@@ -1,9 +1,9 @@
 {
   "index": ["Connect a Windows PC",
-    "Use ChatGPT on web, iPhone, Android, or Windows to run Private Desktop tools on a Windows PC you own — files, documents, spreadsheets, PDFs, search, terminals, browsers, and linked devices. Only the linked PC performs desktop operations, enforced by your local settings and approval mode.",
+    "Use ChatGPT on web, iPhone, Android, or Windows to run Private Desktop tools on a Windows PC you own: files, documents, spreadsheets, PDFs, search, terminals, browsers, and linked devices. Only the linked PC performs desktop operations, enforced by your local settings and approval mode.",
     "1. <a href=\"$download\">Download the Windows package</a> on an x64 Windows PC. Extract it to a permanent local folder and run Setup-Private-Desktop.cmd as a standard user. Follow the PowerShell and Python prompts. Install Microsoft Edge for browser tools.",
     "2. Open Private Desktop. Choose ChatGPT → Link account, sign in and confirm the displayed identity. Anyone who connects that identity can use Private Desktop tools allowed by your local settings (Review mode by default, which prompts in ChatGPT for approval). Closing Private Desktop keeps a visible console window open so ChatGPT stays connected; close the console or press Ctrl+C to disconnect.",
-    "3. In ChatGPT, install Private Desktop from Plugins where available. Connect using the same identity. Ask which PCs are online — single-PC accounts work automatically, and multi-PC accounts let you pick the target computer.",
+    "3. In ChatGPT, install Private Desktop from Plugins where available. Connect using the same identity. Ask which PCs are online. Single-PC accounts work automatically, and multi-PC accounts let you pick the target computer.",
     "Repeat step 2 on each PC or for each additional identity. Use different identities for people who need separate permissions. ChatGPT accounts connected to the same identity share its grants."
   ],
   "support": ["Connection help",

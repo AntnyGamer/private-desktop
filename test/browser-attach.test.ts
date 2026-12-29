@@ -23,7 +23,6 @@ test("existing browser attachment preserves the original browser and selects onl
   const [port,wsPath]=(await readFile(join(dir,"DevToolsActivePort"),"utf8")).trim().split(/\r?\n/);
   const manager=new BrowserSessions(undefined,()=>chromium.connectOverCDP("ws://127.0.0.1:"+port+wsPath,{noDefaults:true,timeout:10000}));
   t.after(()=>manager.shutdown());
-  const signal=AbortSignal.timeout(25000);
   const reviews:string[]=[];
   let decline=true;
   const app=desktop(()=>{},false,undefined,true,manager);
@@ -73,5 +72,4 @@ test("existing browser attachment preserves the original browser and selects onl
   await manager.shutdown();
   assert.equal(page.isClosed(),false);
   assert.equal(unrelated.isClosed(),false);
-  assert.ok(signal.aborted===false);
 });

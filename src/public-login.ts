@@ -17,7 +17,7 @@ function callbackPage(ok: boolean) {
     : `<path d="M12 8v5m0 3.2h.01" fill="none" stroke="${accent}" stroke-width="2.2" stroke-linecap="round"/>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} · Private Desktop</title>
+<title>${title} - Private Desktop</title>
 <style>
 :root{color-scheme:light dark;--bg:#f3f5f9;--card:#fff;--border:#e2e8f0;--ink:#0f172a;--muted:#475569;--shadow:0 12px 32px rgba(15,23,42,.08)}
 @media (prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#111a2e;--border:#24324d;--ink:#f1f5f9;--muted:#94a3b8;--shadow:0 16px 40px rgba(0,0,0,.45)}}

@@ -99,7 +99,7 @@ def compact_xml(pretty_xml):
     # Remove only indentation newlines inserted between XML tags; keep text nodes intact.
     return re.sub(r">\n *(?=<)", ">", pretty_xml)
 
-def docx_outline_text(z, start=0):
+def docx_outline_text(z, start=0, include_outline=True):
     import xml.etree.ElementTree as ET
     if "word/document.xml" not in z.namelist():
         raise ValueError("Invalid DOCX: missing word/document.xml")
@@ -107,33 +107,42 @@ def docx_outline_text(z, start=0):
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     root = ET.fromstring(raw)
     body = root.find("w:body", ns)
-    lines = []
+    lines = [] if include_outline else None
     p_count = t_count = img_count = word_count = 0
     if body is not None:
         for idx, child in enumerate(list(body)):
             tag = child.tag.split("}")[-1]
             if tag == "p":
                 p_count += 1
-                style_el = child.find("w:pPr/w:pStyle", ns)
-                style = style_el.attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "") if style_el is not None else ""
                 text = "".join(t.text or "" for t in child.findall(".//w:t", ns)).strip()
                 word_count += len(text.split())
                 has_img = child.find(".//w:drawing", ns) is not None
                 if has_img:
                     img_count += 1
-                prefix = f"[{idx}] p" + (f" ({style})" if style else "") + (" [+image]" if has_img else "")
-                lines.append(f"{prefix}: {text[:200]}" + ("…" if len(text) > 200 else "") if text else f"{prefix}: (empty)")
+                if lines is not None:
+                    style_el = child.find("w:pPr/w:pStyle", ns)
+                    style = style_el.attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "") if style_el is not None else ""
+                    prefix = f"[{idx}] p" + (f" ({style})" if style else "") + (" [+image]" if has_img else "")
+                    lines.append(f"{prefix}: {text[:200]}" + ("…" if len(text) > 200 else "") if text else f"{prefix}: (empty)")
             elif tag == "tbl":
                 t_count += 1
-                rows = child.findall("w:tr", ns)
-                lines.append(f"[{idx}] table ({len(rows)} rows)")
-                for r_idx, row in enumerate(rows[:10]):
-                    cells = ["".join(t.text or "" for t in tc.findall(".//w:t", ns)).strip()[:50] for tc in row.findall("w:tc", ns)]
-                    lines.append(f"  row {r_idx}: [" + " | ".join(cells) + "]")
-                if len(rows) > 10:
-                    lines.append(f"  … ({len(rows) - 10} more rows)")
-            elif tag != "sectPr":
+                if lines is not None:
+                    rows = child.findall("w:tr", ns)
+                    lines.append(f"[{idx}] table ({len(rows)} rows)")
+                    for r_idx, row in enumerate(rows[:10]):
+                        cells = ["".join(t.text or "" for t in tc.findall(".//w:t", ns)).strip()[:50] for tc in row.findall("w:tc", ns)]
+                        lines.append(f"  row {r_idx}: [" + " | ".join(cells) + "]")
+                    if len(rows) > 10:
+                        lines.append(f"  … ({len(rows) - 10} more rows)")
+            elif tag != "sectPr" and lines is not None:
                 lines.append(f"[{idx}] {tag}")
+    if not include_outline:
+        return {
+            "paragraphCount": p_count,
+            "tableCount": t_count,
+            "imageCount": img_count,
+            "wordCount": word_count,
+        }
     hf = []
     for name in sorted(z.namelist()):
         if re.fullmatch(r"word/(header|footer)\d+\.xml", name):
@@ -497,7 +506,7 @@ def run(a):
     data = base64.b64decode(a.get("data", ""), validate=True)
     src, out = io.BytesIO(data), io.BytesIO()
     start, count = a.get("offset", 0), a.get("limit", 30)
-    if fmt in ("docx", "xlsx", "xlsm") and op != "create":
+    if fmt in ("xlsx", "xlsm") and op != "create":
         checked_zip(data).close()
     if fmt == "pdf":
         if op == "info":
@@ -570,88 +579,8 @@ def run(a):
         if op == "edit":
             edit_pdf(src, out, a["page_operations"], a.get("page_size", "letter"), a.get("options"))
     elif fmt == "docx":
-        from docx import Document
-        if op == "info":
-            with checked_zip(data) as z:
-                ol = docx_outline_text(z)
-                return {k: ol[k] for k in ("paragraphCount", "tableCount", "imageCount", "wordCount")}
-        if op == "outline":
-            with checked_zip(data) as z:
-                return docx_outline_text(z, start)
-        if op == "search":
-            import xml.etree.ElementTree as ET
-            compiled, max_results = compile_search_queries(a)
-            hits = []
-            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-            with checked_zip(data) as z:
-                parts = [n for n in sorted(z.namelist()) if n == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", n)]
-                for part in parts:
-                    root = ET.fromstring(z.read(part).decode("utf-8"))
-                    for idx, p_el in enumerate(root.findall(".//w:p", ns)):
-                        txt = "".join(t.text or "" for t in p_el.findall(".//w:t", ns))
-                        if not txt:
-                            continue
-                        if any(rx.search(txt) for rx in compiled):
-                            hits.append({"part": part, "line": idx + 1, "text": txt[:350]})
-                            if len(hits) > max_results:
-                                return {"matches": hits[:max_results], "truncated": True}
-            return {"matches": hits, "truncated": False}
-        if op == "read":
-            doc = Document(src)
-            from docx.text.paragraph import Paragraph as DocParagraph
-            from docx.table import Table
-            blocks=[]
-            total=0
-            for block in doc.iter_inner_content():
-                index=total
-                total+=1
-                if index<start or index>=start+count:
-                    continue
-                if isinstance(block,DocParagraph):
-                    full=block.text
-                    text_offset=a.get("text_offset",0)
-                    text_limit=a.get("text_limit",12000)
-                    end=min(len(full),text_offset+text_limit)
-                    blocks.append({"type":"paragraph","index":index,"text":full[text_offset:end],
-                        "truncated":end<len(full),"textOffset":text_offset,"nextTextOffset":end if end<len(full) else None,
-                        "totalCharacters":len(full),"style":block.style.name if block.style else None})
-                elif isinstance(block,Table):
-                    rows=[]
-                    clipped=False
-                    row_offset=a.get("table_row_offset",0)
-                    row_limit=a.get("table_row_limit",20)
-                    col_offset=a.get("table_column_offset",0)
-                    col_limit=a.get("table_column_limit",10)
-                    text_offset=a.get("text_offset",0)
-                    text_limit=a.get("text_limit",12000)
-                    all_rows=block.rows
-                    total_rows=len(all_rows)
-                    total_columns=len(block.columns)
-                    selected=all_rows[row_offset:row_offset+row_limit]
-                    # Reserve the same bounded character slice for each cell so
-                    # a large cell cannot consume later cells' pagination budget.
-                    ncols=min(col_limit,max(0,total_columns-col_offset))
-                    cell_count=max(1,len(selected)*ncols)
-                    take=min(text_limit,2000,max(1,12000//cell_count))
-                    for row in selected:
-                        cells=[]
-                        for cell in row.cells[col_offset:col_offset+col_limit]:
-                            text=cell.text
-                            cells.append(text[text_offset:text_offset+take])
-                            clipped=clipped or len(text)>text_offset+take
-                        rows.append(cells)
-                    next_row=row_offset+len(rows)
-                    next_col=col_offset+ncols
-                    blocks.append({"type":"table","index":index,"rows":rows,"totalRows":total_rows,
-                        "totalColumns":total_columns,"rowOffset":row_offset,"columnOffset":col_offset,
-                        "textOffset":text_offset,"cellTextLimit":take,
-                        "nextTextOffset":text_offset+take if clipped else None,
-                        "nextRowOffset":next_row if next_row<total_rows else None,
-                        "nextColumnOffset":next_col if next_col<total_columns else None,
-                        "cellTextTruncated":clipped,"truncated":clipped or next_row<total_rows or next_col<total_columns})
-            return {"total":total,"offset":start,"blocks":blocks,
-                "next":start+len(blocks) if start+len(blocks)<total else None}
         if op == "create":
+            from docx import Document
             doc = Document()
             for line in a["text"].splitlines():
                 heading = re.match(r"^(#{1,6}) +(.+)$", line)
@@ -662,58 +591,135 @@ def run(a):
                 elif numbered: doc.add_paragraph(numbered.group(1), style="List Number")
                 else: doc.add_paragraph(line)
             doc.save(out)
-        if op == "edit":
-            from lxml import etree
+        else:
             with checked_zip(data) as z:
-                requested_part = a.get("part")
-                old, new = a["old"], a["new"]
-                if requested_part:
-                    if requested_part not in z.namelist() or not (requested_part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", requested_part)):
+                if op == "info":
+                    return docx_outline_text(z, include_outline=False)
+                if op == "outline":
+                    return docx_outline_text(z, start)
+                if op == "search":
+                    import xml.etree.ElementTree as ET
+                    compiled, max_results = compile_search_queries(a)
+                    hits = []
+                    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+                    parts = [n for n in sorted(z.namelist()) if n == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", n)]
+                    for part in parts:
+                        root = ET.fromstring(z.read(part).decode("utf-8"))
+                        for idx, p_el in enumerate(root.findall(".//w:p", ns)):
+                            txt = "".join(t.text or "" for t in p_el.findall(".//w:t", ns))
+                            if not txt:
+                                continue
+                            if any(rx.search(txt) for rx in compiled):
+                                hits.append({"part": part, "line": idx + 1, "text": txt[:350]})
+                                if len(hits) > max_results:
+                                    return {"matches": hits[:max_results], "truncated": True}
+                    return {"matches": hits, "truncated": False}
+                if op == "read":
+                    from docx import Document
+                    from docx.text.paragraph import Paragraph as DocParagraph
+                    from docx.table import Table
+                    doc = Document(src)
+                    blocks=[]
+                    total=0
+                    for block in doc.iter_inner_content():
+                        index=total
+                        total+=1
+                        if index<start or index>=start+count:
+                            continue
+                        if isinstance(block,DocParagraph):
+                            full=block.text
+                            text_offset=a.get("text_offset",0)
+                            text_limit=a.get("text_limit",12000)
+                            end=min(len(full),text_offset+text_limit)
+                            blocks.append({"type":"paragraph","index":index,"text":full[text_offset:end],
+                                "truncated":end<len(full),"textOffset":text_offset,"nextTextOffset":end if end<len(full) else None,
+                                "totalCharacters":len(full),"style":block.style.name if block.style else None})
+                        elif isinstance(block,Table):
+                            rows=[]
+                            clipped=False
+                            row_offset=a.get("table_row_offset",0)
+                            row_limit=a.get("table_row_limit",20)
+                            col_offset=a.get("table_column_offset",0)
+                            col_limit=a.get("table_column_limit",10)
+                            text_offset=a.get("text_offset",0)
+                            text_limit=a.get("text_limit",12000)
+                            all_rows=block.rows
+                            total_rows=len(all_rows)
+                            total_columns=len(block.columns)
+                            selected=all_rows[row_offset:row_offset+row_limit]
+                            # Reserve the same bounded character slice for each cell so
+                            # a large cell cannot consume later cells' pagination budget.
+                            ncols=min(col_limit,max(0,total_columns-col_offset))
+                            cell_count=max(1,len(selected)*ncols)
+                            take=min(text_limit,2000,max(1,12000//cell_count))
+                            for row in selected:
+                                cells=[]
+                                for cell in row.cells[col_offset:col_offset+col_limit]:
+                                    text=cell.text
+                                    cells.append(text[text_offset:text_offset+take])
+                                    clipped=clipped or len(text)>text_offset+take
+                                rows.append(cells)
+                            next_row=row_offset+len(rows)
+                            next_col=col_offset+ncols
+                            blocks.append({"type":"table","index":index,"rows":rows,"totalRows":total_rows,
+                                "totalColumns":total_columns,"rowOffset":row_offset,"columnOffset":col_offset,
+                                "textOffset":text_offset,"cellTextLimit":take,
+                                "nextTextOffset":text_offset+take if clipped else None,
+                                "nextRowOffset":next_row if next_row<total_rows else None,
+                                "nextColumnOffset":next_col if next_col<total_columns else None,
+                                "cellTextTruncated":clipped,"truncated":clipped or next_row<total_rows or next_col<total_columns})
+                    return {"total":total,"offset":start,"blocks":blocks,
+                        "next":start+len(blocks) if start+len(blocks)<total else None}
+                if op == "edit":
+                    from lxml import etree
+                    requested_part = a.get("part")
+                    old, new = a["old"], a["new"]
+                    if requested_part:
+                        if requested_part not in z.namelist() or not (requested_part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", requested_part)):
+                            raise ValueError("Unsupported document part")
+                        candidates = [requested_part]
+                    else:
+                        # Auto-search document body first, then headers and footers in order.
+                        hfs = sorted([n for n in z.namelist() if re.fullmatch(r"word/(header|footer)\d+\.xml", n)],
+                                     key=lambda n: (0 if "header" in n else 1, int(re.search(r"(\d+)", n).group(1))))
+                        candidates = ["word/document.xml"] + hfs
+                    chosen_part = None
+                    chosen_xml = None
+                    found = 0
+                    from_pretty = False
+                    for part in candidates:
+                        xml = z.read(part).decode("utf-8")
+                        c = xml.count(old)
+                        if c > 0:
+                            chosen_part, chosen_xml, found, from_pretty = part, xml, c, False
+                            break
+                        pretty = pretty_print_xml(xml)
+                        cp = pretty.count(old)
+                        if cp > 0:
+                            chosen_part, chosen_xml, found, from_pretty = part, pretty, cp, True
+                            break
+                    if chosen_part is None:
+                        raise ValueError("Search text not found in document XML (checked document, headers, and footers). Word may split text across XML runs; inspect with read_docx_xml.")
+                    if found != a["expected"]:
+                        raise ValueError(f"Unexpected XML match count (found {found}, expected {a['expected']}). Word may split text across XML runs; inspect with read_docx_xml.")
+                    replaced = chosen_xml.replace(old, new)
+                    updated = (compact_xml(replaced) if from_pretty else replaced).encode("utf-8")
+                    parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+                    tree = etree.fromstring(updated, parser)
+                    if tree.getroottree().docinfo.doctype: raise ValueError("DTD refused")
+                    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as target:
+                        for entry in z.infolist():
+                            target.writestr(entry, updated if entry.filename == chosen_part else z.read(entry))
+                if op == "xml":
+                    part = a.get("part", "word/document.xml")
+                    if not (part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", part)):
                         raise ValueError("Unsupported document part")
-                    candidates = [requested_part]
-                else:
-                    # Auto-search document body first, then headers and footers in order.
-                    hfs = sorted([n for n in z.namelist() if re.fullmatch(r"word/(header|footer)\d+\.xml", n)],
-                                 key=lambda n: (0 if "header" in n else 1, int(re.search(r"(\d+)", n).group(1))))
-                    candidates = ["word/document.xml"] + hfs
-                chosen_part = None
-                chosen_xml = None
-                found = 0
-                from_pretty = False
-                for part in candidates:
                     xml = z.read(part).decode("utf-8")
-                    c = xml.count(old)
-                    if c > 0:
-                        chosen_part, chosen_xml, found, from_pretty = part, xml, c, False
-                        break
-                    pretty = pretty_print_xml(xml)
-                    cp = pretty.count(old)
-                    if cp > 0:
-                        chosen_part, chosen_xml, found, from_pretty = part, pretty, cp, True
-                        break
-                if chosen_part is None:
-                    raise ValueError("Search text not found in document XML (checked document, headers, and footers). Word may split text across XML runs; inspect with read_docx_xml.")
-                if found != a["expected"]:
-                    raise ValueError(f"Unexpected XML match count (found {found}, expected {a['expected']}). Word may split text across XML runs; inspect with read_docx_xml.")
-                replaced = chosen_xml.replace(old, new)
-                updated = (compact_xml(replaced) if from_pretty else replaced).encode("utf-8")
-                parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
-                tree = etree.fromstring(updated, parser)
-                if tree.getroottree().docinfo.doctype: raise ValueError("DTD refused")
-                with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as target:
-                    for entry in z.infolist():
-                        target.writestr(entry, updated if entry.filename == chosen_part else z.read(entry))
-        if op == "xml":
-            with checked_zip(data) as z:
-                part = a.get("part", "word/document.xml")
-                if not (part == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", part)):
-                    raise ValueError("Unsupported document part")
-                xml = z.read(part).decode("utf-8")
-                text_out = pretty_print_xml(xml) if a.get("pretty", True) else xml
-                return {"part": part, "total": len(text_out), "pretty": bool(a.get("pretty", True)), "text": text_out[start:start + count]}
+                    text_out = pretty_print_xml(xml) if a.get("pretty", True) else xml
+                    return {"part": part, "total": len(text_out), "pretty": bool(a.get("pretty", True)), "text": text_out[start:start + count]}
     elif fmt == "xls":
-        import xlrd, xlwt
         if op in ("info", "read", "search"):
+            import xlrd
             book=xlrd.open_workbook(file_contents=data, on_demand=True)
             try:
                 names=book.sheet_names()
@@ -764,6 +770,7 @@ def run(a):
                     "note":"Legacy XLS cached values only; formulas and formatting are not returned."}
             finally: book.release_resources()
         if op == "create":
+            import xlwt
             book=xlwt.Workbook()
             for name,rows in a["sheets"].items():
                 sheet=book.add_sheet(name)

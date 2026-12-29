@@ -16,7 +16,7 @@ Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MC
 - **Desktop tools (56 model-visible):** files, search, diffs, archives, documents/spreadsheets/PDFs/SQLite, PowerShell/CMD/SSH sessions, isolated or explicitly approved signed-in browsers, diagnostics, and paired peers — each accepts an optional `computer` UUID when multiple PCs are linked.
 - **Review UI tools (2 app-only):** `review_status` and `terminal_review_decision`, backed by the static `ui://private-desktop/device-review-v9.html` resource served at the edge with zero Durable Object calls.
 
-**Enforced boundaries:** Each PC runs an isolated `desktop()` instance per linked account. Protected credential paths, approval cards, and local `settings.json` limits remain enforced on the PC; `review_required` actions wait for an explicit ChatGPT review decision before running. Closing the manager keeps linked ChatGPT access running in a visible console window (close it or press Ctrl+C to disconnect).
+**Enforced boundaries:** Each PC runs an isolated `desktop()` instance per linked account. Protected credential paths, approval cards, and local `settings.json` limits remain enforced on the PC; `review_required` actions wait for an explicit ChatGPT review decision before running. On configured builds, the ChatGPT console (`.runtime/PrivatePC-v2.exe public`) starts with Private Desktop and stays running when the manager closes; type `ui` in the console to focus or reopen the manager, or close the console (or press Ctrl+C) to disconnect. Its **Console activity → Detailed activity messages** setting (default enabled; legacy `compact` and `off` map to concise output) persists independently of approval mode and Private Tunnel, applies best-effort redaction (even in Unrestricted mode), hides sensitive interactive input, and keeps raw commands/results off disk.
 
 ---
 
@@ -40,7 +40,7 @@ Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MC
 
 ## 3. Authorize & Connect a Windows PC
 
-1. Open **Private Desktop**. From **Overview**, click **Open ChatGPT** (or select the **ChatGPT** tab).
+1. Open **Private Desktop**. From **Overview**, click **Go to ChatGPT tab** (or select the **ChatGPT** tab).
 2. Click **Link account**. Your browser opens Auth0 Universal Login (OAuth 2.1 + S256 PKCE, loopback callback `http://127.0.0.1:47833/callback`).
 3. Sign in with the dedicated reviewer account (verified email required). Confirm the displayed identity inside Private Desktop.
 4. Click **Shared folder** to open the new `Workspace\ChatGPT-<uuid>` folder.
