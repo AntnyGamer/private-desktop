@@ -275,8 +275,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private string publicNodePath = "";
     private bool publicHasPending;
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140, AccessibleName = "ChatGPT approval mode", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
+    private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 165, AccessibleName = "ChatGPT approval mode", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private bool syncingPublicMode;
+    private int lastPublicMode;
     private CardPanel publicCard;
     private Button publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
@@ -362,7 +363,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
         accounts.Visible = publicIds.Length > 0;
         string m = TextValue(message, "mode");
-        int targetMode = m == "routine" ? 1 : 0;
+        int targetMode = m == "unrestricted" ? 2 : m == "routine" ? 1 : 0;
+        lastPublicMode = targetMode;
         if (publicModeBox.SelectedIndex != targetMode) {
             syncingPublicMode = true;
             try { publicModeBox.SelectedIndex = targetMode; } finally { syncingPublicMode = false; }
@@ -1389,13 +1391,18 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             if (publicInfo.MaximumSize.Width != max) publicInfo.MaximumSize = new Size(max, 0);
         };
         Add(publicCard, publicInfo);
-        publicModeBox.Items.AddRange(new object[] { "Review mode", "Routine mode" });
+        publicModeBox.Items.AddRange(new object[] { "Review mode", "Routine mode", "Unrestricted mode" });
         publicModeBox.SelectedIndex = 0;
         publicModeBox.SelectedIndexChanged += delegate {
             if (syncingPublicMode || publicHost == null || publicModeBox.SelectedIndex < 0) return;
-            PublicAction(publicModeBox.SelectedIndex == 1 ? "mode:routine" : "mode:review");
+            if (publicModeBox.SelectedIndex == 2 && !Confirm("Unrestricted mode allows linked ChatGPT accounts to access this computer without local action or output approvals. Continue?")) {
+                syncingPublicMode = true;
+                try { publicModeBox.SelectedIndex = lastPublicMode; } finally { syncingPublicMode = false; }
+                return;
+            }
+            PublicAction(publicModeBox.SelectedIndex == 2 ? "mode:unrestricted" : publicModeBox.SelectedIndex == 1 ? "mode:routine" : "mode:review");
         };
-        tips.SetToolTip(publicModeBox, "Review asks before most actions. Routine auto-runs authorized file reads, edits, searches, and basic diagnostics.");
+        tips.SetToolTip(publicModeBox, "Review asks before most actions. Routine auto-runs authorized file reads, edits, searches, and basic diagnostics. Unrestricted removes local action and output approvals.");
         publicSharedBtn = ButtonOf("Shared folder", () => {
             if (!string.IsNullOrEmpty(publicWorkspace) && accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length)
                 Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
@@ -1958,7 +1965,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         bool loaded = !string.IsNullOrEmpty(root);
         bool ready = !busy && loaded && !statusUnavailable;
-        foreach (var button in actionButtons) button.Enabled = ready;
+        foreach (var button in actionButtons) {
+            if (button != saveDevicesBtn) button.Enabled = ready;
+        }
         refresh.Text = loaded ? "Refresh" : "Try again";
         refresh.AccessibleName = refresh.Text;
         refresh.Enabled = !busy && !refreshing;
