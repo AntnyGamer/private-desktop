@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export const computer = z.uuid().describe("Computer ID from list_computers. Ask which PC if ambiguous.");
 const target = { computer };
-const textName = z.string().max(160).regex(/^[\p{L}\p{N}_-][\p{L}\p{N} ._-]*\.(txt|md)$/iu)
+const textName = z.string().max(160).regex(/^[A-Za-z0-9_-][A-Za-z0-9 ._-]*\.([Tt][Xx][Tt]|[Mm][Dd])$/)
   .describe("One plain text or Markdown filename in this connection's shared folder.");
 export const inputs = {
   list_computers: z.strictObject({}),

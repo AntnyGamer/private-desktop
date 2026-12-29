@@ -61,6 +61,8 @@ function connect(link: Link) {
     // Idle guards would look like an active private session to the manager.
     try { return await perform(call, signal); } finally { closeGuardPool(); }
   }, connected => {
+    const changed = connected ? !online.has(link.id) : online.has(link.id);
+    if (!changed) return;
     if (connected) online.add(link.id); else online.delete(link.id);
     status();
   });

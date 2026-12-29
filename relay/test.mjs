@@ -279,6 +279,10 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
     assert.ok(def, `Missing tool ${name}`);
     assert.deepEqual(def.inputSchema, z.toJSONSchema(schema), `Schema drift on ${name}`);
   }
+  const namePattern = tools.find(tool => tool.name === "read_shared_text").inputSchema.properties.name.pattern;
+  assert.doesNotThrow(() => new RegExp(namePattern));
+  assert.equal(new RegExp(namePattern).test("NOTES.TXT"), true);
+  assert.equal(new RegExp(namePattern).test("../a.txt"), false);
   const badCases = [
     ["list_computers", { extra: 1 }],
     ["list_shared_files", { computer: busyPc.id, offset: -1 }],
