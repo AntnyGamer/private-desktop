@@ -10,6 +10,7 @@ class Helper {
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetConsoleMode(IntPtr handle, uint mode);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     static extern bool WriteConsoleW(IntPtr handle, string buffer, uint count, out uint written, IntPtr reserved);
     [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
@@ -241,14 +242,33 @@ class Helper {
         watcher.IsBackground = true;
         watcher.Start();
     }
-    static int Run(string program, string args, string[] launcher = null, string directory = null) {
+    static bool EnableConsoleColors() {
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"))) return false;
+        IntPtr handle = GetStdHandle(-11);
+        uint mode;
+        if (!GetConsoleMode(handle, out mode)) return false;
+        const uint enableVt = 0x0004;
+        if ((mode & enableVt) != 0) return true;
+        return SetConsoleMode(handle, mode | enableVt);
+    }
+    static int Run(string program, string args, string[] launcher = null, string directory = null, bool standaloneConsole = false) {
         OwnJob();
         if (launcher != null) WatchLauncher(launcher);
-        bool diagnosticConsole = launcher != null;
+        bool diagnosticConsole = launcher != null || standaloneConsole;
+        if (standaloneConsole) {
+            try { Console.Title = "Private Desktop \u2014 ChatGPT access"; } catch {}
+        }
         var info = new ProcessStartInfo(program, args) {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
+        if (standaloneConsole && EnableConsoleColors()) {
+            info.EnvironmentVariables["PRIVATE_PC_CONSOLE_COLOR"] = "1";
+        }
+        if (standaloneConsole) {
+            info.EnvironmentVariables.Remove("NODE_OPTIONS");
+            info.EnvironmentVariables.Remove("NODE_PATH");
+        }
         // Start the worker from a trusted folder and hold every ancestor of
         // the requested working directory until Windows has created the child.
         Process child;
@@ -270,11 +290,16 @@ class Helper {
             }
             var output = PumpOutput(p.StandardOutput.BaseStream, false, diagnosticConsole);
             var error = PumpOutput(p.StandardError.BaseStream, true, diagnosticConsole);
-            System.Threading.Tasks.Task.Run(async delegate {
-                try { await Pump(Console.OpenStandardInput(), p.StandardInput.BaseStream); }
-                catch {} finally { try { p.StandardInput.Close(); } catch {} }
-                if (diagnosticConsole) ConsoleCommands();
-            });
+            if (standaloneConsole) {
+                try { p.StandardInput.Close(); } catch {}
+                System.Threading.Tasks.Task.Run(delegate { ConsoleCommands(); });
+            } else {
+                System.Threading.Tasks.Task.Run(async delegate {
+                    try { await Pump(Console.OpenStandardInput(), p.StandardInput.BaseStream); }
+                    catch {} finally { try { p.StandardInput.Close(); } catch {} }
+                    if (diagnosticConsole) ConsoleCommands();
+                });
+            }
             p.WaitForExit();
             try { System.Threading.Tasks.Task.WaitAll(new [] {output, error}, 5000); } catch {}
             return p.ExitCode;
@@ -414,6 +439,11 @@ class Helper {
             if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
             if (args[0] == "peer") return Run(ResolveNodeExe(), "src/peer-host.ts", args);
             if (args[0] == "host") return Run(ResolveNodeExe(), "src/start.ts --desktop", args);
+            if (args[0] == "public") return Run(ResolveNodeExe(), "src/public-host.ts --console", null, null, true);
+            if (args[0] == "ui") {
+                var app = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "Private Desktop.exe"));
+                return File.Exists(app) && LaunchDetached(app) ? 0 : 1;
+            }
             if (args[0] == "guarded-session" && args.Length == 4) return Run(args[1], args[2], null, args[3]);
         } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
         return 2;

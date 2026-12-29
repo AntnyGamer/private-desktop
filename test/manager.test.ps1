@@ -85,7 +85,7 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         }
     } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
     if($isAdmin){
         Write-Host 'Skipped WinForms UI checks: Private Desktop intentionally refuses elevated sessions.'

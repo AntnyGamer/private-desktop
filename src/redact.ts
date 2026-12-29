@@ -1,0 +1,98 @@
+// Pure, side-effect-free redaction and sensitive-data detection helpers.
+// Sensitive-data detection is intentionally best-effort.
+
+const nonSecretCodeTokens = new Set([
+  "string", "number", "boolean", "null", "undefined", "unknown", "any", "void", "never", "object",
+  "true", "false", "this", "self", "none", "optional", "required", "readonly", "const", "let", "var",
+  "await", "async", "new", "return", "typeof", "yield",
+  "redacted", "[redacted]"
+]);
+
+const redactTrigger = /[:=]|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-|Bearer\s|Basic\s|BEGIN /i;
+
+export function redactText(value: string): string {
+  if (!redactTrigger.test(value)) return value;
+  return value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi, "[private key removed]")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{10,}/g, "[redacted]")
+    .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]")
+    .replace(/(\b(?:set-)?cookie["']?\s*:\s*)[^\r\n]+/gi, "$1[redacted]")
+    .replace(/((?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|password|passwd|secret)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;}"'()[\]{}]+))/gi,
+      (full, prefix: string, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, source: string) => {
+        const raw = dq ?? sq ?? bare ?? "";
+        if (!raw) return full;
+        // Preserve ordinary source-code type annotations, keywords, member lookups, and calls.
+        if (bare !== undefined) {
+          const lower = bare.toLowerCase();
+          if (nonSecretCodeTokens.has(lower)) return full;
+          if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && source[offset + full.length] === "(") return full;
+          if (/^(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && !/^[A-Za-z0-9_-]{20,}$/.test(bare)) return full;
+          if (/^(?:process\.env|import\.meta|z\.|this\.|args\.|req\.|ctx\.|env\.|options\.|config\.|policy\.)/i.test(bare)) return full;
+          if (lower === "password" || lower === "token" || lower === "secret") return full;
+          if (bare.length < 6 && !/password|passwd/i.test(prefix)) return full;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(bare) && bare.length < 16 && !/\d/.test(bare) && prefix.includes(":") && !/password|passwd/i.test(prefix)) return full;
+        }
+        if ((dq !== undefined || sq !== undefined) && raw.length < 6 && !/password|passwd/i.test(prefix)) return full;
+        return prefix + "[redacted]";
+      });
+}
+
+const sensitiveTextRe = /(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|asplaintext|encodedcommand|sshpass|auth\s+token|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|https?:\/\/[^/\s]+:[^@\s]+@)/i;
+
+export function isSensitiveText(value: string): boolean {
+  return sensitiveTextRe.test(value);
+}
+
+const sensitivePathTokenRe = /(?:^|[\s"'\\/])(?:\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[A-Za-z0-9_-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.netrc|\.git-credentials|\.npmrc|login data|web data|wallet\.dat|auth\.json|credentials\.json|token[A-Za-z0-9._-]*\.json)(?=$|[\s"'\\/])|\.(?:pem|key|pfx|p12|dpapi)(?=$|[\s"'\\/])/i;
+
+export function isSensitivePath(value: string): boolean {
+  return sensitivePathTokenRe.test(value);
+}
+
+export function isSensitiveCommand(command: string): boolean {
+  return sensitiveTextRe.test(command) || sensitivePathTokenRe.test(command);
+}
+
+const sensitiveFieldRe = /(?:password|passwd|passphrase|pin|otp|2fa|mfa|totp|verification|security.?code|recovery|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|auth|bearer|token|cvv|cvc|ssn|routing|card.?number|credit.?card|debit.?card|credential|cookie|session)/i;
+
+export function isSensitiveField(label?: string, context?: string, role?: string): boolean {
+  return sensitiveFieldRe.test([label, context, role].filter(Boolean).join(" "));
+}
+
+const consoleExtraKvRe = /((?:connection[_-]?string|private[_-]?key|access[_-]?key|passphrase|client[_-]?secret|session[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|proof)["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;}"'()[\]{}]+))/gi;
+const cliSecretFlagRe = /((?:^|\s)--?(?:password|passwd|passphrase|token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|bearer)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+const urlUserInfoRe = /(https?:\/\/)[^/\s@:]+:[^/\s@]+@/gi;
+const jwtRe = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g;
+const curlUserFlagRe = /(\b(?:curl|wget)\b[^\r\n]*?(?:-u|--user)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+const sshpassFlagRe = /(\bsshpass\b[^\r\n]*?(?:-p|--password)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+
+/** Always redacts recognized secrets for local console display, even in Unrestricted mode. */
+export function redactConsoleText(value: string): string {
+  if (!value) return value;
+  return redactText(value)
+    .replace(urlUserInfoRe, "$1[redacted]@")
+    .replace(jwtRe, "[redacted]")
+    .replace(consoleExtraKvRe, "$1[redacted]")
+    .replace(cliSecretFlagRe, "$1[redacted]")
+    .replace(curlUserFlagRe, "$1[redacted]")
+    .replace(sshpassFlagRe, "$1[redacted]");
+}
+
+const sensitiveUrlParamRe = /(?:token|key|code|secret|auth|sig|signature|password|passwd|session|cookie|credential|state|nonce|jwt)/i;
+
+export function sanitizeConsoleUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      u.username = "";
+      u.password = "";
+      u.host = "[redacted]@" + u.host;
+    }
+    for (const key of [...u.searchParams.keys()]) {
+      if (sensitiveUrlParamRe.test(key)) u.searchParams.set(key, "[redacted]");
+    }
+    if (u.hash && isSensitiveText(u.hash)) u.hash = "#[redacted]";
+    return redactConsoleText(u.href);
+  } catch {
+    return redactConsoleText(rawUrl);
+  }
+}

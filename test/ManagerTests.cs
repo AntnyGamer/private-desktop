@@ -97,6 +97,7 @@ internal static class ManagerTests
         tabs.SelectedTab = chatGptTab; Application.DoEvents();
         Check(!Field<Button>("publicLinkBtn").Enabled && !Field<Button>("publicSharedBtn").Enabled &&
             !Field<Button>("publicRevokeBtn").Enabled && !Field<ComboBox>("publicModeBox").Enabled &&
+            !Field<ComboBox>("publicLogBox").Enabled &&
             Field<Button>("publicUnconfiguredTunnelBtn").Visible,
             "Unconfigured ChatGPT tab did not report unavailable state cleanly.");
         tabs.SelectedTab = overviewTab; Application.DoEvents();
@@ -109,7 +110,21 @@ internal static class ManagerTests
         app.Size = prevSize; Application.DoEvents();
 
         SetField("publicHostConfigured", true);
-        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"standard\",\"logSeq\":0}");
+        var publicLogBox = Field<ComboBox>("publicLogBox");
+        Check(publicLogBox.Items.Count == 3 && publicLogBox.SelectedIndex == 1,
+            "ChatGPT console logging dropdown did not default to Standard.");
+        SetField("publicLogSeq", 2);
+        CallMethod("ApplyPublicLogSelection", 2);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"off\",\"logSeq\":1}");
+        Check(publicLogBox.SelectedIndex == 2,
+            "Stale status reverted in-flight ChatGPT console logging selection.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":2}");
+        Check(publicLogBox.SelectedIndex == 2 && Field<int>("lastPublicLog") == 2 && Field<int>("pendingPublicLog") == -1,
+            "Authoritative logLevel response did not sync ChatGPT console logging dropdown.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"standard\",\"logSeq\":2}");
+        Check(publicLogBox.SelectedIndex == 1 && Field<ComboBox>("publicModeBox").SelectedIndex == 0,
+            "ChatGPT console logging did not remain independent of approval mode.");
         Check(Field<ComboBox>("accounts").Items.Count == 2 &&
             Field<Label>("overviewChatGptState").Text.Contains("1 of 2 online") &&
             Field<Label>("overviewChatGptDetail").Text.Contains("all linked accounts") &&
@@ -167,21 +182,25 @@ internal static class ManagerTests
         Until(() => !Field<bool>("busy") && Field<DataGridView>("devices").Rows.Count == 2,"Existing devices did not load.");
         var grid = Field<DataGridView>("devices");
         Check(Convert.ToString(grid.Rows[0].Cells["transport"].Value)=="Direct" && Convert.ToString(grid.Rows[1].Cells["transport"].Value)=="SSH","Device types incorrect.");
-        int saveBtnFlips = 0, refreshBtnFlips = 0;
+        int saveBtnFlips = 0, refreshBtnFlips = 0, logBoxFlips = 0;
         var saveDevicesButton = Field<Button>("saveDevicesBtn");
         var refreshButton = Field<Button>("refresh");
+        var publicLogControl = Field<ComboBox>("publicLogBox");
         EventHandler countSave = delegate { saveBtnFlips++; };
         EventHandler countRefresh = delegate { refreshBtnFlips++; };
+        EventHandler countLogBox = delegate { logBoxFlips++; };
         saveDevicesButton.EnabledChanged += countSave;
         refreshButton.EnabledChanged += countRefresh;
+        publicLogControl.EnabledChanged += countLogBox;
         try {
             var passivePoll = (Task)CallMethod("RefreshStatus", false, false);
             Until(() => passivePoll.IsCompleted && !Field<bool>("refreshing"), "Passive poll did not complete.");
-            Check(saveBtnFlips == 0 && refreshBtnFlips == 0,
-                "Passive background poll toggled button Enabled state (save=" + saveBtnFlips + ", refresh=" + refreshBtnFlips + ").");
+            Check(saveBtnFlips == 0 && refreshBtnFlips == 0 && logBoxFlips == 0,
+                "Passive background poll toggled Enabled state (save=" + saveBtnFlips + ", refresh=" + refreshBtnFlips + ", logBox=" + logBoxFlips + ").");
         } finally {
             saveDevicesButton.EnabledChanged -= countSave;
             refreshButton.EnabledChanged -= countRefresh;
+            publicLogControl.EnabledChanged -= countLogBox;
         }
         grid.Rows[1].Cells["name"].Value = "Work Laptop";
         Check(devicesTab.Text == "Devices \u2022", "Devices dirty dot did not appear.");

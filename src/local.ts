@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { backupCorruptSettings, blocked, validateSettings } from "./settings-policy.ts";
 import { buildRestrictedPath, buildTerminalEnv, getBaseSystemEnv } from "./env.ts";
 import { helperExePath, ripgrepDirPath } from "./runtime-config.ts";
+import { redactText } from "./redact.ts";
 
 const unrestrictedContext = new AsyncLocalStorage<boolean>();
 export function isUnrestricted(): boolean {
@@ -57,37 +58,8 @@ export class ApprovalFailure extends Refusal {
   readonly reason:"expired"|"declined"|"cancelled";
   constructor(reason:ApprovalFailure["reason"],message:string){super(message);this.reason=reason;}
 }
-const nonSecretCodeTokens = new Set([
-  "string", "number", "boolean", "null", "undefined", "unknown", "any", "void", "never", "object",
-  "true", "false", "this", "self", "none", "optional", "required", "readonly", "const", "let", "var",
-  "await", "async", "new", "return", "typeof", "yield",
-  "redacted", "[redacted]"
-]);
-const redactTrigger = /[:=]|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza|Bearer\s|Basic\s|BEGIN /i;
 export function redact(value: string) {
-  if (isUnrestricted() || !redactTrigger.test(value)) return value;
-  return value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi,"[private key removed]")
-    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza)[A-Za-z0-9_-]{10,}/g,"[redacted]")
-    .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi,"$1[redacted]")
-    .replace(/(\b(?:set-)?cookie["']?\s*:\s*)[^\r\n]+/gi,"$1[redacted]")
-    .replace(/((?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|password|passwd|secret)["']?\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[redacted\])(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;}"'()[\]{}]+))/gi,
-      (full, prefix: string, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, source: string) => {
-        const raw = dq ?? sq ?? bare ?? "";
-        if (!raw) return full;
-        // Preserve ordinary source-code type annotations, keywords, member lookups, and calls.
-        if (bare !== undefined) {
-          const lower = bare.toLowerCase();
-          if (nonSecretCodeTokens.has(lower)) return full;
-          if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && source[offset + full.length] === "(") return full;
-          if (/^(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*$/.test(bare) && !/^[A-Za-z0-9_-]{20,}$/.test(bare)) return full;
-          if (/^(?:process\.env|import\.meta|z\.|this\.|args\.|req\.|ctx\.|env\.|options\.|config\.|policy\.)/i.test(bare)) return full;
-          if (lower === "password" || lower === "token" || lower === "secret") return full;
-          if (bare.length < 6 && !/password|passwd/i.test(prefix)) return full;
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(bare) && bare.length < 16 && !/\d/.test(bare) && prefix.includes(":") && !/password|passwd/i.test(prefix)) return full;
-        }
-        if ((dq !== undefined || sq !== undefined) && raw.length < 6 && !/password|passwd/i.test(prefix)) return full;
-        return prefix + "[redacted]";
-      });
+  return isUnrestricted() ? value : redactText(value);
 }
 const windowsTransientRenameErrors = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Rename with bounded backoff for transient Windows AV/indexer locks; never retries dirs or read-only files. */

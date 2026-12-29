@@ -16,6 +16,7 @@ test("configured drives and aliases allow ordinary absolute paths but protect se
   await mkdir(join(app,"src"),{recursive:true});await mkdir(join(app,"Workspace"));await mkdir(extra);
   t.after(()=>rm(dir,{recursive:true,force:true}));
   await copyFile(join(base,"src","local.ts"),join(app,"src","local.ts"));
+  await copyFile(join(base,"src","redact.ts"),join(app,"src","redact.ts"));
   await copyFile(join(base,"src","env.ts"),join(app,"src","env.ts"));
   await copyFile(join(base,"src","settings-policy.ts"),join(app,"src","settings-policy.ts"));
   await copyFile(join(base,"src","runtime-config.ts"),join(app,"src","runtime-config.ts"));

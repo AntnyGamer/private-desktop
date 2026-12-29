@@ -6,9 +6,11 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
@@ -219,7 +221,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly Label overviewChatGptState = new Label(), overviewChatGptDetail = new Label();
     private readonly Label overviewTunnelState = new Label(), overviewTunnelDetail = new Label(), overviewAppMeta = new Label();
     private readonly Label publicStatusState = new Label(), publicEmptyLabel = new Label(), publicSharedPathLabel = new Label();
-    private readonly Label publicModeSummary = new Label(), publicUnrestrictedNote = new Label(), settingsApplyNote = new Label();
+    private readonly Label publicModeSummary = new Label(), publicLogSummary = new Label(), publicUnrestrictedNote = new Label(), settingsApplyNote = new Label();
     private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
@@ -379,22 +381,30 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     // Reuse a warm pwsh.exe controller across actions and status polls to avoid
     // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
-    private Process controllerProcess, publicHost;
+    private Process controllerProcess;
+    private NamedPipeClientStream publicPipe;
+    private StreamWriter publicPipeWriter;
+    private readonly object publicPipeLock = new object();
+    private int publicPipeGen, publicConsolePid;
+    private bool publicHostConnected, publicHostStarting;
     private string publicNodePath = "";
     private bool publicHostConfigured, publicHostExited, publicHasPending;
     private int publicOnlineCount;
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "Linked ChatGPT accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT approval mode for all linked accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private bool syncingPublicMode, syncingAccounts;
+    private readonly ComboBox publicLogBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT console logging level", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
+    private bool syncingPublicMode, syncingPublicLog, syncingAccounts;
     private int lastPublicMode, pendingPublicMode = -1, publicModeSeq, ackedPublicModeSeq;
+    private int lastPublicLog = 1, pendingPublicLog = -1, publicLogSeq, ackedPublicLogSeq;
     private CardPanel publicUnrestrictedBanner;
     private Button publicLinkBtn, publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
     private string publicWorkspace;
     private Label publicInfo;
     private const string PublicSetupHint = "Open the ChatGPT tab to link your ChatGPT account and get started.";
+    private const string PublicPipePrefix = @"\\.\pipe\PrivatePD-Public-";
 
-    private void StopPublicConsole()
+    private void StopLegacyPublicConsole()
     {
         if (string.IsNullOrEmpty(root)) return;
         string pidPath = Path.Combine(root, ".runtime", "public-console.json");
@@ -417,17 +427,148 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         } catch {}
         try { File.Delete(pidPath); } catch {}
     }
-    private void LaunchPublicConsole()
+    private bool TryReadPublicConsoleDescriptor(out int pid, out string pipeName, out string token)
     {
-        if (string.IsNullOrEmpty(publicNodePath) || string.IsNullOrEmpty(root)) return;
+        pid = 0; pipeName = ""; token = "";
+        if (string.IsNullOrEmpty(root)) return false;
+        string path = Path.Combine(root, ".runtime", "public-console.dpapi");
         try {
-            var psi = new ProcessStartInfo(publicNodePath, "src/public-host.ts --console") {
-                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = false
-            };
+            if (!File.Exists(path)) return false;
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
+            string cipher = File.ReadAllText(path, Encoding.UTF8).Trim();
+            if (cipher.Length == 0 || cipher.Length > 16384) return false;
+            byte[] plain = ProtectedData.Unprotect(Convert.FromBase64String(cipher), null, DataProtectionScope.CurrentUser);
+            string json;
+            try { json = Encoding.UTF8.GetString(plain); } finally { Array.Clear(plain, 0, plain.Length); }
+            var data = Json.Deserialize<Dictionary<string, object>>(json);
+            if (data == null) return false;
+            int.TryParse(TextValue(data, "pid"), out pid);
+            pipeName = TextValue(data, "pipe");
+            token = TextValue(data, "token");
+            if (pipeName.StartsWith(PublicPipePrefix, StringComparison.Ordinal) &&
+                pipeName.Length == PublicPipePrefix.Length + 32 &&
+                pipeName.Substring(PublicPipePrefix.Length).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) &&
+                token.Length >= 24 && token.Length <= 128) {
+                return true;
+            }
+        } catch {}
+        pid = 0; pipeName = ""; token = "";
+        return false;
+    }
+    private bool LaunchPublicConsole()
+    {
+        if (string.IsNullOrEmpty(root)) return false;
+        try {
+            string helperExe = Path.Combine(root, ".runtime", "PrivatePC-v2.exe");
+            ProcessStartInfo psi;
+            if (File.Exists(helperExe)) {
+                psi = new ProcessStartInfo(helperExe, "public") {
+                    WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = false
+                };
+            } else if (!string.IsNullOrEmpty(publicNodePath)) {
+                psi = new ProcessStartInfo(publicNodePath, "src/public-host.ts --console") {
+                    WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = false
+                };
+            } else {
+                return false;
+            }
             psi.EnvironmentVariables.Remove("NODE_OPTIONS");
             psi.EnvironmentVariables.Remove("NODE_PATH");
             Process.Start(psi);
-        } catch {}
+            return true;
+        } catch { return false; }
+    }
+    private void DetachPublicHost()
+    {
+        System.Threading.Interlocked.Increment(ref publicPipeGen);
+        NamedPipeClientStream pipe;
+        StreamWriter writer;
+        lock (publicPipeLock) {
+            pipe = publicPipe;
+            writer = publicPipeWriter;
+            publicPipe = null;
+            publicPipeWriter = null;
+            publicHostConnected = false;
+            publicHostStarting = false;
+        }
+        try { if (writer != null) writer.Dispose(); } catch {}
+        try { if (pipe != null) pipe.Dispose(); } catch {}
+    }
+    private bool TrySendPublicRaw(string line)
+    {
+        lock (publicPipeLock) {
+            if (publicPipeWriter == null || publicPipe == null || !publicPipe.IsConnected) return false;
+            try { publicPipeWriter.WriteLine(line); return true; } catch { return false; }
+        }
+    }
+    private async Task<bool> ConnectAndListenPublicPipeAsync(int gen, int timeoutMs)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!controllerDisposed && gen == publicPipeGen && DateTime.UtcNow <= deadline) {
+            int pid; string pipeName; string token;
+            if (TryReadPublicConsoleDescriptor(out pid, out pipeName, out token)) {
+                string shortName = pipeName.Substring(@"\\.\pipe\".Length);
+                NamedPipeClientStream client = null;
+                StreamWriter writer = null;
+                StreamReader reader = null;
+                try {
+                    client = new NamedPipeClientStream(".", shortName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                    client.Connect(300);
+                    writer = new StreamWriter(client, new UTF8Encoding(false), 1024, true) { AutoFlush = true };
+                    reader = new StreamReader(client, Encoding.UTF8, false, 4096, true);
+                    writer.WriteLine(Json.Serialize(new Dictionary<string, string> { { "auth", token } }));
+                    string firstLine = await reader.ReadLineAsync();
+                    if (firstLine != null && gen == publicPipeGen && !controllerDisposed) {
+                        lock (publicPipeLock) {
+                            if (gen != publicPipeGen || controllerDisposed) {
+                                try { writer.Dispose(); } catch {}
+                                try { reader.Dispose(); } catch {}
+                                try { client.Dispose(); } catch {}
+                                return false;
+                            }
+                            publicPipe = client;
+                            publicPipeWriter = writer;
+                            publicConsolePid = pid;
+                            publicHostConnected = true;
+                            publicHostStarting = false;
+                        }
+                        if (IsHandleCreated && !controllerDisposed) {
+                            try { BeginInvoke((Action)(() => { if (gen == publicPipeGen && !controllerDisposed) PublicMessage(firstLine); })); }
+                            catch (InvalidOperationException) {}
+                        }
+                        var listener = Task.Run(async () => {
+                            try {
+                                string line;
+                                while (!controllerDisposed && gen == publicPipeGen && (line = await reader.ReadLineAsync()) != null) {
+                                    string captured = line;
+                                    if (IsHandleCreated && !controllerDisposed) {
+                                        try { BeginInvoke((Action)(() => { if (gen == publicPipeGen && !controllerDisposed) PublicMessage(captured); })); }
+                                        catch (InvalidOperationException) { break; }
+                                    }
+                                }
+                            } catch {}
+                            finally {
+                                try { reader.Dispose(); } catch {}
+                                if (gen == publicPipeGen && !controllerDisposed) {
+                                    DetachPublicHost();
+                                    if (IsHandleCreated && !controllerDisposed) {
+                                        try { BeginInvoke((Action)(() => { if (!controllerDisposed) ResetPublicHostState(true); })); }
+                                        catch (InvalidOperationException) {}
+                                    }
+                                }
+                            }
+                        });
+                        return true;
+                    }
+                } catch {}
+                try { if (writer != null) writer.Dispose(); } catch {}
+                try { if (reader != null) reader.Dispose(); } catch {}
+                try { if (client != null) client.Dispose(); } catch {}
+            }
+            await Task.Delay(150);
+        }
+        return false;
     }
 
     private static string PublicModeName(int index)
@@ -440,6 +581,20 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (index == 1) return "Auto-runs authorized file reads, edits, searches, basic diagnostics, and local opt-ins. Still asks before destructive, arbitrary shell, or sensitive actions.";
         return "Asks in ChatGPT before most actions and sensitive output sharing (default).";
     }
+    private static string LogLevelName(int index)
+    {
+        return index == 2 ? "Detailed" : index == 0 ? "Off" : "Standard";
+    }
+    private static string LogLevelWireName(int index)
+    {
+        return index == 2 ? "detailed" : index == 0 ? "off" : "standard";
+    }
+    private static string LogLevelDescription(int index)
+    {
+        if (index == 2) return "Shows commands, relevant tool arguments, results, exit codes and durations in the console only. Sensitive-information detection is best-effort; interactive input is hidden and nothing raw is saved to disk.";
+        if (index == 0) return "Shows only essential connection status and errors in the ChatGPT console.";
+        return "Shows concise tool activity, approval decisions, execution status and errors (default).";
+    }
     private string SelectedPublicId()
     {
         return accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length ? publicIds[accounts.SelectedIndex] : "";
@@ -449,6 +604,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (publicModeBox.SelectedIndex == index) return;
         syncingPublicMode = true;
         try { publicModeBox.SelectedIndex = index; } finally { syncingPublicMode = false; }
+    }
+    private void ApplyPublicLogSelection(int index)
+    {
+        if (publicLogBox.SelectedIndex == index) return;
+        syncingPublicLog = true;
+        try { publicLogBox.SelectedIndex = index; } finally { syncingPublicLog = false; }
     }
     private void InvalidateTabLayout(TabPage page)
     {
@@ -464,12 +625,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private void UpdatePublicSummary()
     {
         int selectedMode = publicModeBox.SelectedIndex >= 0 ? publicModeBox.SelectedIndex : (pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode);
+        int selectedLog = publicLogBox.SelectedIndex >= 0 ? publicLogBox.SelectedIndex : (pendingPublicLog >= 0 ? pendingPublicLog : lastPublicLog);
         string modeName = PublicModeName(selectedMode);
         bool chatGptChanged = false, overviewChanged = false;
         bool showBanner = publicHostConfigured && selectedMode == 2;
         if (publicUnrestrictedBanner != null) chatGptChanged |= SetVisible(publicUnrestrictedBanner, showBanner);
         if (publicUnrestrictedNote != null) chatGptChanged |= SetVisible(publicUnrestrictedNote, showBanner);
         chatGptChanged |= SetText(publicModeSummary, PublicModeDescription(selectedMode));
+        chatGptChanged |= SetText(publicLogSummary, LogLevelDescription(selectedLog));
         if (publicUnconfiguredTunnelBtn != null) chatGptChanged |= SetVisible(publicUnconfiguredTunnelBtn, !publicHostConfigured);
 
         Color dot, halo, fg;
@@ -491,15 +654,20 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             heading = "Not configured in this build";
             summary = "This source build does not include a public ChatGPT relay configuration (src\\public-release.json). Use the Private Tunnel tab to connect with your own OpenAI tunnel, or install a configured public build.";
             overviewDetail = "Public relay linking is not configured in this build. Use Private Tunnel below to connect with your own OpenAI tunnel.";
+        } else if (publicHostStarting) {
+            dot = Accent; halo = AccentSoft; fg = Accent;
+            heading = "Starting ChatGPT console\u2026";
+            summary = "Launching or attaching to the ChatGPT console window. Type ui there anytime to bring this window forward.";
+            overviewDetail = summary;
         } else if (publicHostExited) {
             dot = Danger; halo = DangerSoft; fg = Danger;
-            heading = "ChatGPT access stopped";
-            summary = "Reopen Private Desktop to restore linked ChatGPT connections.";
+            heading = "ChatGPT console stopped";
+            summary = "Reopen Private Desktop to restart the ChatGPT console and restore linked connections.";
             overviewDetail = summary;
         } else if (publicHasPending) {
             dot = WarningInk; halo = WarningSoft; fg = WarningInk;
             heading = "Pending revocation";
-            summary = "Access stopped locally. Closing this window opens a console to finish revocation when online.";
+            summary = "Access stopped locally. The ChatGPT console finishes revocation when online; type ui there to reopen this manager.";
             overviewDetail = "Approval mode: " + modeName + " (all linked ChatGPT accounts). " + summary;
         } else if (publicIds.Length == 0) {
             dot = Color.FromArgb(100, 116, 139); halo = Color.FromArgb(241, 245, 249); fg = Ink;
@@ -512,13 +680,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             heading = publicIds.Length == 1
                 ? "Connected (online)"
                 : "Connected \u2014 " + publicOnlineCount + " of " + publicIds.Length + " online";
-            summary = "Closing this window keeps ChatGPT access running in a console window. Close the console or press Ctrl+C to disconnect.";
+            summary = "The ChatGPT console runs in its own window. Type ui there to focus or reopen this manager, or close the console (or press Ctrl+C) to disconnect.";
             overviewDetail = publicIds.Length + " linked " + acctWord + "  \u2022  Approval mode: " + modeName + " (all linked accounts on this PC).";
         } else {
             dot = Accent; halo = AccentSoft; fg = Accent;
             string acctWord = publicIds.Length == 1 ? "account" : "accounts";
             heading = publicIds.Length == 1 ? "Linked (offline \u2014 connecting)" : publicIds.Length + " linked " + acctWord + " (offline)";
-            summary = "Waiting to connect to the ChatGPT relay. Closing this window keeps ChatGPT access running in a console window.";
+            summary = "Waiting to connect to the ChatGPT relay. Type ui in the ChatGPT console to focus or reopen this manager.";
             overviewDetail = "Approval mode: " + modeName + " (all linked accounts on this PC). Checking relay connection automatically.";
         }
 
@@ -577,29 +745,28 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private void ResetPublicHostState(bool exited)
     {
         publicHostExited = exited;
+        publicHostStarting = false;
         publicHasPending = false;
         publicOnlineCount = 0;
         publicIds = new string[0];
         publicWorkspace = "";
         publicModeSeq = ackedPublicModeSeq = 0;
         pendingPublicMode = -1;
+        publicLogSeq = ackedPublicLogSeq = 0;
+        pendingPublicLog = -1;
         ApplyPublicModeSelection(lastPublicMode);
+        ApplyPublicLogSelection(lastPublicLog);
         UpdatePublicSummary();
         UpdateModeVisibility();
         UpdateButtons();
     }
     private bool PublicAction(string action)
     {
-        var proc = publicHost;
-        if (proc == null) {
+        if (!TrySendPublicRaw(action)) {
             ShowError("Reopen Private Desktop to restore ChatGPT connections.");
             return false;
         }
-        try { proc.StandardInput.WriteLine(action); return true; }
-        catch {
-            ShowError("Reopen Private Desktop to restore ChatGPT connections.");
-            return false;
-        }
+        return true;
     }
     private void PublicMessage(string line)
     {
@@ -654,6 +821,21 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             pendingPublicMode = -1;
             ApplyPublicModeSelection(targetMode);
         }
+        if (message.ContainsKey("logLevel")) {
+            string lv = TextValue(message, "logLevel");
+            int targetLog = lv == "detailed" ? 2 : lv == "off" ? 0 : 1;
+            int logSeqVal = 0;
+            object logSeqObj;
+            if (message.TryGetValue("logSeq", out logSeqObj) && logSeqObj != null) {
+                int.TryParse(Convert.ToString(logSeqObj), out logSeqVal);
+            }
+            if (logSeqVal >= publicLogSeq) {
+                if (logSeqVal > ackedPublicLogSeq) ackedPublicLogSeq = logSeqVal;
+                lastPublicLog = targetLog;
+                pendingPublicLog = -1;
+                ApplyPublicLogSelection(targetLog);
+            }
+        }
         publicHasPending = TextValue(message, "pending") != "0";
         if (publicIds.Length == 0 && !publicHasPending && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
             notice.Text = PublicSetupHint;
@@ -671,62 +853,66 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (node.Length == 0) {
             publicHostConfigured = false;
             publicHostExited = false;
+            publicHostStarting = false;
             UpdatePublicSummary();
             UpdateModeVisibility();
             return false;
         }
-        if (publicHost != null) return true;
+        if (publicHostConnected || publicHostStarting) return true;
         publicNodePath = node;
         publicHostConfigured = true;
         publicHostExited = false;
+        publicHostStarting = true;
         publicModeSeq = ackedPublicModeSeq = 0;
         pendingPublicMode = -1;
-        StopPublicConsole();
+        publicLogSeq = ackedPublicLogSeq = 0;
+        pendingPublicLog = -1;
+        int gen = System.Threading.Interlocked.Increment(ref publicPipeGen);
         UpdatePublicSummary();
         UpdateModeVisibility();
-        try {
-            var proc = new Process { StartInfo = new ProcessStartInfo(node, "src/public-host.ts") {
-                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8
-            } };
-            proc.StartInfo.EnvironmentVariables.Remove("NODE_OPTIONS");
-            proc.StartInfo.EnvironmentVariables.Remove("NODE_PATH");
-            proc.OutputDataReceived += (sender, e) => {
-                if (controllerDisposed || !IsHandleCreated) return;
-                try { BeginInvoke((Action)(() => {
-                    if (proc != publicHost || controllerDisposed) return;
-                    if (e.Data == null) {
-                        publicHost = null;
-                        try { proc.Dispose(); } catch {}
+        UpdateButtons();
+        Task.Run(async () => {
+            // Attach seamlessly to an already-running ChatGPT console before launching a new one.
+            if (await ConnectAndListenPublicPipeAsync(gen, 450)) return;
+            if (controllerDisposed || gen != publicPipeGen) return;
+            StopLegacyPublicConsole();
+            if (!LaunchPublicConsole()) {
+                if (gen == publicPipeGen && !controllerDisposed && IsHandleCreated) {
+                    try { BeginInvoke((Action)(() => {
+                        if (gen != publicPipeGen || controllerDisposed) return;
                         ResetPublicHostState(true);
-                        return;
-                    }
-                    PublicMessage(e.Data);
-                })); } catch (InvalidOperationException) {}
-            };
-            proc.Start();
-            publicHost = proc;
-            proc.BeginOutputReadLine();
-            return true;
-        } catch {
-            publicHost = null;
-            ResetPublicHostState(true);
-            SetText(publicInfo, "Cannot start ChatGPT access. Repair this installation.");
-            return false;
-        }
-    }
-    private void StopPublicHost()
-    {
-        var proc = publicHost;
-        publicHost = null;
-        if (proc == null) return;
-        try { proc.StandardInput.Close(); } catch {}
-        try {
-            if (!proc.WaitForExit(1500)) {
-                try { proc.Kill(); proc.WaitForExit(500); } catch {}
+                        SetText(publicInfo, "Cannot start ChatGPT console. Repair this installation.");
+                    })); } catch (InvalidOperationException) {}
+                }
+                return;
             }
-        } catch {}
-        proc.Dispose();
+            if (ShowInTaskbar && Opacity > 0 && IsHandleCreated && !controllerDisposed) {
+                try { BeginInvoke((Action)(() => { if (!controllerDisposed) BringToForeground(); })); }
+                catch (InvalidOperationException) {}
+            }
+            if (await ConnectAndListenPublicPipeAsync(gen, 12000)) return;
+            if (gen == publicPipeGen && !controllerDisposed && IsHandleCreated) {
+                try { BeginInvoke((Action)(() => {
+                    if (gen != publicPipeGen || controllerDisposed) return;
+                    ResetPublicHostState(true);
+                })); } catch (InvalidOperationException) {}
+            }
+        });
+        return true;
+    }
+    private async Task<bool> RestartPublicHostAsync(string node)
+    {
+        int oldPid = publicConsolePid;
+        TrySendPublicRaw("shutdown");
+        DetachPublicHost();
+        if (oldPid > 0) {
+            await Task.Run(() => {
+                try {
+                    using (var p = Process.GetProcessById(oldPid)) { p.WaitForExit(3000); }
+                } catch {}
+            });
+        }
+        return StartPublicHost(node);
     }
     private bool controllerDisposed;
     private void StopController()
@@ -1615,7 +1801,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         syncingPublicMode = true;
         try { publicModeBox.SelectedIndex = 0; } finally { syncingPublicMode = false; }
         publicModeBox.SelectedIndexChanged += delegate {
-            if (syncingPublicMode || publicHost == null || publicModeBox.SelectedIndex < 0) return;
+            if (syncingPublicMode || !publicHostConnected || publicModeBox.SelectedIndex < 0) return;
             int chosen = publicModeBox.SelectedIndex;
             int fallbackMode = pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode;
             if (chosen == lastPublicMode && publicModeSeq == ackedPublicModeSeq) return;
@@ -1648,6 +1834,40 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         wrappingLabels.Add(publicModeSummary);
         Add(publicModeCard, publicModeSummary);
         Add(chatGpt, publicModeCard);
+
+        var publicLogCard = CardOf("Console logging");
+        Add(publicLogCard, LabelOf("Applies to the ChatGPT console window and persists across restarts. Independent of approval mode and Private Tunnel logging.", false, wrappingLabels));
+        CenterCombo(publicLogBox);
+        publicLogBox.Font = UiFont(10f);
+        publicLogBox.Items.AddRange(new object[] { "Off", "Standard", "Detailed" });
+        syncingPublicLog = true;
+        try { publicLogBox.SelectedIndex = 1; } finally { syncingPublicLog = false; }
+        publicLogBox.SelectedIndexChanged += delegate {
+            if (syncingPublicLog || !publicHostConnected || publicLogBox.SelectedIndex < 0) return;
+            int chosen = publicLogBox.SelectedIndex;
+            int fallbackLog = pendingPublicLog >= 0 ? pendingPublicLog : lastPublicLog;
+            if (chosen == lastPublicLog && publicLogSeq == ackedPublicLogSeq) return;
+            int reqSeq = ++publicLogSeq;
+            if (!PublicAction("log:" + LogLevelWireName(chosen) + ":" + reqSeq)) {
+                publicLogSeq = Math.Max(ackedPublicLogSeq, reqSeq - 1);
+                ApplyPublicLogSelection(fallbackLog);
+            } else {
+                pendingPublicLog = chosen;
+            }
+            UpdatePublicSummary();
+        };
+        tips.SetToolTip(publicLogBox, "Controls ChatGPT console verbosity. Independent of Review, Routine, Unrestricted, and Private Tunnel.");
+        Add(publicLogCard, publicLogBox);
+        publicLogSummary.AutoSize = true;
+        publicLogSummary.ForeColor = Muted;
+        publicLogSummary.BackColor = Color.Transparent;
+        publicLogSummary.Font = UiFont(9f);
+        publicLogSummary.Margin = new Padding(0, 2, 0, 2);
+        publicLogSummary.MaximumSize = new Size(660, 0);
+        publicLogSummary.Text = LogLevelDescription(1);
+        wrappingLabels.Add(publicLogSummary);
+        Add(publicLogCard, publicLogSummary);
+        Add(chatGpt, publicLogCard);
 
         publicUnrestrictedBanner = WarningBanner(publicUnrestrictedNote, "Unrestricted mode is active for ALL linked ChatGPT accounts on this computer. Local approval prompts, output reviews, and desktop access restrictions are disabled.");
         Add(chatGpt, publicUnrestrictedBanner);
@@ -2087,16 +2307,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         FormClosing += delegate(object sender, FormClosingEventArgs args) {
             if (busy) { args.Cancel = true; return; }
             if (!launchingUpdater && HasEdits() && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
-            bool handOffConsole = !launchingUpdater && args.CloseReason == CloseReason.UserClosing &&
-                publicHost != null && (publicIds.Length > 0 || publicHasPending);
+            bool stopIdleConsole = !launchingUpdater && args.CloseReason == CloseReason.UserClosing &&
+                publicHostConnected && publicIds.Length == 0 && !publicHasPending;
             revision++; key.Clear(); showKey.Checked = false; timer.Stop(); controllerDisposed = true; StopController(); StopActiveUpdater();
-            if (handOffConsole) {
-                StopPublicHost();
-                LaunchPublicConsole();
-            }
+            if (stopIdleConsole) TrySendPublicRaw("shutdown");
+            DetachPublicHost();
         };
         FormClosed += delegate { Application.RemoveMessageFilter(this); controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
-        dropdowns = new[] { mode, publicModeBox, accounts, sshHostCombo };
+        dropdowns = new[] { mode, publicModeBox, publicLogBox, accounts, sshHostCombo };
         UpdateButtons();
         Application.AddMessageFilter(this);
     }
@@ -2121,7 +2339,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             controllerDisposed = true;
             StopController();
-            StopPublicHost();
+            DetachPublicHost();
             controllerLock.Dispose();
             tips.Dispose();
             if (appIconBmp != null) { appIconBmp.Dispose(); appIconBmp = null; }
@@ -2427,7 +2645,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         bool loaded = !string.IsNullOrEmpty(root);
         bool ready = !busy && loaded && !statusUnavailable;
-        bool publicReady = !busy && loaded && publicHost != null;
+        bool publicReady = !busy && loaded && publicHostConnected;
         // Resolve final states before applying them, avoiding transient enabled states.
         var buttonStates = actionButtons.ToDictionary(button => button, button => ready);
         SetButtonText(refresh, loaded ? "Refresh" : "Try again");
@@ -2456,6 +2674,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool hasPublicAccount = publicIds.Length > 0;
         accounts.Enabled = publicReady && hasPublicAccount;
         publicModeBox.Enabled = publicReady;
+        publicLogBox.Enabled = publicReady;
         buttonStates[publicLinkBtn] = publicReady;
         buttonStates[publicSharedBtn] = publicReady && hasPublicAccount && !string.IsNullOrEmpty(publicWorkspace);
         buttonStates[publicRevokeBtn] = publicReady && hasPublicAccount;
@@ -2739,10 +2958,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             ApplyStatus(data, reload, action == "saveProfile");
             bool publicRestarted = true;
             if (action == "saveSettings" && publicHostConfigured) {
-                StopPublicHost();
                 string node = TextValue(data, "publicNode");
                 if (string.IsNullOrEmpty(node)) node = publicNodePath;
-                publicRestarted = StartPublicHost(node);
+                publicRestarted = await RestartPublicHostAsync(node);
             }
             if (action == "saveSettings" && publicHostConfigured && !publicRestarted) {
                 ShowError("Settings saved, but ChatGPT access could not restart. Reopen Private Desktop.");
