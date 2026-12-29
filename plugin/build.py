@@ -93,7 +93,7 @@ worker = {
     "migrations": [{"tag": "v1", "new_sqlite_classes": ["Account"]}],
     "ratelimits": [
         {"name": "RATE_LIMIT_DEVICE", "namespace_id": "1001", "simple": {"limit": 20, "period": 60}},
-        {"name": "RATE_LIMIT_ACCOUNT", "namespace_id": "1002", "simple": {"limit": 30, "period": 60}},
+        {"name": "RATE_LIMIT_ACCOUNT", "namespace_id": "1002", "simple": {"limit": 45, "period": 60}},
         {"name": "RATE_LIMIT_PAIR", "namespace_id": "1003", "simple": {"limit": 5, "period": 60}}
     ],
     "vars": settings, "routes": [] if included_host else [{"pattern": host, "custom_domain": True}]

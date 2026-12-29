@@ -296,6 +296,13 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   const overCap = await capCall();
   assert.equal(overCap.result?.isError, true);
   assert.match(overCap.result?.content?.[0]?.text ?? "", /Daily fair-use limit/);
+  // Finishing an approval / reading an already-executed result stays allowed even at the cap.
+  const exemptRes = await fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_tool_result", arguments: { id: "00000000-0000-4000-8000-000000000001" } } })
+  }).then(r => r.json());
+  assert.equal(exemptRes.result?.content?.[0]?.text, "ok");
   capWs.close();
 
   // Case-insensitive Accept: TEXT/EVENT-STREAM opens SSE and cancels cleanly.

@@ -38,6 +38,11 @@ const maxAccountPending = 24;
 const defaultMaxDailyCalls = 500;
 const dailyCheckpointEvery = 5;
 const dailyMetaKey = "meta:daily";
+// Always allow finishing in-flight approvals and reading already-executed results even at the daily cap.
+const dailyExemptTools = new Set([
+  "review_device_call", "cancel_review", "review_status", "terminal_review_decision",
+  "get_tool_result", "list_active"
+]);
 const defaultToolTimeout = 105000;
 const toolTimeouts = {
   browser_open: 45000
@@ -429,7 +434,7 @@ export class Account {
       let deviceActive = 0;
       for (const item of this.pending.values()) if (item.ws === ws) deviceActive++;
       if (deviceActive >= maxPerDevicePending) return json(error("Computer busy. Wait for active requests to finish."));
-      if (!this.consumeDailyQuota()) {
+      if (!dailyExemptTools.has(body.tool) && !this.consumeDailyQuota()) {
         const cap = Number(this.env?.MAX_DAILY_CALLS) || defaultMaxDailyCalls;
         return json(error(`Daily fair-use limit reached (${cap} calls/day on the shared free relay). Resets at 00:00 UTC. For higher personal limits, deploy your own free relay.`));
       }
