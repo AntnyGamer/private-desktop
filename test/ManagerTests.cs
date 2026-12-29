@@ -121,7 +121,26 @@ internal static class ManagerTests
             "Tab strip overflowed minimum width: " + (tabs.ItemSize.Width * tabs.TabCount) + " > " + tabs.ClientSize.Width);
         app.Size = prevSize; Application.DoEvents();
 
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
         SetField("publicHostConfigured", true);
+        SetField("publicNodePath", "C:\\node\\node.exe");
+        SetField("publicHostExited", true);
+        CallMethod("UpdatePublicSummary");
+        CallMethod("UpdateButtons");
+        Check(Field<Button>("publicConsoleBtn").Visible && Field<Button>("publicConsoleBtn").Enabled &&
+            Field<Button>("publicConsoleBtn").Text == "Start console" &&
+            Field<CheckBox>("autoCloseOnConsole").Visible,
+            "Stopped ChatGPT console did not offer an enabled Start console button.");
+        SetField("publicHostExited", false);
+        SetField("publicHostConnected", true);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"folders\":[\"ChatGPT-aaaaaaaaaaaa\",\"ChatGPT-bbbbbbbbbbbb\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":0}");
+        Check(Field<Button>("publicConsoleBtn").Text == "Restart console" &&
+            Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-aaaaaaaaaaaa"),
+            "Connected ChatGPT console did not show Restart console or deterministic shared folder.");
+        Field<ComboBox>("accounts").SelectedIndex = 1; Application.DoEvents();
+        Check(Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-bbbbbbbbbbbb"),
+            "Switching linked account did not update deterministic shared folder path.");
+        Field<ComboBox>("accounts").SelectedIndex = 0; Application.DoEvents();
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":0}");
         var publicActivityBox = Field<CheckBox>("publicDetailedActivity");
         var tunnelActivityBox = Field<CheckBox>("detailedActivity");
@@ -192,9 +211,34 @@ internal static class ManagerTests
         SetField("updating", true); tunnelMode.SelectedIndex = savedTunnelIdx; SetField("updating", false);
         SetField("unrestrictedWarned", false);
         SetField("publicHostConfigured", false);
+        SetField("publicHostConnected", false);
+        SetField("publicNodePath", "");
         CallMethod("ResetPublicHostState", false);
         CallMethod("UpdateModeVisibility");
-        Console.WriteLine("Passed six-tab order, unconfigured/public ChatGPT summaries, modeSeq sync, and independent Settings checks.");
+        var autoCloseBox = Field<CheckBox>("autoCloseOnConsole");
+        Check(!autoCloseBox.Checked, "Auto-close on ChatGPT console start should default to off.");
+        SetField("publicHostConfigured", true);
+        CallMethod("UpdateButtons");
+        typeof(CheckBox).GetMethod("OnClick",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(autoCloseBox,new object[]{EventArgs.Empty});
+        Until(() => !Field<bool>("busy") && autoCloseBox.Checked, "Could not save auto-close preference.");
+        SetField("autoCloseEligible", true);
+        Field<Label>("notice").Text = "";
+        CallMethod("ResetPublicHostState", true);
+        Check(!Field<bool>("autoCloseEligible") && Field<Label>("notice").Text == "",
+            "ResetPublicHostState(true) should clear autoCloseEligible without setting an empty-account notice.");
+        SetField("autoCloseEligible", true);
+        CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
+        Check(!app.IsDisposed && Field<Label>("notice").Text.Contains("no ChatGPT account is linked"),
+            "Auto-close closed the window with zero linked accounts.");
+        SetField("autoCloseEligible", false);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0}");
+        Check(!app.IsDisposed, "Auto-close triggered when not eligible.");
+        typeof(CheckBox).GetMethod("OnClick",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(autoCloseBox,new object[]{EventArgs.Empty});
+        Until(() => !Field<bool>("busy") && !autoCloseBox.Checked, "Could not disable auto-close preference.");
+        SetField("publicHostConfigured", false);
+        CallMethod("ResetPublicHostState", false);
+        CallMethod("UpdateModeVisibility");
+        Console.WriteLine("Passed six-tab order, unconfigured/public ChatGPT summaries, console restart, shared folder reuse, auto-close, modeSeq sync, and independent Settings checks.");
 
         tabs.SelectedTab = devicesTab;
         Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");

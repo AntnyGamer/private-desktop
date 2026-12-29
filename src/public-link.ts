@@ -215,6 +215,7 @@ function openRfc6455(origin: string, headers: Record<string, string>, cb: WsCall
     }
     rawSocket = socket;
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30000);
     socket.on("data", consume);
     socket.on("error", finish);
     socket.on("close", finish);
@@ -264,6 +265,8 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     let heartbeat: NodeJS.Timeout | undefined;
     let healthyTimer: NodeJS.Timeout | undefined;
     let last = Date.now();
+    let wasHealthy = false;
+    let awaitingPong = false;
     let permanentStop = false;
     let nextWaitMs: number | null = null;
     let client: WsClient | undefined;
@@ -272,22 +275,31 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
 
     const schedulePing = (baseWait?: number) => {
       clearTimeout(heartbeat);
-      // 85-95 s jittered interval stays inside Cloudflare's ~100 s WebSocket idle timeout.
-      const wait = baseWait ?? (85000 + Math.floor(Math.random() * 10000));
+      // 50-60 s jittered interval stays well inside Cloudflare's ~100 s WebSocket idle timeout.
+      const wait = baseWait ?? (50000 + Math.floor(Math.random() * 10000));
       heartbeat = setTimeout(() => {
         if (signal.aborted) return;
         const idle = Date.now() - last;
-        if (idle > 190000) return end();
+        if (idle > 130000) return end();
         // RFC 6455 protocol ping (0x9): answered by Cloudflare without waking the DO,
         // without billing duration, and without counting toward the DO request quota.
-        if (idle >= 80000) {
+        if (idle >= 45000) {
+          if (awaitingPong) return end();
+          awaitingPong = true;
           client?.ping();
-          schedulePing();
+          schedulePing(15000);
         } else {
-          // Wait only until the idle window actually reaches 85-95 s (prevents drifting to ~165 s).
-          schedulePing(Math.max(5000, 85000 - idle + Math.floor(Math.random() * 10000)));
+          // Wait only until the idle window actually reaches 50-60 s.
+          schedulePing(Math.max(5000, 50000 - idle + Math.floor(Math.random() * 10000)));
         }
       }, wait);
+    };
+
+    const markAlive = () => {
+      awaitingPong = false;
+      last = Date.now();
+      delay = 3000;
+      schedulePing();
     };
 
     const destroy = openRfc6455(origin, {
@@ -299,16 +311,15 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         clearTimeout(connectTimer);
         status(true);
         last = Date.now();
+        wasHealthy = false;
+        awaitingPong = false;
         schedulePing();
         // Require 60 s of stable connection before resetting reconnect backoff so flapping
         // networks cannot burn thousands of /connect Worker requests per day.
-        healthyTimer = setTimeout(() => { delay = 3000; }, 60000);
+        healthyTimer = setTimeout(() => { delay = 3000; wasHealthy = true; }, 60000);
         healthyTimer.unref();
       },
-      onPong() {
-        last = Date.now();
-        delay = 3000;
-      },
+      onPong: markAlive,
       onReject(statusCode, headers, body) {
         if (statusCode === 403 && headers["x-device-state"] === "absent") {
           permanentStop = true;
@@ -322,14 +333,14 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
       async onMessage(data) {
         if (signal.aborted || data.length > maxIncomingBytes) return end();
         if (data === "disconnect") return end();
-        last = Date.now();
-        delay = 3000;
+        markAlive();
         if (data === "pong") return;
         let frame;
         try { frame = requestFrame.parse(JSON.parse(data)); } catch { return end(); }
         const { id, deadline } = frame;
         const remaining = Math.min(104000, deadline - Date.now());
-        if (remaining <= 0 || active.has(id)) return end();
+        // Ignore stale or duplicate frames instead of tearing down sibling in-flight calls.
+        if (remaining <= 0 || active.has(id)) return;
         const callAbort = new AbortController();
         const callTimer = setTimeout(() => callAbort.abort(), remaining);
         callTimer.unref();
@@ -366,10 +377,10 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     destroy();
     status(false);
     if (permanentStop) return;
-    // Full-range jitter spreads reconnect storms; escalate to 15 min after sustained failures
-    // (or wait until UTC reset on Error 1027) while still self-recovering.
-    const waitMs = nextWaitMs ?? delay * (0.5 + Math.random());
+    // Reconnect quickly after a transient drop on a healthy link; otherwise use full-range
+    // jitter escalating to 15 min (or wait until UTC reset on Error 1027).
+    const waitMs = nextWaitMs ?? (wasHealthy ? 400 + Math.random() * 400 : delay * (0.5 + Math.random()));
     await sleep(waitMs, undefined, { signal: stop }).catch(() => {});
-    delay = delay >= 240000 ? 900000 : Math.min(delay * 2, 240000);
+    delay = wasHealthy ? 3000 : (delay >= 240000 ? 900000 : Math.min(delay * 2, 240000));
   }
 }

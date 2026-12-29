@@ -2,7 +2,7 @@
 // named pipe) or managed with piped stdin/stdout. Bridges authorized ChatGPT relay calls
 // directly to src/desktop.ts (all tools, local settings.json).
 import { spawn } from "node:child_process";
-import { mkdir, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -29,10 +29,37 @@ const config = z.object({
 });
 const { ORIGIN, ISSUER, WINDOWS_CLIENT } = config.parse(
   JSON.parse(await readFile(join(base, "src", "public-release.json"), "utf8")));
+const sharedFolderRe = /^ChatGPT-[a-zA-Z0-9-]{8,64}$/;
 const record = credential.extend({
-  email: z.email(), origin: z.string(), issuer: z.string(), workspace: z.string(), revoked: z.boolean()
+  email: z.email(), origin: z.string(), issuer: z.string(), workspace: z.string(), revoked: z.boolean(),
+  folder: z.string().regex(sharedFolderRe).optional()
 });
 type Link = z.infer<typeof record>;
+function sharedFolderName(link: Pick<Link, "id" | "folder">) {
+  return link.folder ?? ("ChatGPT-" + link.id);
+}
+async function pruneEmptySharedFolders() {
+  const keep = new Set(links.map(link => sharedFolderName(link).toLowerCase()));
+  let entries;
+  try { entries = await readdir(root, { withFileTypes: true }); } catch { return; }
+  let pruned = 0;
+  for (const entry of entries) {
+    if (!sharedFolderRe.test(entry.name) || keep.has(entry.name.toLowerCase())) continue;
+    const target = join(root, entry.name);
+    try {
+      const st = await lstat(target);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const contents = await readdir(target);
+      if (contents.length === 0) {
+        await rmdir(target);
+        pruned++;
+      }
+    } catch {}
+  }
+  if (pruned > 0 && consoleMode) {
+    consoleLogger.status(`Removed ${pruned} empty unused shared folder(s).`);
+  }
+}
 const store = join(base, ".runtime", "chatgpt.dpapi");
 const modeFile = join(base, ".runtime", "public-mode.txt");
 const logFile = join(base, ".runtime", "public-log-level.txt");
@@ -138,6 +165,7 @@ function buildStatus() {
   return {
     ids: visible.map(link => link.id),
     labels: visible.map(link => link.email + (online.has(link.id) ? " (online)" : " (offline)")),
+    folders: visible.map(sharedFolderName),
     pending: links.length - visible.length,
     workspace: root,
     mode: publicMode,
@@ -213,6 +241,7 @@ async function purge() {
       void response?.body?.cancel().catch(() => {});
     }
   }
+  if (progressed) await pruneEmptySharedFolders();
   status();
   if (!links.some(link => link.revoked)) { purgeDelay = 60000; return; }
   purgeDelay = progressed ? 60000 : Math.min(Math.max(retryMs, purgeDelay * 2), 1800000);
@@ -318,10 +347,18 @@ async function action(line: string) {
       throw new Error();
     }
     const grant = credential.parse(await response.json());
-    const link = { ...grant, email: user.email, origin: ORIGIN, issuer: ISSUER, workspace: root, revoked: false };
+    const folder = "ChatGPT-" + grant.account.slice(0, 12);
+    const link = { ...grant, email: user.email, origin: ORIGIN, issuer: ISSUER, workspace: root, revoked: false, folder };
     try {
       if (grant.account !== user.account) throw new Error();
-      await mkdir(file("ChatGPT-" + link.id, true));
+      const target = file(folder, true);
+      try {
+        await mkdir(target);
+      } catch (e: any) {
+        if (e?.code !== "EEXIST") throw e;
+        const st = await lstat(target);
+        if (st.isSymbolicLink() || !st.isDirectory()) throw e;
+      }
       await save([...links, link]);
     } catch (e) {
       const cleanup = await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
@@ -422,6 +459,7 @@ if (consoleMode) {
   manager.on("close", shutdown);
   manager.on("line", line => serialize(() => action(line)));
 }
+await pruneEmptySharedFolders();
 for (const link of links) connect(link);
 status();
 if (links.some(link => link.revoked)) serialize(purge);

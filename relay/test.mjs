@@ -445,10 +445,25 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
         : Buffer.from([(fin ? 0x80 : 0) | op, 126, buf.length >> 8, buf.length & 0xff]);
       return Buffer.concat([h, buf]);
     };
+    const expiredJson = Buffer.from(JSON.stringify({
+      id: randomUUID(), deadline: Date.now() - 5000,
+      call: { tool: "list_directory", args: { path: "." } }
+    }), "utf8");
+    const dupId = randomUUID();
+    const dupJson = Buffer.from(JSON.stringify({
+      id: dupId, deadline: Date.now() + 10000,
+      call: { tool: "list_directory", args: { path: "dup" } }
+    }), "utf8");
+    // Send an expired frame and a duplicate frame ahead of the valid fragmented frame;
+    // the connection must ignore them instead of tearing down the WebSocket.
+    socket.write(frame(0x1, true, expiredJson));
+    socket.write(frame(0x1, true, dupJson));
+    socket.write(frame(0x1, true, dupJson));
     socket.write(frame(0x1, false, callJson.subarray(0, split)));
     socket.write(frame(0x9, true, Buffer.from("hi")));
     socket.write(frame(0x0, true, callJson.subarray(split)));
     let buf = Buffer.alloc(0);
+    const replies = [];
     socket.on("data", chunk => {
       buf = Buffer.concat([buf, chunk]);
       while (buf.length >= 6) {
@@ -461,7 +476,11 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
         for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
         buf = buf.subarray(off + 4 + len);
         if (op === 0xA && data.toString() === "hi") gotPong = true;
-        if (op === 0x1) replySeen.resolve(JSON.parse(data.toString("utf8")));
+        if (op === 0x1) {
+          const parsed = JSON.parse(data.toString("utf8"));
+          replies.push(parsed);
+          if (parsed.id !== dupId) replySeen.resolve(parsed);
+        }
       }
     });
   });
@@ -470,12 +489,15 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
   t.after(() => { stop.abort(); server.close(); });
   const origin = `http://127.0.0.1:${server.address().port}`;
   const t0 = Date.now();
-  const link = maintainLink(origin, pc, stop.signal, async () => ({ content: [{ type: "text", text: "{\"ok\":true}" }] }), () => {});
+  const link = maintainLink(origin, pc, stop.signal, async req => {
+    if (req.call.args.path === "dup") await sleep(150);
+    return { content: [{ type: "text", text: JSON.stringify({ ok: true, path: req.call.args.path }) }] };
+  }, () => {});
   const reply = await replySeen.promise;
-  assert.ok(attempt >= 2);
+  assert.equal(attempt, 2, "Stale or duplicate frame should not trigger a reconnect");
   assert.ok(Date.now() - t0 >= 650, "Expected Retry-After delay");
   assert.equal(gotPong, true);
-  assert.deepEqual(JSON.parse(reply.data.content[0].text), { ok: true });
+  assert.deepEqual(JSON.parse(reply.data.content[0].text), { ok: true, path: "." });
   stop.abort();
   await link;
 });
