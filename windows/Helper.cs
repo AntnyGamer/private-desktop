@@ -129,7 +129,7 @@ class Helper {
             }
         } catch { return false; }
     }
-    static bool LaunchDetached(string app) {
+    static bool LaunchDetached(string app, string arguments = "") {
         string dir = Path.GetDirectoryName(app);
         // Grant foreground transfer right from the active terminal console so the UI opens above it.
         try { AllowSetForegroundWindow(-1 /* ASFW_ANY */); } catch {}
@@ -148,7 +148,7 @@ class Helper {
                     if (desktop != null) {
                         object doc = desktop.GetType().InvokeMember("Document", System.Reflection.BindingFlags.GetProperty, null, desktop, null);
                         object appObj = doc.GetType().InvokeMember("Application", System.Reflection.BindingFlags.GetProperty, null, doc, null);
-                        appObj.GetType().InvokeMember("ShellExecute", System.Reflection.BindingFlags.InvokeMethod, null, appObj, new object[] { app, "", dir, "open", 1 });
+                        appObj.GetType().InvokeMember("ShellExecute", System.Reflection.BindingFlags.InvokeMethod, null, appObj, new object[] { app, arguments, dir, "open", 1 });
                         return true;
                     }
                 } finally {
@@ -177,7 +177,7 @@ class Helper {
                         try {
                             var app = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "Private Desktop.exe"));
                             if (!File.Exists(app)) throw new FileNotFoundException();
-                            if (!LaunchDetached(app)) Console.Error.WriteLine("Could not open the Private Desktop window detached from this session.");
+                            if (!LaunchDetached(app, "--keep-open")) Console.Error.WriteLine("Could not open the Private Desktop window detached from this session.");
                         } catch { Console.Error.WriteLine("Could not open the Private Desktop window."); }
                     } else if (line.Trim().Length != 0) {
                         Console.WriteLine("Unknown command. Type ui and press Enter to open Private Desktop.");
@@ -442,7 +442,7 @@ class Helper {
             if (args[0] == "public") return Run(ResolveNodeExe(), "src/public-host.ts --console", null, null, true);
             if (args[0] == "ui") {
                 var app = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "Private Desktop.exe"));
-                return File.Exists(app) && LaunchDetached(app) ? 0 : 1;
+                return File.Exists(app) && LaunchDetached(app, "--keep-open") ? 0 : 1;
             }
             if (args[0] == "guarded-session" && args.Length == 4) return Run(args[1], args[2], null, args[3]);
         } catch (Exception e) { Console.Error.WriteLine("Private Desktop helper could not complete this request: " + e.GetType().Name); }

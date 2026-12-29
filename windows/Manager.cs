@@ -391,7 +391,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private int publicPipeGen, publicConsolePid;
     private bool publicHostConnected, publicHostStarting;
     private string publicNodePath = "";
-    private bool publicHostConfigured, publicHostExited, publicHasPending, autoCloseEligible;
+    private bool publicHostConfigured, publicHostExited, publicHasPending;
+    private volatile bool autoCloseEligible;
+    private readonly bool keepOpenOnLaunch;
     private int publicOnlineCount;
     private static readonly object[] ApprovalModeItems = new object[] {
         "Review: individual approvals",
@@ -522,7 +524,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             try { publicPipeWriter.WriteLine(line); return true; } catch { return false; }
         }
     }
-    private async Task<bool> ConnectAndListenPublicPipeAsync(int gen, int timeoutMs)
+    private async Task<bool> ConnectAndListenPublicPipeAsync(int gen, int timeoutMs, bool isAttach = false)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!controllerDisposed && gen == publicPipeGen && DateTime.UtcNow <= deadline) {
@@ -552,6 +554,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                             publicConsolePid = pid;
                             publicHostConnected = true;
                             publicHostStarting = false;
+                            // Attaching to an already-running console means the user reopened the UI
+                            // (or typed `ui`), so never immediately auto-close it.
+                            if (isAttach) autoCloseEligible = false;
                         }
                         if (IsHandleCreated && !controllerDisposed) {
                             try { BeginInvoke((Action)(() => { if (gen == publicPipeGen && !controllerDisposed) PublicMessage(firstLine); })); }
@@ -931,7 +936,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateButtons();
         Task.Run(async () => {
             // Attach seamlessly to an already-running ChatGPT console before launching a new one.
-            if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 450)) return;
+            if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 450, true)) return;
             if (controllerDisposed || gen != publicPipeGen) return;
             StopLegacyPublicConsole();
             if (!LaunchPublicConsole()) {
@@ -1737,8 +1742,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     }
     private readonly PillLabel versionPill = new PillLabel();
 
-    public PrivateDesktopManager()
+    public PrivateDesktopManager(bool keepOpenOnLaunch = false)
     {
+        this.keepOpenOnLaunch = keepOpenOnLaunch;
         SuspendLayout();
         tabs.SuspendLayout();
         noticeBar.SuspendLayout();
@@ -2818,8 +2824,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private async Task Initialize(bool onLaunch)
     {
         bool shiftHeld = (ModifierKeys & Keys.Shift) != 0;
-        bool skipAutoConnect = !onLaunch || shiftHeld;
-        autoCloseEligible = onLaunch && !shiftHeld;
+        bool skippedByShift = onLaunch && shiftHeld;
+        bool skipAutoConnect = !onLaunch || shiftHeld || keepOpenOnLaunch;
+        autoCloseEligible = onLaunch && !shiftHeld && !keepOpenOnLaunch;
         busy = true; UpdateButtons();
         SetText(state, "Loading connection\u2026"); SetText(detail, ""); notice.Text = "";
         UpdateOverviewTunnelSummary();
@@ -2847,9 +2854,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             if (!skipAutoConnect && connectOnOpen.Checked && valid && !running) autoCloseEligible = false;
             StartPublicHost(TextValue(found, "publicNode"));
             bool autoCloseConfigured = publicHostConfigured && autoCloseOnConsole.Checked;
-            notice.Text = skipAutoConnect && connectOnOpen.Checked && autoCloseConfigured ? "Skipped automatic startup actions for this launch."
-                : skipAutoConnect && connectOnOpen.Checked ? "Skipped automatic Private Tunnel connection for this launch."
-                : skipAutoConnect && autoCloseConfigured ? "Skipped auto-close for this launch."
+            notice.Text = skippedByShift && connectOnOpen.Checked && autoCloseConfigured ? "Skipped automatic startup actions for this launch."
+                : skippedByShift && connectOnOpen.Checked ? "Skipped automatic Private Tunnel connection for this launch."
+                : skippedByShift && autoCloseConfigured ? "Skipped auto-close for this launch."
                 : "";
             notice.ForeColor = Muted; timer.Start();
         } catch (Exception ex) {
@@ -3579,8 +3586,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         r["validator"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("settings-policy.ts")));
         await Execute(r,true);
     }
-    [STAThread] private static void Main()
+    [STAThread] private static void Main(string[] args)
     {
+        bool keepOpen = args != null && args.Any(a => string.Equals(a, "--keep-open", StringComparison.OrdinalIgnoreCase));
         string suffix;
         using (var sha = System.Security.Cryptography.SHA256.Create())
             suffix = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Application.ExecutablePath.ToUpperInvariant()))).Replace('/', '_');
@@ -3590,7 +3598,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         using (var mutex = new System.Threading.Mutex(true, name, out first)) {
             if (!first) { signal.Set(); return; }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-            using (var app = new PrivateDesktopManager()) {
+            using (var app = new PrivateDesktopManager(keepOpen)) {
                 var waiter = System.Threading.ThreadPool.RegisterWaitForSingleObject(signal, (state, timedOut) => {
                     if (timedOut || app.IsDisposed || !app.IsHandleCreated) return;
                     try {
