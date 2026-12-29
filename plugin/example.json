@@ -1,0 +1,11 @@
+{
+  "ORIGIN": "https://desktop.invalid",
+  "ISSUER": "https://login.invalid/",
+  "CHAT_CLIENT": "replace-chat-client",
+  "WINDOWS_CLIENT": "replace-windows-client",
+  "publisher": "Pending verification",
+  "email": "support@desktop.invalid",
+  "download": "https://github.com/AntnyGamer/private-desktop/releases/latest/download/private-desktop-windows.zip",
+  "retention": "replace-with-reviewed-provider-and-support-periods",
+  "video": ""
+}

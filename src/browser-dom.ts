@@ -226,35 +226,51 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       panels.push(...root.querySelectorAll<Control>(panelSelector));
       root=root.host.getRootNode();
     }
-    return panels.filter(isVisible);
+    return panels.filter(p=>{try{return isVisible(p);}catch{return false;}});
   }
   const identity=(d:Descriptor)=>JSON.stringify([d.tag,d.type,d.role,d.label,d.context,d.fingerprint]);
 
   // Count identities before filtering or pagination. An ordinal is not proof
   // of identity after rows have been reordered or removed.
   function* controls(onIframe?:()=>void){
+    if(!document.documentElement)return;
     const stack:Element[]=[document.documentElement];
     while(stack.length){
       const el=stack.pop()! as Control;
-      if(onIframe&&el.tagName.toLowerCase()==="iframe")onIframe();
-      if(el.matches(candidates))yield el;
-      for(let child=el.shadowRoot?.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
-      for(let child=el.lastElementChild;child;child=child.previousElementSibling)stack.push(child);
+      if(onIframe&&el.tagName?.toLowerCase()==="iframe")onIframe();
+      try{if(el.matches(candidates))yield el;}catch{}
+      try{for(let child=el.shadowRoot?.lastElementChild;child;child=child.previousElementSibling)stack.push(child);}catch{}
+      try{for(let child=el.lastElementChild;child;child=child.previousElementSibling)stack.push(child);}catch{}
     }
   }
-  const maxScan=10000;
+  const maxScan=10000,maxVisited=50000;
   function scan(){
+    if(elementLimit<=0){
+      const body=includeText?document.body?.innerText??"":"";
+      return {
+        nodes:[] as Control[],
+        state:{
+          title:document.title.slice(0,250),text:body.slice(textOffset,textOffset+textLimit),totalText:body.length,
+          descriptors:[] as Descriptor[],totalCandidates:0,totalMatched:0,iframeCount:0,truncated:false,skippedElements:0,
+          nextElementOffset:null
+        }
+      };
+    }
     const q=norm(query??"").toLowerCase(),r=norm(role??"").toLowerCase(),t=norm(tag??"").toLowerCase();
     const unique=new Map<string,Descriptor>();
     const counts=new Map<string,number>();
     const matches:{el:Control;desc:Descriptor;panel:boolean}[]=[];
-    let totalCandidates=0,truncated=false,iframeCount=0;
+    let totalCandidates=0,truncated=false,iframeCount=0,visited=0,skippedElements=0;
     for(const el of controls(()=>{iframeCount++;})){
-      if(!isVisible(el))continue;
-      if(totalCandidates===maxScan){truncated=true;break;}
-      totalCandidates++;
-      if(t&&el.tagName.toLowerCase()!==t)continue;
-      const d=describe(el,true);
+      if(++visited>maxVisited){truncated=true;break;}
+      let d:Descriptor;
+      try{
+        if(!isVisible(el))continue;
+        if(totalCandidates===maxScan){truncated=true;break;}
+        totalCandidates++;
+        if(t&&el.tagName.toLowerCase()!==t)continue;
+        d=describe(el,true);
+      }catch{skippedElements++;continue;}
       if(d.blocked||r&&d.role!==r)continue;
       const key=identity(d),prior=unique.get(key);
       if(prior){prior.ambiguous=true;d.ambiguous=true;}
@@ -284,7 +300,7 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       nodes:slice.map(item=>item.el),
       state:{
         title:document.title.slice(0,250),text:body.slice(textOffset,textOffset+textLimit),totalText:body.length,
-        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,iframeCount,
+        descriptors:slice.map(item=>item.desc),totalCandidates,totalMatched:matches.length,iframeCount,truncated,skippedElements,
         nextElementOffset:elementOffset+slice.length<matches.length?elementOffset+slice.length:null
       }
     };
@@ -297,11 +313,13 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
     let match:Control|null=null,count=0;
     for(const el of controls()){
       if(++count>maxScan)return null;
-      if(el.tagName.toLowerCase()!==original.tag||el.id!==original.idAttr||!isVisible(el))continue;
-      const d=describe(el);
-      if(d.blocked||identity(d)!==key)continue;
-      if(match)return null;
-      match=el;
+      try{
+        if(el.tagName.toLowerCase()!==original.tag||el.id!==original.idAttr||!isVisible(el))continue;
+        const d=describe(el);
+        if(d.blocked||identity(d)!==key)continue;
+        if(match)return null;
+        match=el;
+      }catch{continue;}
     }
     return match;
   }
@@ -356,35 +374,37 @@ export function inspectDocument({origin,unrestricted,includeText,textOffset,text
       });
       checkOrigin();
     }
-    if(!el.isConnected||!isVisible(el))return;
-    const data=read(el,expected);
-    focused=el.matches(":focus");
-    panels=visiblePanels(el);
-    // ElementHandle.press can send to the currently focused control if the
-    // target is inert behind a modal. Never send input across that boundary.
-    const modal=panels.findLast(p=>p.matches(':modal,[aria-modal="true"]'));
-    if(modal){
-      let host:Element=el;
-      while(!modal.contains(host)){
-        const root=host.getRootNode();
-        if(!(root instanceof ShadowRoot))return;
-        host=root.host;
+    try{
+      if(!el.isConnected||!isVisible(el))return;
+      const data=read(el,expected);
+      focused=el.matches(":focus");
+      panels=visiblePanels(el);
+      // ElementHandle.press can send to the currently focused control if the
+      // target is inert behind a modal. Never send input across that boundary.
+      const modal=panels.findLast(p=>p.matches(':modal,[aria-modal="true"]'));
+      if(modal){
+        let host:Element=el;
+        while(!modal.contains(host)){
+          const root=host.getRootNode();
+          if(!(root instanceof ShadowRoot))return;
+          host=root.host;
+        }
       }
-    }
-    const refreshed=nodes[index]!==el;
-    nodes[index]=el;
-    // Choose one activation path up front. Space works for styled native
-    // inputs covered by their labels and keyboard-operated ARIA controls.
-    const keyboard=el instanceof HTMLInputElement&&["checkbox","radio"].includes(el.type)||
-      el.tabIndex>=0&&(el.hasAttribute("onkeydown")||el.hasAttribute("onkeyup")||getComputedStyle(el).pointerEvents==="none");
-    return {...data,refreshed,keyboard};
+      const refreshed=nodes[index]!==el;
+      nodes[index]=el;
+      // Choose one activation path up front. Space works for styled native
+      // inputs covered by their labels and keyboard-operated ARIA controls.
+      const keyboard=el instanceof HTMLInputElement&&["checkbox","radio"].includes(el.type)||
+        el.tabIndex>=0&&(el.hasAttribute("onkeydown")||el.hasAttribute("onkeyup")||getComputedStyle(el).pointerEvents==="none");
+      return {...data,refreshed,keyboard};
+    }catch{return;}
   }
   function after(index:number,expected:Expectation){
     checkOrigin();
     const visible=visiblePanels(nodes[index]!);
     const panel=visible.some(p=>!panels.includes(p))?"opened":panels.some(p=>!visible.includes(p))?"closed":undefined;
-    const el=resolve(index);
-    if(!el||!isVisible(el))return {panel};
+    let el:Control|null;
+    try{el=resolve(index);if(!el||!isVisible(el))return {panel};}catch{return {panel};}
     const data=read(el,expected);
     const original=state.descriptors[index]!;
     const current=data.current;

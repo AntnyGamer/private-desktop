@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "private-desktop": {
+      "url": "https://desktop.invalid/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://login.invalid/authorize",
+            "tokenUrl": "https://login.invalid/oauth/token",
+            "client": {
+              "mode": "provided",
+              "clientId": "replace-chat-client",
+              "tokenEndpointAuthMethod": "client_secret_basic"
+            },
+            "baseScopes": [
+              "desktop:use",
+              "offline_access"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

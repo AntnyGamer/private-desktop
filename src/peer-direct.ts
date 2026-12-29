@@ -1,6 +1,7 @@
 // Authenticated direct peer transport using TLS 1.3 with SHA-256 certificate
 // pinning and per-controller DPAPI-stored bearer tokens. No SSH required.
-import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { safeEqual as safeEqualHash } from "./runtime-config.ts";
 import { createServer, type Server } from "node:https";
 import { request as httpRequest } from "node:http";
 import { connect as tlsConnect } from "node:tls";
@@ -131,12 +132,6 @@ function toPem(label: string, der: Buffer): string {
 }
 export function sha256Base64Url(input: Buffer | string): string {
   return createHash("sha256").update(input).digest("base64url");
-}
-
-function safeEqualHash(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
 export function generatePeerIdentity(): PeerIdentity {

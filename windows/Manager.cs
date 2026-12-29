@@ -208,7 +208,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
+    private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), startup = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
     private readonly Panel statusDot = new Panel();
     private readonly Panel noticeBar = new Panel();
     private Color statusDotColor = Color.FromArgb(100, 116, 139);
@@ -237,7 +237,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly List<Control> restrictionControls = new List<Control>();
     private readonly Label unrestrictedSettingsNote = new Label();
     private readonly TabControl tabs = new BufferedTabs();
-    private readonly Button connect, disconnect, refresh, startup, viewLog, exportReportBtn, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
+    private readonly Button connect, disconnect, refresh, viewLog, exportReportBtn, saveProfile, saveReconnect, saveSettings, saveAdvanced, checkUpdates, rollbackUpdate;
     private readonly Label updateLabel = new Label();
     private readonly List<Button> actionButtons = new List<Button>();
     private const int NormalPoll = 12000, MinimizedPoll = 30000, ConnectingPoll = 250;
@@ -271,7 +271,85 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     // Reuse a warm pwsh.exe controller across actions and status polls to avoid
     // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
-    private Process controllerProcess;
+    private Process controllerProcess, publicHost;
+    private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections" };
+    private CardPanel publicCard;
+    private string[] publicIds = new string[0];
+    private string publicWorkspace;
+    private Label publicInfo;
+
+    private void PublicAction(string action)
+    {
+        try { publicHost.StandardInput.WriteLine(action); }
+        catch { ShowError("Reopen Private Desktop to restore ChatGPT connections."); }
+    }
+    private void PublicMessage(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        Dictionary<string,object> message;
+        try { message = Json.Deserialize<Dictionary<string,object>>(line); }
+        catch { return; }
+        if (message == null) return;
+        if (message.ContainsKey("error")) { ShowError(TextValue(message, "error")); return; }
+        if (message.ContainsKey("open")) {
+            var url = TextValue(message, "open");
+            if (url.StartsWith("https://", StringComparison.Ordinal)) Open(url);
+            return;
+        }
+        if (message.ContainsKey("confirm")) {
+            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can read its shared text folder, run time and version checks and visit public pages from this PC while Private Desktop is open. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
+            PublicAction(grant ? "approve" : "cancel");
+            return;
+        }
+        string selected = accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length ? publicIds[accounts.SelectedIndex] : "";
+        publicWorkspace = TextValue(message, "workspace");
+        publicIds = Values(message, "ids");
+        string[] labels = Values(message, "labels");
+        accounts.Items.Clear();
+        accounts.Items.AddRange(labels);
+        if (publicIds.Length > 0 && labels.Length > 0) accounts.SelectedIndex = Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected)));
+        accounts.Visible = publicIds.Length > 0;
+        publicInfo.Text = TextValue(message, "pending") == "0"
+            ? "Keep this app open. Each account has a separate shared folder. Private tunnel settings are independent."
+            : "Access stopped locally. Keep this app open to finish revocation when online.";
+    }
+    private void StartPublicHost(string node)
+    {
+        if (node.Length == 0 || publicHost != null) return;
+        publicCard.Visible = true;
+        try {
+            var proc = new Process { StartInfo = new ProcessStartInfo(node, "src/public-host.ts") {
+                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8
+            } };
+            proc.StartInfo.EnvironmentVariables.Remove("NODE_OPTIONS");
+            proc.StartInfo.EnvironmentVariables.Remove("NODE_PATH");
+            proc.OutputDataReceived += (sender, e) => {
+                if (controllerDisposed || !IsHandleCreated) return;
+                try { BeginInvoke((Action)(() => {
+                    if (proc != publicHost || controllerDisposed) return;
+                    if (e.Data == null) { publicInfo.Text = "ChatGPT access stopped. Reopen Private Desktop."; return; }
+                    PublicMessage(e.Data);
+                })); } catch (InvalidOperationException) {}
+            };
+            proc.Start();
+            publicHost = proc;
+            proc.BeginOutputReadLine();
+        } catch { publicInfo.Text = "Cannot start ChatGPT access. Repair this installation."; }
+    }
+    private void StopPublicHost()
+    {
+        var proc = publicHost;
+        publicHost = null;
+        if (proc == null) return;
+        try { proc.StandardInput.Close(); } catch {}
+        try {
+            if (!proc.WaitForExit(1500)) {
+                try { proc.Kill(); proc.WaitForExit(500); } catch {}
+            }
+        } catch {}
+        proc.Dispose();
+    }
     private bool controllerDisposed;
     private void StopController()
     {
@@ -1033,13 +1111,23 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             await Run("start");
         }, true);
         disconnect = ButtonOf("Disconnect", async () => { if (Confirm("Disconnect and stop active Private Desktop work?")) await Run("stop"); });
-        startup = ButtonOf("Enable startup", async () => {
-            if (autoStart || Confirm("Allow this Private Desktop connection to start when you sign in to Windows?")) { var r = Request("startup"); r["enabled"] = !autoStart; await Execute(r, false); }
-        });
         refresh = ButtonOf("Refresh", async () => {
             if (string.IsNullOrEmpty(root)) await Initialize(false);
             else await RefreshStatus(false);
         });
+        Check(startup, "Run on startup");
+        startup.AccessibleName = "Start Private Desktop automatically when you sign in to Windows";
+        startup.AutoCheck = false;
+        startup.CheckAlign = ContentAlignment.MiddleLeft;
+        startup.MinimumSize = new Size(0, 36);
+        startup.Margin = new Padding(4, 0, 0, 5);
+        startup.Click += async delegate {
+            if (autoStart || Confirm("Allow this Private Desktop connection to start when you sign in to Windows?")) {
+                var r = Request("startup");
+                r["enabled"] = !autoStart;
+                await Execute(r, false);
+            }
+        };
         Check(connectOnOpen, "Auto-connect");
         connectOnOpen.AccessibleName = "Connect when I open Private Desktop";
         connectOnOpen.AutoCheck = false;
@@ -1210,6 +1298,20 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(advanced, diagnosticsCard);
 
         var peers = Page(tabs, "Devices");
+        publicCard = CardOf("ChatGPT access");
+        publicCard.Visible = false;
+        publicInfo = LabelOf("Loading connections…", false, wrappingLabels);
+        Add(publicCard, publicInfo);
+        Add(publicCard, Row(accounts, ButtonOf("Link account", () => PublicAction("add"), true),
+            ButtonOf("Shared folder", () => {
+                if (accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length) Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
+            }), ButtonOf("Revoke", () => {
+                int i = accounts.SelectedIndex;
+                if (i < 0 || i >= publicIds.Length || i >= accounts.Items.Count) return;
+                string id = publicIds[i];
+                if (Confirm("Revoke this PC for " + accounts.Items[i] + "? Shared files stay on this PC.")) PublicAction(id);
+            })));
+        Add(peers, publicCard);
         var addPeerCard = CardOf("Add another PC");
         Add(addPeerCard, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));
         LineBox(pairCode);
@@ -1484,6 +1586,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             controllerDisposed = true;
             StopController();
+            StopPublicHost();
             controllerLock.Dispose();
             tips.Dispose();
             if (appIconBmp != null) { appIconBmp.Dispose(); appIconBmp = null; }
@@ -1660,6 +1763,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         if (statusUnavailable) { statusUnavailable = false; notice.Text = ""; notice.ForeColor = Muted; }
         running = Flag(data,"running"); managed = Flag(data,"managed"); autoStart = Flag(data,"startup"); valid = Flag(data,"valid");
+        startup.Checked = autoStart;
         connectOnOpen.Checked = Flag(data,"autoConnect");
         detailedActivity.Checked = !data.ContainsKey("detailedActivity") || Flag(data,"detailedActivity");
         state.Text = TextValue(data,"state"); detail.Text = TextValue(data,"detail");
@@ -1758,8 +1862,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool idle = ready && !connecting.IsRunning && !running;
         connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
         startup.Enabled = ready && (autoStart || valid);
-        startup.Text = autoStart ? "Disable startup" : "Enable startup";
-        startup.AccessibleName = autoStart ? "Disable Windows startup" : "Enable Windows startup";
         viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
         exportReportBtn.Enabled = !busy && loaded;
         checkUpdates.Enabled = ready && !updateCheckRunning;
@@ -1813,11 +1915,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 }
                 found = await Call(Request("status"));
             }
-            ApplyStatus(found.ContainsKey("settings") ? found : await Call(Request("status")), true, true);
+            if (!found.ContainsKey("settings")) found = await Call(Request("status"));
+            ApplyStatus(found, true, true);
+            StartPublicHost(TextValue(found, "publicNode"));
             notice.Text = skipAutoConnect && connectOnOpen.Checked ? "Skipped automatic connection for this launch." : "";
             notice.ForeColor = Muted; timer.Start();
         } catch (Exception ex) { root = ""; state.Text = "Status unavailable"; detail.Text = "Choose Try again to reload the connection manager."; ShowError(ex.Message); return; }
         finally { busy = false; UpdateButtons(); }
+        if (onLaunch && publicHost != null && !valid && !running) tabs.SelectedIndex = 3;
         if (!skipAutoConnect && connectOnOpen.Checked && valid && !running) {
             await Run("start");
         } else if (!autoUpdateChecked && !string.IsNullOrEmpty(root)) {
@@ -2010,6 +2115,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         try {
             data = await Call(request);
             ApplyStatus(data, reload, action == "saveProfile");
+            if (action == "saveSettings" && publicHost != null) {
+                StopPublicHost();
+                StartPublicHost(TextValue(data, "publicNode"));
+            }
             notice.Text = action == "autoConnect" ? (connectOnOpen.Checked ? "Private Desktop will connect the next time you open it." : "Connect on open is off.")
                 : action == "activityDisplay" ? (detailedActivity.Checked ? "Detailed activity enabled." : "Compact activity enabled.")
                 : action == "saveSettings" && running ? "Saved. Disconnect and reconnect to apply the new settings."

@@ -23,6 +23,7 @@ $repo = 'AntnyGamer/private-desktop'
 $taskName = 'Private PC - reviewed connection'
 $installRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
 $runtime = Join-Path $installRoot '.runtime'
+$publicBuild = [IO.File]::Exists((Join-Path $installRoot 'src\public-release.json'))
 $checkCachePath = Join-Path $runtime 'update-check.json'
 $stagedManifestPath = Join-Path $runtime 'update-staged.json'
 $statePath = Join-Path $runtime 'update-state.json'
@@ -121,7 +122,7 @@ function Get-UpdateInfo([bool]$useCache) {
         try {
             $cached = [IO.File]::ReadAllText($checkCachePath) | ConvertFrom-Json
             $checked = [DateTime]::Parse([string]$cached.checkedUtc).ToUniversalTime()
-            if (([DateTime]::UtcNow - $checked).TotalHours -lt 6 -and $cached.currentVersion -eq $current) {
+            if (([DateTime]::UtcNow - $checked).TotalHours -lt 6 -and $cached.currentVersion -eq $current -and [bool]$cached.publicBuild -eq $publicBuild) {
                 return $cached
             }
         } catch {}
@@ -132,7 +133,7 @@ function Get-UpdateInfo([bool]$useCache) {
         $source = 'release'
         $latest = ([string]$release.tag_name).TrimStart('v','V')
         $releaseUrl = [string]$release.html_url
-        $zipAsset = @($release.assets | Where-Object { $_.name -match '\.zip$' }) | Select-Object -First 1
+        $zipAsset = Get-DesktopUpdateAsset $release.assets $publicBuild
         if ($zipAsset -and $zipAsset.browser_download_url) {
             $downloadUrl = [string]$zipAsset.browser_download_url
             if ($zipAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
@@ -148,10 +149,10 @@ function Get-UpdateInfo([bool]$useCache) {
                     } finally { if ([IO.File]::Exists($tmpSha)) { [IO.File]::Delete($tmpSha) } }
                 }
             }
-        } elseif ($release.zipball_url) {
+        } elseif (-not $publicBuild -and $release.zipball_url) {
             $downloadUrl = [string]$release.zipball_url
         }
-    } else {
+    } elseif (-not $publicBuild) {
         $pkgRaw = Invoke-GitHubJson "https://api.github.com/repos/$repo/contents/package.json?ref=main" -Raw
         if ($pkgRaw) {
             $remotePkg = if ($pkgRaw -is [string]) { $pkgRaw | ConvertFrom-Json } else { $pkgRaw }
@@ -171,11 +172,12 @@ function Get-UpdateInfo([bool]$useCache) {
         }
     }
     $cmp = Compare-SemVer $latest $current
-    $available = ($cmp -gt 0) -or ($IncludeSameVersion -and $cmp -eq 0 -and $downloadUrl)
+    $available = $downloadUrl -and (($cmp -gt 0) -or ($IncludeSameVersion -and $cmp -eq 0))
     $info = [ordered]@{
         currentVersion = $current
         latestVersion = $latest
         updateAvailable = [bool]$available
+        publicBuild = $publicBuild
         source = $source
         downloadUrl = $downloadUrl
         expectedSha256 = $expectedSha256
@@ -519,6 +521,9 @@ try {
                 Write-Result ([pscustomobject]@{ ok=$true; action='none'; reason=$manifest.reason; version=$manifest.currentVersion })
                 return
             }
+        }
+        if ($publicBuild -ne [IO.File]::Exists((Join-Path $manifest.packageRoot 'src\public-release.json'))) {
+            throw 'This archive is for a different Private Desktop distribution. Update using the matching Windows package.'
         }
         $wasRunning = $false
         $backupReady = $false
