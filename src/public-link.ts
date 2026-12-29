@@ -256,7 +256,7 @@ function openRfc6455(origin: string, headers: Record<string, string>, cb: WsCall
 
 export async function maintainLink(origin: string, link: Credential, stop: AbortSignal,
   perform: Operation, status: (online: boolean) => void) {
-  let delay = 2000;
+  let delay = 3000;
   while (!stop.aborted) {
     const session = new AbortController();
     const signal = AbortSignal.any([stop, session.signal]);
@@ -300,12 +300,14 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         status(true);
         last = Date.now();
         schedulePing();
-        healthyTimer = setTimeout(() => { delay = 2000; }, 10000);
+        // Require 60 s of stable connection before resetting reconnect backoff so flapping
+        // networks cannot burn thousands of /connect Worker requests per day.
+        healthyTimer = setTimeout(() => { delay = 3000; }, 60000);
         healthyTimer.unref();
       },
       onPong() {
         last = Date.now();
-        delay = 2000;
+        delay = 3000;
       },
       onReject(statusCode, headers, body) {
         if (statusCode === 403 && headers["x-device-state"] === "absent") {
@@ -321,7 +323,7 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         if (signal.aborted || data.length > maxIncomingBytes) return end();
         if (data === "disconnect") return end();
         last = Date.now();
-        delay = 2000;
+        delay = 3000;
         if (data === "pong") return;
         let frame;
         try { frame = requestFrame.parse(JSON.parse(data)); } catch { return end(); }

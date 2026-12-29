@@ -81,7 +81,7 @@ test("OAuth, full 60-tool routing (single & multi PC), image/resource forwarding
     method: "POST", headers: { Authorization: auth, "X-Computer-Name": "Review-PC" }
   });
   const challenge = await post("/mcp", "");
-  assert.match(challenge.headers.get("www-authenticate"), /oauth-protected-resource/);
+  assert.match(challenge.headers.get("www-authenticate"), /\/\.well-known\/oauth-protected-resource\/mcp"/);
   for (const claims of [{ aud: origin }, { iss: origin }, { scope: "" }, { azp: "pc" }, { exp: 1 }])
     assert.equal((await post("/mcp", "Bearer " + await jwt("a", claims))).status, 401);
   assert.equal((await post("/pair", "Bearer " + await jwt("a", { scope: "desktop:pair" }))).status, 401);

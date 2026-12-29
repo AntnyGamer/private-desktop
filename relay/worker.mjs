@@ -36,7 +36,7 @@ const deviceAuthRe = /^Device ([a-f0-9]{64})\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{
 const maxPerDevicePending = 8;
 const maxAccountPending = 24;
 const defaultMaxDailyCalls = 500;
-const dailyCheckpointEvery = 25;
+const dailyCheckpointEvery = 5;
 const dailyMetaKey = "meta:daily";
 const defaultToolTimeout = 105000;
 const toolTimeouts = {
@@ -258,8 +258,9 @@ export async function route(request, env, jwks) {
   if (origin !== ORIGIN || !ISSUER || !CHAT_CLIENT || !WINDOWS_CLIENT || CHAT_CLIENT === WINDOWS_CLIENT)
     return new Response(null, { status: 404 });
   const audience = ORIGIN + "/mcp";
-  const metadata = "/.well-known/oauth-protected-resource";
-  if (request.method === "GET" && [metadata, metadata + "/mcp"].includes(pathname))
+  const metadata = "/.well-known/oauth-protected-resource/mcp";
+  const metadataRoot = "/.well-known/oauth-protected-resource";
+  if (request.method === "GET" && (pathname === metadata || pathname === metadataRoot))
     return json({ resource: audience, authorization_servers: [ISSUER], scopes_supported: [scope] }, 200, "public, max-age=3600");
   if (request.method === "GET" && pathname === "/.well-known/openai-apps-challenge" && env.CHALLENGE)
     return new Response(env.CHALLENGE, { headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } });
@@ -358,7 +359,8 @@ export class Account {
     return this.grantCache;
   }
   // Fair-use daily call cap prevents one runaway agent from draining the shared
-  // Free-tier quota for everyone else. Checkpoints once every 25 calls (0.04 writes/call).
+  // Free-tier quota for everyone else. Checkpoints at call 1 and every 5 calls
+  // (~0.2 writes/call) so DO hibernation cannot reset slow drips.
   consumeDailyQuota() {
     const cap = Number(this.env?.MAX_DAILY_CALLS) || defaultMaxDailyCalls;
     const day = utcDayKey();
@@ -370,7 +372,7 @@ export class Account {
     }
     if (this.daily.n >= cap) return false;
     this.daily.n++;
-    if (this.daily.n % dailyCheckpointEvery === 0 || this.daily.n === cap) {
+    if (this.daily.n === 1 || this.daily.n % dailyCheckpointEvery === 0 || this.daily.n === cap) {
       this.grants.put(dailyMetaKey, this.daily);
     }
     return true;

@@ -61,7 +61,8 @@ function getDesktop(link: Link) {
       active.get(link.id)?.abort();
       active.delete(link.id);
       online.delete(link.id);
-      status();
+      if (consoleMode) logLine(`${link.email} disconnected via shutdown tool.`);
+      else status();
     };
     instance = desktop(audit, false, disconnect, false, undefined, false);
     desktops.set(link.id, instance);
