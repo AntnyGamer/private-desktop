@@ -10,7 +10,12 @@ const uuidRe = new RegExp(uuidPattern);
 
 const toolDefs = catalog.tools;
 const toolNames = new Set(toolDefs.map(t => t.name));
-const toolsResultJson = JSON.stringify({ tools: toolDefs });
+// Lazily serialize static responses once per isolate to keep cold starts fast.
+let cachedToolsResultJson;
+const getToolsResultJson = () => (cachedToolsResultJson ??= JSON.stringify({ tools: toolDefs }));
+let cachedResourcesListJson;
+const getResourcesListJson = () => (cachedResourcesListJson ??= JSON.stringify({ resources: catalog.resources ?? [] }));
+const resourceContents = catalog.resourceContents ?? {};
 
 const json = (data, status = 200, cache = "no-store") => Response.json(data, { status, headers: { "Cache-Control": cache } });
 const rawJson = (text, status = 200) => new Response(text, {
@@ -30,10 +35,11 @@ const jwtShapeRe = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const deviceAuthRe = /^Device ([a-f0-9]{64})\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.([a-f0-9]{64})$/;
 const maxPerDevicePending = 8;
 const maxAccountPending = 24;
+const defaultMaxDailyCalls = 500;
+const dailyCheckpointEvery = 25;
+const dailyMetaKey = "meta:daily";
 const defaultToolTimeout = 105000;
 const toolTimeouts = {
-  resources_list: 10000,
-  resources_read: 15000,
   browser_open: 45000
 };
 
@@ -53,6 +59,7 @@ const sameHex = (a, b) => {
 };
 const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const validUuid = value => typeof value === "string" && uuidRe.test(value);
+const utcDayKey = () => Math.floor(Date.now() / 86400000);
 
 async function readBodyLimited(request, limit) {
   if (!request.body) return "";
@@ -167,7 +174,9 @@ function callWithKeepalive(promise) {
   });
 }
 
-// Thin stateless Streamable HTTP JSON-RPC 2.0 handler serving the generated full desktop catalog.
+// Thin stateless Streamable HTTP JSON-RPC 2.0 handler.
+// initialize, ping, tools/list, get_profile, resources/list, and resources/read
+// all execute strictly at the edge (0 Durable Object calls, 0 PC wakeups).
 async function handleMcp(request, account, room) {
   const ct = request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ?? "";
   if (ct && ct !== "application/json") return rpcError(null, -32600, "Unsupported Media Type", 415);
@@ -193,21 +202,16 @@ async function handleMcp(request, account, room) {
     }));
   }
   if (method === "ping") return rawJson(rpcResult(id, {}));
-  if (method === "tools/list") return rawJson(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${toolsResultJson}}`);
-  if (method === "resources/list" || method === "resources/read") {
-    if (params !== undefined && !isPlainObject(params)) return rpcError(id, -32602, "Invalid params");
-    try {
-      const reply = await room.fetch("https://internal/call", {
-        method: "POST", body: JSON.stringify({ rpc: method, params: params ?? {} })
-      });
-      const data = await reply.json();
-      if (isPlainObject(data) && data.__rpcError) return rpcError(id, data.__rpcError.code, data.__rpcError.message);
-      return rawJson(rpcResult(id, data));
-    } catch {
-      return method === "resources/list"
-        ? rawJson(rpcResult(id, { resources: [] }))
-        : rpcError(id, -32000, "Computer offline or interrupted.");
-    }
+  if (method === "tools/list") {
+    return rawJson(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${getToolsResultJson()}}`);
+  }
+  if (method === "resources/list") {
+    return rawJson(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${getResourcesListJson()}}`);
+  }
+  if (method === "resources/read") {
+    if (!isPlainObject(params) || typeof params.uri !== "string") return rpcError(id, -32602, "Invalid params");
+    if (!Object.hasOwn(resourceContents, params.uri)) return rpcError(id, -32002, "Resource not found");
+    return rawJson(rpcResult(id, resourceContents[params.uri]));
   }
   if (method !== "tools/call") return rpcError(id, -32601, "Method not found");
   if (!isPlainObject(params) || typeof params.name !== "string")
@@ -330,20 +334,46 @@ export default {
   }
 };
 
-// One SQLite-backed Durable Object per profile. Only grants survive hibernation.
-// Never persist or replay a request. Match replies to the exact sending socket.
+// One SQLite-backed Durable Object per profile. Only grants (and a periodic daily
+// fair-use checkpoint) survive hibernation. Never persist or replay a request.
 export class Account {
   constructor(state, env) {
     this.state = state;
     this.env = env;
     this.grants = state.storage.kv;
     this.grantCache = null;
+    this.daily = null;
     this.pending = new Map();
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
   loadGrants() {
-    if (!this.grantCache) this.grantCache = new Map(this.grants.list({ limit: 32 }));
+    if (!this.grantCache) {
+      const rows = new Map();
+      // UUID grant keys all start with 0-9 or a-f, strictly below "meta:daily".
+      for (const [k, v] of this.grants.list({ end: "g", limit: 32 })) {
+        if (k !== dailyMetaKey) rows.set(k, v);
+      }
+      this.grantCache = rows;
+    }
     return this.grantCache;
+  }
+  // Fair-use daily call cap prevents one runaway agent from draining the shared
+  // Free-tier quota for everyone else. Checkpoints once every 25 calls (0.04 writes/call).
+  consumeDailyQuota() {
+    const cap = Number(this.env?.MAX_DAILY_CALLS) || defaultMaxDailyCalls;
+    const day = utcDayKey();
+    if (!this.daily) {
+      const saved = this.grants.get(dailyMetaKey);
+      this.daily = saved && saved.d === day && Number.isInteger(saved.n) ? { d: day, n: saved.n } : { d: day, n: 0 };
+    } else if (this.daily.d !== day) {
+      this.daily = { d: day, n: 0 };
+    }
+    if (this.daily.n >= cap) return false;
+    this.daily.n++;
+    if (this.daily.n % dailyCheckpointEvery === 0 || this.daily.n === cap) {
+      this.grants.put(dailyMetaKey, this.daily);
+    }
+    return true;
   }
   online(id) {
     return this.state.getWebSockets(id).find(ws => ws.readyState === 1);
@@ -356,7 +386,6 @@ export class Account {
     }
     if (grants.size === 0) return { err: "No computers linked to this account. Open Private Desktop on your PC and link your account." };
     if (grants.size === 1) return { id: grants.keys().next().value };
-    // For multi-PC accounts, require explicit computer ID so calls never run on the wrong machine.
     return { err: "Multiple computers are linked to this account. Call list_computers and specify computer." };
   }
   async fetch(request) {
@@ -382,33 +411,6 @@ export class Account {
       const body = await request.json();
       if (!isPlainObject(body)) return json(error("Invalid operation request."));
       const grants = this.loadGrants();
-      if (body.rpc === "resources/list" || body.rpc === "resources/read") {
-        let ws;
-        for (const id of grants.keys()) {
-          ws = this.online(id);
-          if (ws) break;
-        }
-        if (!ws) {
-          return body.rpc === "resources/list"
-            ? json({ resources: [] })
-            : json({ __rpcError: { code: -32000, message: "Computer offline. Open Private Desktop on your PC." } });
-        }
-        const id = crypto.randomUUID();
-        const timeout = toolTimeouts[body.rpc.replace("/", "_")] ?? 15000;
-        return new Promise(resolve => {
-          const finish = value => {
-            if (!this.pending.delete(id)) return;
-            clearTimeout(timer);
-            resolve(json(value));
-          };
-          const timer = setTimeout(() => finish(body.rpc === "resources/list"
-            ? { resources: [] }
-            : { __rpcError: { code: -32000, message: "Timed out reading resource." } }), timeout);
-          this.pending.set(id, { ws, kind: "rpc", rpc: body.rpc, finish });
-          try { ws.send(JSON.stringify({ id, deadline: Date.now() + timeout - 1000, rpc: body.rpc, params: body.params ?? {} })); }
-          catch { finish(body.rpc === "resources/list" ? { resources: [] } : { __rpcError: { code: -32000, message: "Disconnected." } }); }
-        });
-      }
       if (body.tool === "list_computers") {
         const computers = Array.from(grants, ([id, { name }]) => ({
           id, name, online: !!this.online(id)
@@ -425,6 +427,10 @@ export class Account {
       let deviceActive = 0;
       for (const item of this.pending.values()) if (item.ws === ws) deviceActive++;
       if (deviceActive >= maxPerDevicePending) return json(error("Computer busy. Wait for active requests to finish."));
+      if (!this.consumeDailyQuota()) {
+        const cap = Number(this.env?.MAX_DAILY_CALLS) || defaultMaxDailyCalls;
+        return json(error(`Daily fair-use limit reached (${cap} calls/day on the shared free relay). Resets at 00:00 UTC. For higher personal limits, deploy your own free relay.`));
+      }
       const forwardedArgs = { ...body.args };
       delete forwardedArgs.computer;
       const id = crypto.randomUUID();
@@ -437,7 +443,7 @@ export class Account {
           resolve(json(value));
         };
         const timer = setTimeout(() => finish(error("Timed out. Outcome unknown. Check before retrying.")), timeout);
-        this.pending.set(id, { ws, kind: "tool", finish });
+        this.pending.set(id, { ws, finish });
         try { ws.send(JSON.stringify({ id, deadline: Date.now() + timeout - 1000, call })); }
         catch { finish(error("Disconnected. Check before retrying.")); }
       });
@@ -463,6 +469,7 @@ export class Account {
       await this.state.blockConcurrencyWhile(async () => {
         if (!this.loadGrants().size) {
           this.grantCache = null;
+          this.daily = null;
           await this.state.storage.deleteAll();
         }
       });
@@ -484,12 +491,6 @@ export class Account {
     }
     const pending = this.pending.get(reply?.id);
     if (pending?.ws !== ws) return;
-    if (pending.kind === "rpc") {
-      if (isPlainObject(reply.data)) return pending.finish(reply.data);
-      return pending.finish(pending.rpc === "resources/list"
-        ? { resources: [] }
-        : { __rpcError: { code: -32000, message: "Resource unavailable." } });
-    }
     if (isPlainObject(reply.data) && Array.isArray(reply.data.content)) {
       return pending.finish(reply.data);
     }
@@ -498,14 +499,7 @@ export class Account {
   }
   disconnect(ws) {
     for (const pending of this.pending.values()) {
-      if (pending.ws !== ws) continue;
-      if (pending.kind === "rpc") {
-        pending.finish(pending.rpc === "resources/list"
-          ? { resources: [] }
-          : { __rpcError: { code: -32000, message: "Connection lost." } });
-      } else {
-        pending.finish(error("Connection lost. Outcome unknown. Check before retrying."));
-      }
+      if (pending.ws === ws) pending.finish(error("Connection lost. Outcome unknown. Check before retrying."));
     }
   }
   webSocketClose(ws) { this.disconnect(ws); }

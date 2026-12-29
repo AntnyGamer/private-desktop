@@ -75,9 +75,7 @@ async function invokeDesktop(link: Link, req: RelayRequest, signal: AbortSignal)
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, enableJsonResponse: true
   });
-  const body = "rpc" in req
-    ? { jsonrpc: "2.0", id: 1, method: req.rpc, params: req.params }
-    : { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: req.call.tool, arguments: req.call.args } };
+  const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: req.call.tool, arguments: req.call.args } };
   const webReq = new Request("http://internal/mcp", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -88,10 +86,6 @@ async function invokeDesktop(link: Link, req: RelayRequest, signal: AbortSignal)
     await server.connect(transport);
     const webRes = await transport.handleRequest(webReq, { parsedBody: body });
     const parsed = await webRes.json() as { result?: unknown; error?: { code?: number; message?: string } };
-    if ("rpc" in req) {
-      if (parsed.error) return { __rpcError: { code: parsed.error.code ?? -32000, message: parsed.error.message ?? "Resource error" } };
-      return parsed.result ?? {};
-    }
     if (parsed.error) {
       return { isError: true, content: [{ type: "text", text: parsed.error.message ?? "Operation failed." }] };
     }

@@ -122,10 +122,6 @@ test("OAuth, full 60-tool routing (single & multi PC), image/resource forwarding
   const held = Promise.withResolvers();
   const started = Promise.withResolvers();
   const attach = (pc, signal = stop.signal) => maintainLink(origin, pc, signal, async req => {
-    if ("rpc" in req) {
-      if (req.rpc === "resources/list") return { resources: [{ uri: "ui://test/card.html", name: "card" }] };
-      return { contents: [{ uri: req.params.uri, mimeType: "text/html", text: "<h1>ok</h1>" }] };
-    }
     calls.push({ pc: pc.id, tool: req.call.tool, args: req.call.args });
     if (req.call.args.offset === 1) { started.resolve(); await held.promise; }
     if (req.call.tool === "browser_screenshot") {
@@ -151,11 +147,13 @@ test("OAuth, full 60-tool routing (single & multi PC), image/resource forwarding
   const shot = await a.raw.callTool({ name: "browser_screenshot", arguments: { computer: home.id, browser: "00000000-0000-4000-8000-000000000001" } });
   assert.equal(shot.content[1]?.type, "image");
   assert.equal(shot.content[1]?.data, "aGVsbG8=");
-  // Verify resources/list and resources/read forwarding.
+  // Verify resources/list and resources/read serve directly from the edge (0 PC calls!).
+  const callsBeforeRes = calls.length;
   const resources = await a.raw.listResources();
-  assert.equal(resources.resources[0]?.uri, "ui://test/card.html");
-  const readRes = await a.raw.readResource({ uri: "ui://test/card.html" });
-  assert.equal(readRes.contents[0]?.text, "<h1>ok</h1>");
+  assert.equal(resources.resources[0]?.uri, "ui://private-desktop/device-review-v9.html");
+  const readRes = await a.raw.readResource({ uri: resources.resources[0].uri });
+  assert.match(readRes.contents[0]?.text ?? "", /<!doctype html>/i);
+  assert.equal(calls.length, callsBeforeRes);
   assert.match(await invoke(b, home), /unavailable/);
   first.abort();
   await initial;
@@ -210,7 +208,7 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
           : { DEVICE_KEY: env.DEVICE_KEY };
         return route(request, {
           ...env, ACCOUNTS: wrap, ...keyEnv, ORIGIN: new URL(request.url).origin, ISSUER: "${issuer}",
-          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc",
+          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc", MAX_DAILY_CALLS: request.headers.get("X-Daily-Cap") || "500",
           RATE_LIMIT_DEVICE: devLimit, RATE_LIMIT_ACCOUNT: acctLimit, RATE_LIMIT_PAIR: pairLimit
         }, keys);
       } };` },
@@ -219,7 +217,7 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: "relay-hardened",
     modules: [{ type: "ESModule", path: "worker.mjs", contents: bundle.outputFiles[0].text }],
     compatibilityDate: "2026-06-01", compatibilityFlags: ["nodejs_compat"],
-    bindings: { DEVICE_KEY: "old-secret-key" },
+    bindings: { DEVICE_KEY: "old-secret-key", MAX_DAILY_CALLS: "8" },
     durableObjects: { ACCOUNTS: { className: "Account", useSQLite: true } }
   }] }));
   const stop = new AbortController();
@@ -277,6 +275,28 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   })).json();
   assert.equal(bigRes.result?.content?.[0]?.text?.length, 250000);
   bigWs.close();
+
+  // In-DO daily fair-use cap isolates one runaway account without affecting others.
+  const capPc = await (await fetch(origin + "/pair", {
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("cap", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Cap-PC" }
+  })).json();
+  const capWs = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(capPc) } });
+  await new Promise((resolve, reject) => { capWs.onopen = resolve; capWs.onerror = reject; });
+  capWs.onmessage = ev => {
+    const req = JSON.parse(String(ev.data));
+    capWs.send(JSON.stringify({ id: req.id, data: { content: [{ type: "text", text: "ok" }] } }));
+  };
+  const capTok = await jwt("cap");
+  const capCall = () => fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json", "X-Daily-Cap": "2" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "list_directory", arguments: {} } })
+  }).then(r => r.json());
+  for (let i = 0; i < 8; i++) assert.equal((await capCall()).result?.isError, undefined);
+  const overCap = await capCall();
+  assert.equal(overCap.result?.isError, true);
+  assert.match(overCap.result?.content?.[0]?.text ?? "", /Daily fair-use limit/);
+  capWs.close();
 
   // Case-insensitive Accept: TEXT/EVENT-STREAM opens SSE and cancels cleanly.
   const sseRes = await fetch(origin + "/mcp", {

@@ -1,5 +1,5 @@
 // Generates relay/catalog.json directly from src/desktop.ts so the Cloudflare Worker
-// exposes every desktop tool without bundling zod or duplicating 60+ schemas.
+// exposes every desktop tool and static review UI resource at the edge without bundling zod.
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
@@ -9,51 +9,65 @@ import { base } from "../src/local.ts";
 const scope = "desktop:use";
 const securitySchemes = [{ type: "oauth2", scopes: [scope] }];
 const jsonSchemaDraft = "https://json-schema.org/draft/2020-12/schema";
-const uuidPattern = "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$";
 const computerProperty = {
-  type: "string", format: "uuid", pattern: uuidPattern,
-  description: "Optional computer ID from list_computers. Omit when only one PC is linked."
+  type: "string", format: "uuid",
+  description: "Optional PC ID from list_computers."
 };
 
-function sanitizePatterns(node: unknown, path: string): void {
+function compactAndVerify(node: unknown, path: string, isRoot = true): void {
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i++) sanitizePatterns(node[i], `${path}[${i}]`);
+    for (let i = 0; i < node.length; i++) compactAndVerify(node[i], `${path}[${i}]`, false);
     return;
   }
   const obj = node as Record<string, unknown>;
+  if (!isRoot && obj.$schema === jsonSchemaDraft) delete obj.$schema;
   if (typeof obj.pattern === "string") {
-    let pattern = obj.pattern;
-    if (/\\p\{/.test(pattern)) {
-      throw new Error(`Unsupported Unicode property escape at ${path}.pattern: ${pattern}`);
+    if (/\\p\{/.test(obj.pattern)) {
+      throw new Error(`Unsupported Unicode property escape at ${path}.pattern: ${obj.pattern}`);
     }
     // Verify the pattern compiles without the /u flag (matches OpenAI's validator & JSON Schema).
-    new RegExp(pattern);
-    obj.pattern = pattern;
+    new RegExp(obj.pattern);
   }
   for (const [k, v] of Object.entries(obj)) {
-    sanitizePatterns(v, `${path}.${k}`);
+    compactAndVerify(v, `${path}.${k}`, false);
   }
 }
 
 const instance = desktop(() => {}, false, undefined, false, undefined, false);
-try {
+async function callLocal(method: string, params: Record<string, unknown> = {}) {
   const server = instance.server();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, enableJsonResponse: true
   });
   await server.connect(transport);
-  const req = new Request("http://internal/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
-  });
-  const res = await transport.handleRequest(req);
-  if (!res.ok) throw new Error(`tools/list failed with HTTP ${res.status}`);
-  const payload = await res.json() as { result?: { tools?: any[] } };
-  const rawTools = payload.result?.tools;
+  try {
+    const res = await transport.handleRequest(new Request("http://internal/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+    }));
+    if (!res.ok) throw new Error(`${method} failed with HTTP ${res.status}`);
+    return (await res.json() as { result?: any }).result;
+  } finally {
+    await server.close();
+  }
+}
+
+try {
+  const toolResult = await callLocal("tools/list");
+  const rawTools = toolResult?.tools;
   if (!Array.isArray(rawTools) || rawTools.length === 0) throw new Error("Empty tool catalog.");
-  await server.close();
+
+  // Export static MCP resources (e.g., ui://private-desktop/device-review-v9.html) so the
+  // Worker serves them from the edge with 0 Durable Object calls and 0 PC round-trips.
+  const resourcesList = (await callLocal("resources/list"))?.resources ?? [];
+  const resourceContents: Record<string, unknown> = {};
+  for (const item of resourcesList) {
+    if (typeof item?.uri === "string") {
+      resourceContents[item.uri] = await callLocal("resources/read", { uri: item.uri });
+    }
+  }
 
   const headerTools = [
     {
@@ -84,7 +98,7 @@ try {
     if (schema.type === "object") {
       schema.properties = { ...(schema.properties ?? {}), computer: computerProperty };
     }
-    sanitizePatterns(schema, `${tool.name}.inputSchema`);
+    compactAndVerify(schema, `${tool.name}.inputSchema`, true);
     const meta = { ...(tool._meta ?? {}), securitySchemes };
     return {
       name: tool.name,
@@ -102,12 +116,14 @@ try {
   });
 
   const catalog = {
-    version: 1,
-    tools: [...headerTools, ...desktopTools]
+    version: 2,
+    tools: [...headerTools, ...desktopTools],
+    resources: resourcesList,
+    resourceContents
   };
   const outPath = join(base, "relay", "catalog.json");
   await writeFile(outPath, JSON.stringify(catalog) + "\n", "utf8");
-  console.log(`Wrote ${catalog.tools.length} tools (${desktopTools.length} desktop + ${headerTools.length} relay) to ${outPath}`);
+  console.log(`Wrote ${catalog.tools.length} tools and ${resourcesList.length} static resource(s) to ${outPath}`);
 } finally {
   await instance.close();
 }

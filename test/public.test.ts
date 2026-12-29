@@ -6,16 +6,13 @@ import { join } from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { requestFrame } from "../src/public-tools.ts";
 
-test("public relay frame accepts full desktop tool calls and resource RPCs strictly", () => {
+test("public relay frame accepts full desktop tool calls strictly", () => {
   const id = randomUUID();
   const deadline = Date.now() + 30000;
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "list_directory", args: { path: "." } } }).success, true);
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "start_process", args: { shell: "powershell", command: "Get-Date" } } }).success, true);
-  assert.equal(requestFrame.safeParse({ id, deadline, rpc: "resources/list", params: {} }).success, true);
-  assert.equal(requestFrame.safeParse({ id, deadline, rpc: "resources/read", params: { uri: "ui://private-desktop/device-review-v9.html" } }).success, true);
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "BAD-NAME!", args: {} } }).success, false);
   assert.equal(requestFrame.safeParse({ id, deadline, call: { tool: "read_file", args: {} }, extra: 1 }).success, false);
-  assert.equal(requestFrame.safeParse({ id, deadline, rpc: "admin/exec", params: {} }).success, false);
 });
 
 test("Windows grants keep DPAPI round-trip intact and desktop() serves workspace fixtures", {
