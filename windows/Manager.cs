@@ -275,6 +275,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private string publicNodePath = "";
     private bool publicHasPending;
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
+    private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140, AccessibleName = "ChatGPT approval mode", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
+    private bool syncingPublicMode;
     private CardPanel publicCard;
     private Button publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
@@ -337,7 +339,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             return;
         }
         if (message.ContainsKey("confirm")) {
-            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can read its shared text folder, run time and version checks and visit public pages from this PC while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
+            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can use Private Desktop tools allowed by your local settings (default: Review mode, which asks for approval) while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
             PublicAction(grant ? "approve" : "cancel");
             return;
         }
@@ -359,6 +361,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         int nextIndex = publicIds.Length > 0 && labels.Length > 0 ? Math.Min(labels.Length - 1, Math.Max(0, Array.IndexOf(publicIds, selected))) : -1;
         if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
         accounts.Visible = publicIds.Length > 0;
+        string m = TextValue(message, "mode");
+        int targetMode = m == "routine" ? 1 : 0;
+        if (publicModeBox.SelectedIndex != targetMode) {
+            syncingPublicMode = true;
+            try { publicModeBox.SelectedIndex = targetMode; } finally { syncingPublicMode = false; }
+        }
         bool hasPending = TextValue(message, "pending") != "0";
         publicHasPending = hasPending;
         publicInfo.Text = hasPending
@@ -1381,6 +1389,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             if (publicInfo.MaximumSize.Width != max) publicInfo.MaximumSize = new Size(max, 0);
         };
         Add(publicCard, publicInfo);
+        publicModeBox.Items.AddRange(new object[] { "Review mode", "Routine mode" });
+        publicModeBox.SelectedIndex = 0;
+        publicModeBox.SelectedIndexChanged += delegate {
+            if (syncingPublicMode || publicHost == null || publicModeBox.SelectedIndex < 0) return;
+            PublicAction(publicModeBox.SelectedIndex == 1 ? "mode:routine" : "mode:review");
+        };
+        tips.SetToolTip(publicModeBox, "Review asks before most actions. Routine auto-runs authorized file reads, edits, searches, and basic diagnostics.");
         publicSharedBtn = ButtonOf("Shared folder", () => {
             if (!string.IsNullOrEmpty(publicWorkspace) && accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length)
                 Open(Path.Combine(publicWorkspace, "ChatGPT-" + publicIds[accounts.SelectedIndex]));
@@ -1391,7 +1406,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             string id = publicIds[i];
             if (Confirm("Revoke this PC for " + accounts.Items[i] + "? Shared files stay on this PC (re-linking creates a new shared folder).")) PublicAction(id);
         });
-        Add(publicCard, Row(accounts, ButtonOf("Link account", () => PublicAction("add"), true), publicSharedBtn, publicRevokeBtn));
+        Add(publicCard, Row(accounts, publicModeBox, ButtonOf("Link account", () => PublicAction("add"), true), publicSharedBtn, publicRevokeBtn));
         Add(peers, publicCard);
         var addPeerCard = CardOf("Add another PC");
         Add(addPeerCard, LabelOf("Paste a pairing code from the other PC (no SSH setup needed).", false, wrappingLabels));

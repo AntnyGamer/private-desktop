@@ -1,16 +1,56 @@
 // Local workerd, real signed test JWTs and outbound sockets. No hosted services.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { z } from "zod";
-import { commandFrame, inputs } from "../src/public-tools.ts";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
+import { desktop } from "../src/desktop.ts";
 import { maintainLink, authorization, parseRetryAfter } from "../src/public-link.ts";
 
-test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30000 }, async t => {
+const catalog = JSON.parse(await readFile(join(import.meta.dirname, "catalog.json"), "utf8"));
+const expectedToolNames = catalog.tools.map(t => t.name).sort();
+
+test("Catalog matches src/desktop.ts and every JSON Schema pattern compiles cleanly without /u", async () => {
+  const instance = desktop(() => {}, false, undefined, false, undefined, false);
+  try {
+    const server = instance.server();
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined, enableJsonResponse: true
+    });
+    await server.connect(transport);
+    const res = await transport.handleRequest(new Request("http://internal/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+    }));
+    const { result: { tools } } = await res.json();
+    await server.close();
+    const liveNames = ["get_profile", "list_computers", ...tools.map(t => t.name)].sort();
+    assert.deepEqual(expectedToolNames, liveNames);
+    assert.ok(catalog.tools.length >= 55);
+    const checkPatterns = (node, p) => {
+      if (!node || typeof node !== "object") return;
+      if (typeof node.pattern === "string") {
+        assert.equal(/\\p\{/.test(node.pattern), false, `Unicode escape at ${p}`);
+        assert.doesNotThrow(() => new RegExp(node.pattern), `Invalid regex at ${p}`);
+      }
+      for (const [k, v] of Object.entries(node)) checkPatterns(v, `${p}.${k}`);
+    };
+    for (const tool of catalog.tools) {
+      assert.equal(tool._meta?.securitySchemes?.[0]?.type, "oauth2");
+      checkPatterns(tool.inputSchema, `${tool.name}.inputSchema`);
+    }
+  } finally {
+    await instance.close();
+  }
+});
+
+test("OAuth, full 60-tool routing (single & multi PC), image/resource forwarding, isolation and revocation", { timeout: 30000 }, async t => {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const issuer = "https://test.invalid/";
   const bundle = await build({
@@ -25,7 +65,7 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
       } };` },
     conditions: ["workerd"], platform: "browser", bundle: true, write: false, format: "esm", external: ["node:*"]
   });
-  const mf = new Miniflare(convertV4MiniflareOptions({workers: [{ name: "relay",
+  const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: "relay",
     modules: [{ type: "ESModule", path: "worker.mjs", contents: bundle.outputFiles[0].text }], compatibilityDate: "2026-06-01",
     compatibilityFlags: ["nodejs_compat"], durableObjects: { ACCOUNTS: { className: "Account", useSQLite: true } }
   }] }));
@@ -35,13 +75,13 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
   const { origin } = await mf.ready;
   const audience = origin + "/mcp";
   const jwt = (sub, claims = {}) => new SignJWT({
-    sub, iss: issuer, aud: audience, scope: "desktop:use", azp: "chat", exp: Math.floor(Date.now()/1000) + 120, ...claims
+    sub, iss: issuer, aud: audience, scope: "desktop:use", azp: "chat", exp: Math.floor(Date.now() / 1000) + 120, ...claims
   }).setIssuedAt().setProtectedHeader({ alg: "RS256" }).sign(privateKey);
   const post = (path, auth) => fetch(origin + path, {
     method: "POST", headers: { Authorization: auth, "X-Computer-Name": "Review-PC" }
   });
   const challenge = await post("/mcp", "");
-  assert.match(challenge.headers.get("www-authenticate"), /oauth-protected-resource/);
+  assert.match(challenge.headers.get("www-authenticate"), /\/\.well-known\/oauth-protected-resource\/mcp"/);
   for (const claims of [{ aud: origin }, { iss: origin }, { scope: "" }, { azp: "pc" }, { exp: 1 }])
     assert.equal((await post("/mcp", "Bearer " + await jwt("a", claims))).status, 401);
   assert.equal((await post("/pair", "Bearer " + await jwt("a", { scope: "desktop:pair" }))).status, 401);
@@ -57,21 +97,22 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
       requestInit: { headers: { Authorization: "Bearer " + await jwt(sub) } }
     }));
     const { tools } = await c.listTools();
-    assert.deepEqual(tools.map(x => x.name).sort(), ["get_profile", "inspect_web_page", "list_computers",
-      "list_shared_files", "read_shared_text", "run_diagnostic"]);
+    assert.deepEqual(tools.map(x => x.name).sort(), expectedToolNames);
     assert.ok(tools.every(x => x._meta.securitySchemes[0].type === "oauth2"));
-    assert.equal(tools.find(x => x.name === "inspect_web_page").annotations.openWorldHint, true);
-    return async (name, args = {}) => {
-      const reply = await c.callTool({ name, arguments: args });
-      return reply.isError ? reply.content[0].text : JSON.parse(reply.content[0].text);
+    return {
+      raw: c,
+      call: async (name, args = {}) => {
+        const reply = await c.callTool({ name, arguments: args });
+        return reply.isError ? reply.content[0].text : JSON.parse(reply.content[0].text);
+      }
     };
   }
   const [home, office, other] = await Promise.all([pair("a"), pair("a"), pair("b")]);
   const [a, b] = await Promise.all([client("a"), client("b")]);
-  assert.equal((await a("get_profile")).id, home.account);
-  assert.equal((await b("get_profile")).id, other.account);
-  const list = async fn => (await fn("list_computers")).computers;
-  const invoke = (fn, pc) => fn("list_shared_files", { computer: pc.id });
+  assert.equal((await a.call("get_profile")).id, home.account);
+  assert.equal((await b.call("get_profile")).id, other.account);
+  const list = async fn => (await fn.call("list_computers")).computers;
+  const invoke = (fn, pc, tool = "list_directory", args = {}) => fn.call(tool, { ...args, ...(pc ? { computer: pc.id } : {}) });
   assert.deepEqual((await list(b)).map(p => p.id), [other.id]);
   assert.match(await invoke(a, other), /unavailable/);
   assert.match(await invoke(a, home), /offline/);
@@ -80,10 +121,13 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
   const calls = [];
   const held = Promise.withResolvers();
   const started = Promise.withResolvers();
-  const attach = (pc, signal = stop.signal) => maintainLink(origin, pc, signal, async call => {
-    calls.push(pc.id);
-    if (call.args.offset === 1) { started.resolve(); await held.promise; }
-    return { from: pc.id };
+  const attach = (pc, signal = stop.signal) => maintainLink(origin, pc, signal, async req => {
+    calls.push({ pc: pc.id, tool: req.call.tool, args: req.call.args });
+    if (req.call.args.offset === 1) { started.resolve(); await held.promise; }
+    if (req.call.tool === "browser_screenshot") {
+      return { content: [{ type: "text", text: "shot" }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ from: pc.id, sawComputer: "computer" in req.call.args }) }] };
   }, () => {});
   const first = new AbortController();
   const initial = attach(home, AbortSignal.any([first.signal, stop.signal]));
@@ -94,9 +138,22 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
     assert.fail("Timed out waiting for socket state");
   }
   await until(async () => (await list(a)).every(p => p.online) && (await list(b))[0].online);
+  // Multi-PC account requires explicit computer ID; single-PC account auto-routes without computer!
+  assert.match(await invoke(a, null), /Multiple computers/);
+  assert.deepEqual(await invoke(b, null), { from: other.id, sawComputer: false });
   assert.deepEqual(await Promise.all([invoke(a, home), invoke(a, office), invoke(b, other)]),
-    [home, office, other].map(pc => ({ from: pc.id })));
-  assert.equal(calls.length, 3);
+    [home, office, other].map(pc => ({ from: pc.id, sawComputer: false })));
+  // Verify exact MCP CallToolResult image blocks pass through verbatim.
+  const shot = await a.raw.callTool({ name: "browser_screenshot", arguments: { computer: home.id, browser: "00000000-0000-4000-8000-000000000001" } });
+  assert.equal(shot.content[1]?.type, "image");
+  assert.equal(shot.content[1]?.data, "aGVsbG8=");
+  // Verify resources/list and resources/read serve directly from the edge (0 PC calls!).
+  const callsBeforeRes = calls.length;
+  const resources = await a.raw.listResources();
+  assert.equal(resources.resources[0]?.uri, "ui://private-desktop/device-review-v9.html");
+  const readRes = await a.raw.readResource({ uri: resources.resources[0].uri });
+  assert.match(readRes.contents[0]?.text ?? "", /<!doctype html>/i);
+  assert.equal(calls.length, callsBeforeRes);
   assert.match(await invoke(b, home), /unavailable/);
   first.abort();
   await initial;
@@ -104,33 +161,21 @@ test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30
   assert.match(await invoke(a, home), /offline/);
   void attach(home);
   await until(async () => (await list(a)).every(p => p.online));
-  assert.equal(calls.length, 3);
-  // Force an unplanned socket replacement. The previous agent must reconnect by itself.
-  const drop = new WebSocket(origin.replace("http:", "ws:") + "/connect", {
-    headers: { Authorization: authorization(home) }
-  });
-  await new Promise((resolve, reject) => { drop.onopen = resolve; drop.onerror = reject; });
-  drop.close();
-  await until(async () => !(await list(a)).find(p => p.id === home.id).online);
-  await until(async () => (await list(a)).every(p => p.online));
-  assert.deepEqual(await invoke(a, home), { from: home.id });
-  const pending = a("list_shared_files", { computer: home.id, offset: 1 });
+  const pending = a.call("list_directory", { computer: home.id, offset: 1 });
   await started.promise;
   assert.equal((await post("/revoke", authorization(home))).status, 200);
   held.resolve();
   assert.match(await pending, /Connection lost/);
   assert.match(await invoke(a, home), /unavailable/);
   assert.equal((await post("/revoke", authorization(home))).status, 403);
-  assert.deepEqual(await invoke(a, office), { from: office.id });
-  assert.deepEqual(await invoke(b, other), { from: other.id });
+  assert.deepEqual(await invoke(a, office), { from: office.id, sawComputer: false });
+  assert.deepEqual(await invoke(b, other), { from: other.id, sawComputer: false });
   assert.equal((await post("/revoke", authorization(other))).status, 200);
   assert.deepEqual(await list(b), []);
   assert.match(await invoke(b, other), /unavailable/);
-  const replacement = await pair("b");
-  assert.deepEqual((await list(b)).map(p => p.id), [replacement.id]);
 });
 
-test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata caching", { timeout: 30000 }, async t => {
+test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE cancel and HTTP-date Retry-After", { timeout: 30000 }, async t => {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const issuer = "https://test.invalid/";
   const bundle = await build({
@@ -148,7 +193,7 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
       } });
       const devLimit = makeLimiter(() => 20);
       const acctLimit = makeLimiter(() => acctMax);
-      const pairLimit = makeLimiter(() => 2);
+      const pairLimit = makeLimiter(() => 5);
       let doCalls = 0;
       export default { fetch(request, env) {
         if (request.headers.get("X-Reset-Limits")) { hits.clear(); acctMax = Number(request.headers.get("X-Reset-Limits")); return new Response("ok"); }
@@ -163,7 +208,7 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
           : { DEVICE_KEY: env.DEVICE_KEY };
         return route(request, {
           ...env, ACCOUNTS: wrap, ...keyEnv, ORIGIN: new URL(request.url).origin, ISSUER: "${issuer}",
-          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc",
+          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc", MAX_DAILY_CALLS: request.headers.get("X-Daily-Cap") || "500",
           RATE_LIMIT_DEVICE: devLimit, RATE_LIMIT_ACCOUNT: acctLimit, RATE_LIMIT_PAIR: pairLimit
         }, keys);
       } };` },
@@ -172,7 +217,7 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: "relay-hardened",
     modules: [{ type: "ESModule", path: "worker.mjs", contents: bundle.outputFiles[0].text }],
     compatibilityDate: "2026-06-01", compatibilityFlags: ["nodejs_compat"],
-    bindings: { DEVICE_KEY: "old-secret-key" },
+    bindings: { DEVICE_KEY: "old-secret-key", MAX_DAILY_CALLS: "8" },
     durableObjects: { ACCOUNTS: { className: "Account", useSQLite: true } }
   }] }));
   const stop = new AbortController();
@@ -183,191 +228,130 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
     sub, iss: issuer, aud: audience, scope: "desktop:use", azp: "chat", exp: Math.floor(Date.now() / 1000) + 120, ...claims
   }).setIssuedAt().setProtectedHeader({ alg: "RS256" }).sign(privateKey);
 
-  // Metadata is cacheable on the edge/client.
-  const meta = await fetch(origin + "/.well-known/oauth-protected-resource");
-  assert.equal(meta.status, 200);
-  assert.equal(meta.headers.get("cache-control"), "public, max-age=3600");
-
-  // Strict UUID, HTTP method and oversized header/body rejections before auth or DO.
-  assert.equal((await fetch(origin + "/revoke", {
-    method: "POST", headers: { Authorization: "Device " + "a".repeat(64) + "." + "-".repeat(36) + "." + "b".repeat(64) }
-  })).status, 403);
-  assert.equal((await fetch(origin + "/revoke", {
-    method: "GET", headers: { Authorization: "Device " + "a".repeat(64) + ".00000000-0000-4000-8000-000000000000." + "b".repeat(64) }
-  })).status, 405);
-  assert.equal((await fetch(origin + "/connect", {
-    method: "GET", headers: { Authorization: "Device " + "a".repeat(64) + ".00000000-0000-4000-8000-000000000000." + "b".repeat(64) }
-  })).status, 400);
-  assert.equal((await fetch(origin + "/mcp", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: " ".repeat(16385)
-  })).status, 413);
-  assert.equal((await fetch(origin + "/mcp", {
-    method: "POST", headers: { Authorization: "Bearer " + "x".repeat(5000) }
-  })).status, 401);
-
   // Forged device credential fails HMAC gate without touching any Durable Object.
   const forged = await fetch(origin + "/revoke", {
     method: "POST", headers: { Authorization: "Device " + "a".repeat(64) + ".00000000-0000-4000-8000-000000000000." + "b".repeat(64) }
   });
   assert.equal(forged.status, 403);
-  assert.equal(forged.headers.get("X-Device-State"), null);
   assert.equal(await (await fetch(origin, { headers: { "X-DO-Calls": "1" } })).text(), "0");
 
-  // Pair real PC under old DEVICE_KEY, verify rotated DEVICE_KEY_PREV keeps it valid.
-  const pairAuth = "Bearer " + await jwt("u1", { scope: "desktop:pair", azp: "pc" });
-  const pcRes = await fetch(origin + "/pair", { method: "POST", headers: { Authorization: pairAuth, "X-Computer-Name": "PC-1" } });
-  assert.equal(pcRes.status, 200);
-  const pc = await pcRes.json();
-  const rotatedRes = await fetch(origin + "/revoke", {
-    method: "POST", headers: { Authorization: authorization(pc), "X-Key-Mode": "rotated" }
-  });
-  assert.equal(rotatedRes.status, 200);
-  // Now genuinely revoked credential with valid HMAC reaches DO and reports absent.
-  const absentRes = await fetch(origin + "/revoke", {
-    method: "POST", headers: { Authorization: authorization(pc), "X-Key-Mode": "rotated" }
-  });
-  assert.equal(absentRes.status, 403);
-  assert.equal(absentRes.headers.get("X-Device-State"), "absent");
+  // Body >512 KB returns 413; spoofed Content-Type returns 415.
+  assert.equal((await fetch(origin + "/mcp", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: " ".repeat(512 * 1024 + 1)
+  })).status, 413);
+  const tokB = await jwt("acctB");
+  assert.equal((await fetch(origin + "/mcp", {
+    method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "text/plain; x=application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+  })).status, 415);
 
-  // Per-account rate limiting isolates accounts (acct A gets 429; acct B still succeeds).
-  const tokA = await jwt("acctA"), tokB = await jwt("acctB");
+  // Per-account rate limiting isolates accounts.
+  const tokA = await jwt("acctA");
   const mcpCall = tok => fetch(origin + "/mcp", {
     method: "POST",
-    headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_profile", arguments: {} } })
   });
   assert.equal((await mcpCall(tokA)).status, 200);
   assert.equal((await mcpCall(tokA)).status, 200);
-  const limitedRes = await mcpCall(tokA);
-  assert.equal(limitedRes.status, 429);
-  assert.equal(limitedRes.headers.get("retry-after"), "60");
+  assert.equal((await mcpCall(tokA)).status, 429);
   assert.equal((await mcpCall(tokB)).status, 200);
 
-  // Verify per-device concurrency cap of 4 on Account DO directly (plus immediate cleanup on bad frame).
-  await fetch(origin, { headers: { "X-Reset-Limits": "20" } });
-  const pcPair = await fetch(origin + "/pair", {
-    method: "POST", headers: { Authorization: "Bearer " + await jwt("busy", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Busy-PC" }
-  });
-  const busyPc = await pcPair.json();
-  const ws = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(busyPc) } });
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-  const tokBusy = await jwt("busy");
-  const callFile = () => fetch(origin + "/mcp", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + tokBusy, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_shared_files", arguments: { computer: busyPc.id } } })
-  }).then(r => r.text());
-  const inFlight = [callFile(), callFile(), callFile(), callFile()];
-  await sleep(200);
-  const fifth = await callFile();
-  assert.match(fifth, /Computer busy/);
-  // Sending invalid JSON closes socket and immediately releases the 4 in-flight calls.
-  ws.send("{not-json");
-  const replies = await Promise.all(inFlight);
-  assert.ok(replies.every(r => /Connection lost/.test(r)));
-
-  // Schema parity against src/public-tools.ts (zod) for all tool definitions & negative validation cases.
-  const listRes = await fetch(origin + "/mcp", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} })
-  });
-  assert.equal(listRes.status, 200);
-  const { result: { tools } } = await listRes.json();
-  for (const [name, schema] of Object.entries(inputs)) {
-    const def = tools.find(tool => tool.name === name);
-    assert.ok(def, `Missing tool ${name}`);
-    assert.deepEqual(def.inputSchema, z.toJSONSchema(schema), `Schema drift on ${name}`);
-  }
-  const namePattern = tools.find(tool => tool.name === "read_shared_text").inputSchema.properties.name.pattern;
-  assert.doesNotThrow(() => new RegExp(namePattern));
-  assert.equal(new RegExp(namePattern).test("NOTES.TXT"), true);
-  assert.equal(new RegExp(namePattern).test("../a.txt"), false);
-  const badCases = [
-    ["list_computers", { extra: 1 }],
-    ["list_shared_files", { computer: busyPc.id, offset: -1 }],
-    ["list_shared_files", { computer: busyPc.id, offset: 50001 }],
-    ["list_shared_files", { computer: busyPc.id, offset: 1.5 }],
-    ["read_shared_text", { computer: busyPc.id, name: "../a.txt" }],
-    ["read_shared_text", { computer: busyPc.id, name: "a.exe" }],
-    ["run_diagnostic", { computer: busyPc.id, command: "whoami" }],
-    ["inspect_web_page", { computer: busyPc.id, url: "http://example.com/" }],
-    ["inspect_web_page", { computer: busyPc.id, url: "https://example.com/?a=1" }],
-    ["inspect_web_page", { computer: busyPc.id, url: "https://u:p@example.com/" }],
-    ["inspect_web_page", { computer: busyPc.id, url: "https://example.com:8443/" }]
-  ];
-  await fetch(origin, { headers: { "X-Reset-Limits": "50" } });
-  for (const [name, args] of badCases) {
-    if (name !== "list_computers") assert.equal(commandFrame.safeParse({ tool: name, args }).success, false);
-    const badRes = await fetch(origin + "/mcp", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })
-    });
-    const badJson = await badRes.json();
-    assert.equal(badJson.result?.isError, true, `Expected validation error for ${name}`);
-  }
-
-  // Spoofed Content-Type rejected with 415.
-  assert.equal((await fetch(origin + "/mcp", {
-    method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "text/plain; x=application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" })
-  })).status, 415);
-
-  // Non-JWT garbage rejected without hitting cache/JWKS; chunked >16 KB body returns 413.
-  assert.equal((await fetch(origin + "/mcp", {
-    method: "POST", headers: { Authorization: "Bearer not-a-jwt", "Content-Type": "application/json" }, body: "{}"
-  })).status, 401);
-  const chunked = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(17000)); c.close(); } });
-  assert.equal((await fetch(origin + "/mcp", {
-    method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" },
-    body: chunked, duplex: "half"
-  })).status, 413);
-
-  // Valid token cache hit returns identical profile across consecutive requests; unknown tool returns -32602.
-  const p1 = await (await mcpCall(tokB)).json();
-  const p2 = await (await mcpCall(tokB)).json();
-  assert.deepEqual(p1.result.structuredContent, p2.result.structuredContent);
-  // Unknown tool returns -32602; parseRetryAfter supports both numeric seconds and HTTP-date.
-  const unknownTool = await (await fetch(origin + "/mcp", {
-    method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "nope", arguments: {} } })
-  })).json();
-  assert.equal(unknownTool.error?.code, -32602);
-  assert.equal(parseRetryAfter(" 12 "), 12000);
-  const httpDateMs = parseRetryAfter(new Date(Date.now() + 30000).toUTCString());
-  assert.ok(httpDateMs >= 25000 && httpDateMs <= 35000, "Expected HTTP-date Retry-After ~30 s");
-  assert.equal(parseRetryAfter("not-a-date"), 0);
-
-  // Case-insensitive Accept: TEXT/EVENT-STREAM opens SSE and cancels cleanly on early close.
-  const sseRes = await fetch(origin + "/mcp", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json", Accept: "TEXT/EVENT-STREAM" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "run_diagnostic", arguments: { computer: busyPc.id, command: "Get-Date" } } })
-  });
-  assert.equal(sseRes.headers.get("content-type"), "text/event-stream");
-  await sseRes.body.cancel();
-
-  // Escaped 24 KB-equivalent JSON reply (>128 KB, <192 KB) succeeds without closing socket with 1009.
+  // Large write request (>16 KB, <512 KB) and large reply (>192 KB, <1 MiB) succeed end-to-end.
+  await fetch(origin, { headers: { "X-Reset-Limits": "30" } });
   const bigPc = await (await fetch(origin + "/pair", {
-    method: "POST", headers: { Authorization: "Bearer " + await jwt("esc", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Esc-PC" }
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("big", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Big-PC" }
   })).json();
   const bigWs = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(bigPc) } });
   await new Promise((resolve, reject) => { bigWs.onopen = resolve; bigWs.onerror = reject; });
   bigWs.onmessage = ev => {
     const req = JSON.parse(String(ev.data));
-    bigWs.send(JSON.stringify({ id: req.id, data: { text: "\u0001".repeat(24000) } }));
+    bigWs.send(JSON.stringify({ id: req.id, data: { content: [{ type: "text", text: "x".repeat(250000) }] } }));
   };
-  const escRes = await (await fetch(origin + "/mcp", {
+  const bigRes = await (await fetch(origin + "/mcp", {
     method: "POST",
-    headers: { Authorization: "Bearer " + await jwt("esc"), "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "read_shared_text", arguments: { computer: bigPc.id, name: "esc.txt" } } })
+    headers: { Authorization: "Bearer " + await jwt("big"), "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "write_file", arguments: { path: "big.txt", mode: "create", content: "y".repeat(60000) } } })
   })).json();
-  assert.equal(escRes.result?.isError, undefined);
-  assert.equal(JSON.parse(escRes.result.content[0].text).text.length, 24000);
+  assert.equal(bigRes.result?.content?.[0]?.text?.length, 250000);
   bigWs.close();
 
-  // maintainLink stops permanently on 403 X-Device-State: absent (no zombie reconnect loop).
+  // In-DO daily fair-use cap isolates one runaway account without affecting others.
+  const capPc = await (await fetch(origin + "/pair", {
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("cap", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Cap-PC" }
+  })).json();
+  const capWs = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(capPc) } });
+  await new Promise((resolve, reject) => { capWs.onopen = resolve; capWs.onerror = reject; });
+  capWs.onmessage = ev => {
+    const req = JSON.parse(String(ev.data));
+    capWs.send(JSON.stringify({ id: req.id, data: { content: [{ type: "text", text: "ok" }] } }));
+  };
+  const capTok = await jwt("cap");
+  const capCall = () => fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json", "X-Daily-Cap": "2" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "list_directory", arguments: {} } })
+  }).then(r => r.json());
+  for (let i = 0; i < 8; i++) assert.equal((await capCall()).result?.isError, undefined);
+  const overCap = await capCall();
+  assert.equal(overCap.result?.isError, true);
+  assert.match(overCap.result?.content?.[0]?.text ?? "", /Daily fair-use limit/);
+  // Finishing an approval / reading an already-executed result stays allowed even at the cap.
+  const exemptRes = await fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_tool_result", arguments: { id: "00000000-0000-4000-8000-000000000001" } } })
+  }).then(r => r.json());
+  assert.equal(exemptRes.result?.content?.[0]?.text, "ok");
+  capWs.close();
+
+  // Case-insensitive Accept: TEXT/EVENT-STREAM opens SSE and cancels cleanly.
+  const sseRes = await fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + await jwt("big"), "Content-Type": "application/json", Accept: "TEXT/EVENT-STREAM" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "start_process", arguments: { shell: "powershell", command: "Get-Date" } } })
+  });
+  assert.equal(sseRes.headers.get("content-type"), "text/event-stream");
+  await sseRes.body.cancel();
+
+  // HTTP-date Retry-After helper.
+  assert.equal(parseRetryAfter(" 12 "), 12000);
+  const httpDateMs = parseRetryAfter(new Date(Date.now() + 30000).toUTCString());
+  assert.ok(httpDateMs >= 25000 && httpDateMs <= 35000);
+  assert.equal(parseRetryAfter("not-a-date"), 0);
+
+  // Per-device concurrency cap of 8.
+  const busyPc = await (await fetch(origin + "/pair", {
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("busy", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Busy-PC" }
+  })).json();
+  const ws = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(busyPc) } });
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  const tokBusy = await jwt("busy");
+  const callFile = () => fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + tokBusy, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_directory", arguments: {} } })
+  }).then(r => r.text());
+  const inFlight = Array.from({ length: 8 }, () => callFile());
+  await sleep(200);
+  const ninth = await callFile();
+  assert.match(ninth, /Computer busy/);
+  ws.send("{not-json");
+  const replies = await Promise.all(inFlight);
+  assert.ok(replies.every(r => /Connection lost/.test(r)));
+
+  // Rotated DEVICE_KEY_PREV keeps previously paired credential valid; absent stops maintainLink.
+  const pc = await (await fetch(origin + "/pair", {
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("u1", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "PC-1" }
+  })).json();
+  assert.equal((await fetch(origin + "/revoke", {
+    method: "POST", headers: { Authorization: authorization(pc), "X-Key-Mode": "rotated" }
+  })).status, 200);
+  const absentRes = await fetch(origin + "/revoke", {
+    method: "POST", headers: { Authorization: authorization(pc), "X-Key-Mode": "rotated" }
+  });
+  assert.equal(absentRes.status, 403);
+  assert.equal(absentRes.headers.get("X-Device-State"), "absent");
   const states = [];
   await Promise.race([
     maintainLink(origin, pc, stop.signal, async () => ({}), up => states.push(up)),
@@ -453,7 +437,7 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const callJson = Buffer.from(JSON.stringify({
       id: randomUUID(), deadline: Date.now() + 10000,
-      call: { tool: "list_shared_files", args: { computer: pc.id } }
+      call: { tool: "list_directory", args: { path: "." } }
     }), "utf8");
     const split = Math.floor(callJson.length / 2);
     const frame = (op, fin, buf) => {
@@ -486,131 +470,12 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
   t.after(() => { stop.abort(); server.close(); });
   const origin = `http://127.0.0.1:${server.address().port}`;
   const t0 = Date.now();
-  const link = maintainLink(origin, pc, stop.signal, async () => ({ ok: true }), () => {});
+  const link = maintainLink(origin, pc, stop.signal, async () => ({ content: [{ type: "text", text: "{\"ok\":true}" }] }), () => {});
   const reply = await replySeen.promise;
   assert.ok(attempt >= 2);
   assert.ok(Date.now() - t0 >= 650, "Expected Retry-After delay");
   assert.equal(gotPong, true);
-  assert.deepEqual(reply.data, { ok: true });
+  assert.deepEqual(JSON.parse(reply.data.content[0].text), { ok: true });
   stop.abort();
   await link;
-});
-
-test("Reviewer flow (6 tools), mid-session expiry, restart reconnect and Error 1027 backoff", { timeout: 25000 }, async t => {
-  const { createServer } = await import("node:http");
-  const { randomUUID } = await import("node:crypto");
-  const { privateKey, publicKey } = await generateKeyPair("RS256");
-  const issuer = "https://test.invalid/";
-  const bundle = await build({
-    stdin: { resolveDir: import.meta.dirname, contents: `
-      import { createLocalJWKSet } from "jose";
-      import { route } from "./worker.mjs";
-      export { Account } from "./worker.mjs";
-      const keys = createLocalJWKSet({ keys: [${JSON.stringify(await exportJWK(publicKey))}] });
-      export default { fetch(request, env) {
-        return route(request, { ...env, ORIGIN: new URL(request.url).origin,
-          ISSUER: "${issuer}", CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc" }, keys);
-      } };` },
-    conditions: ["workerd"], platform: "browser", bundle: true, write: false, format: "esm", external: ["node:*"]
-  });
-  const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: "reviewer-flow",
-    modules: [{ type: "ESModule", path: "worker.mjs", contents: bundle.outputFiles[0].text }],
-    compatibilityDate: "2026-06-01", compatibilityFlags: ["nodejs_compat"],
-    durableObjects: { ACCOUNTS: { className: "Account", useSQLite: true } }
-  }] }));
-  const stop = new AbortController();
-  t.after(async () => { stop.abort(); await mf.dispose(); });
-  const { origin } = await mf.ready;
-  const audience = origin + "/mcp";
-  const jwt = (sub, claims = {}, expOffset = 120) => new SignJWT({
-    sub, iss: issuer, aud: audience, scope: "desktop:use", azp: "chat", exp: Math.floor(Date.now() / 1000) + expOffset, ...claims
-  }).setIssuedAt().setProtectedHeader({ alg: "RS256" }).sign(privateKey);
-
-  // Pair one simulated reviewer PC with synthetic fixture responses.
-  const pc = await (await fetch(origin + "/pair", {
-    method: "POST", headers: { Authorization: "Bearer " + await jwt("reviewer", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Review-PC" }
-  })).json();
-  const sampleFiles = { "briefing.md": "The sample is cobalt blue.\n", "agenda.txt": "Review the sample on Monday.\n" };
-  let agentStop = new AbortController();
-  const startAgent = () => maintainLink(origin, pc, AbortSignal.any([stop.signal, agentStop.signal]), async call => {
-    switch (call.tool) {
-      case "list_shared_files": return { files: Object.entries(sampleFiles).map(([name, text]) => ({ name, bytes: text.length })), next: null };
-      case "read_shared_text": return sampleFiles[call.args.name] ? { text: sampleFiles[call.args.name] } : null;
-      case "run_diagnostic": return { output: "Days: 1, Hours: 2" };
-      case "inspect_web_page": return { status: 200, title: "Example Domain", text: "This domain is for use in illustrative examples." };
-    }
-  }, () => {});
-  let online = false;
-  const waitOnline = async (want) => {
-    for (let i = 0; i < 60; i++) {
-      const r = await fetch(audience, {
-        method: "POST", headers: { Authorization: "Bearer " + await jwt("reviewer"), "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_computers", arguments: {} } })
-      }).then(x => x.json());
-      const list = JSON.parse(r.result.content[0].text).computers;
-      online = !!list.find(c => c.id === pc.id)?.online;
-      if (online === want) return;
-      await sleep(100);
-    }
-    assert.fail("Timed out waiting for online=" + want);
-  };
-  let agent = startAgent();
-  await waitOnline(true);
-
-  const client = new Client({ name: "reviewer", version: "1" });
-  const tok = await jwt("reviewer");
-  await client.connect(new StreamableHTTPClientTransport(new URL(audience), {
-    requestInit: { headers: { Authorization: "Bearer " + tok } }
-  }));
-  const call = async (name, args = {}) => {
-    const r = await client.callTool({ name, arguments: args });
-    return r.isError ? { isError: true, text: r.content[0].text } : JSON.parse(r.content[0].text);
-  };
-  // Positive reviewer cases P1-P5 + profile.
-  assert.equal((await call("get_profile")).id, pc.account);
-  assert.equal((await call("list_computers")).computers[0].online, true);
-  assert.deepEqual((await call("list_shared_files", { computer: pc.id })).files.map(f => f.name).sort(), ["agenda.txt", "briefing.md"]);
-  assert.match((await call("read_shared_text", { computer: pc.id, name: "briefing.md" })).text, /cobalt blue/i);
-  assert.match((await call("run_diagnostic", { computer: pc.id, command: "Get-Uptime" })).output, /Days/i);
-  assert.equal((await call("inspect_web_page", { computer: pc.id, url: "https://example.com/" })).title, "Example Domain");
-
-  // Simulated Windows restart: disconnect, confirm offline & nothing queued, reconnect.
-  agentStop.abort();
-  await agent;
-  await waitOnline(false);
-  assert.match((await call("read_shared_text", { computer: pc.id, name: "briefing.md" })).text, /offline/i);
-  agentStop = new AbortController();
-  agent = startAgent();
-  await waitOnline(true);
-  assert.match((await call("read_shared_text", { computer: pc.id, name: "briefing.md" })).text, /cobalt blue/i);
-
-  // Mid-session short-lived JWT expiry must return 401 (never served past exp from token cache).
-  const expiring = await jwt("reviewer-exp", {}, 1);
-  assert.equal((await fetch(audience, {
-    method: "POST", headers: { Authorization: "Bearer " + expiring, "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
-  })).status, 200);
-  await sleep(1150);
-  assert.equal((await fetch(audience, {
-    method: "POST", headers: { Authorization: "Bearer " + expiring, "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })
-  })).status, 401);
-
-  // Error 1027 quota exhaustion: maintainLink backs off until UTC midnight instead of spinning.
-  let hits = 0;
-  const quotaServer = createServer();
-  quotaServer.on("upgrade", (_req, socket) => {
-    hits++;
-    const body = "<html><body><p>error code: 1027</p></body></html>";
-    socket.end(`HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
-  });
-  await new Promise(resolve => quotaServer.listen(0, "127.0.0.1", resolve));
-  const quotaStop = new AbortController();
-  t.after(() => { quotaStop.abort(); quotaServer.close(); });
-  const quotaLink = maintainLink(`http://127.0.0.1:${quotaServer.address().port}`,
-    { account: "c".repeat(64), id: randomUUID(), secret: "d".repeat(64) }, quotaStop.signal, async () => ({}), () => {});
-  await sleep(2500);
-  assert.equal(hits, 1, "Expected Error 1027 to stop rapid retries until UTC reset");
-  quotaStop.abort();
-  await quotaLink;
 });

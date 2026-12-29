@@ -1,15 +1,18 @@
-// The manager owns this process and its stdin. No dependency on the private tunnel.
+// Runs either managed by Private Desktop Manager (piped stdin/stdout) or standalone (--console).
+// Bridges authorized ChatGPT relay calls directly to src/desktop.ts (all tools, local settings.json).
 import { mkdir, readFile, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import { base, root, file, closeGuardPool } from "./local.ts";
+import { desktop } from "./desktop.ts";
 import { protect, unprotect, atomicWriteText } from "./peer.ts";
 import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
 import { login } from "./public-login.ts";
-import { folderFor, perform } from "./public-actions.ts";
+import type { RelayRequest } from "./public-tools.ts";
 
 const consoleMode = process.argv.includes("--console");
 const consolePidFile = join(base, ".runtime", "public-console.json");
@@ -28,6 +31,12 @@ const record = credential.extend({
 });
 type Link = z.infer<typeof record>;
 const store = join(base, ".runtime", "chatgpt.dpapi");
+const modeFile = join(base, ".runtime", "public-mode.txt");
+let publicMode: "review" | "routine" = "review";
+try {
+  const saved = (await readFile(modeFile, "utf8")).trim();
+  if (saved === "routine" || saved === "review") publicMode = saved;
+} catch {}
 let links: Link[] = [];
 try {
   const encrypted = await readFile(store, "utf8");
@@ -43,6 +52,63 @@ async function save(next: Link[]) {
   links = next;
 }
 
+// One isolated desktop() instance per linked account so active sessions, caches,
+// and review approvals never leak across ChatGPT identities.
+const desktops = new Map<string, ReturnType<typeof desktop>>();
+function getDesktop(link: Link) {
+  let instance = desktops.get(link.id);
+  if (!instance) {
+    const audit = (event: string) => {
+      if (consoleMode && (event.startsWith("tool.") || event.startsWith("approval."))) {
+        logLine(`[${link.email}] ${event.split(" | ")[0]}`);
+      }
+    };
+    const disconnect = () => {
+      active.get(link.id)?.abort();
+      active.delete(link.id);
+      online.delete(link.id);
+      if (consoleMode) logLine(`${link.email} disconnected via shutdown tool.`);
+      else status();
+    };
+    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, false);
+    desktops.set(link.id, instance);
+  }
+  return instance;
+}
+
+async function invokeDesktop(link: Link, req: RelayRequest, signal: AbortSignal): Promise<unknown> {
+  const instance = getDesktop(link);
+  const server = instance.server();
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined, enableJsonResponse: true
+  });
+  const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: req.call.tool, arguments: req.call.args } };
+  const webReq = new Request("http://internal/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify(body),
+    signal
+  });
+  try {
+    await server.connect(transport);
+    const webRes = await transport.handleRequest(webReq, { parsedBody: body });
+    const parsed = await webRes.json() as { result?: unknown; error?: { code?: number; message?: string } };
+    if (parsed.error) {
+      return { isError: true, content: [{ type: "text", text: parsed.error.message ?? "Operation failed." }] };
+    }
+    return parsed.result ?? { isError: true, content: [{ type: "text", text: "Empty result." }] };
+  } finally {
+    await server.close().catch(() => {});
+  }
+}
+
+async function closeDesktop(id: string) {
+  const instance = desktops.get(id);
+  if (!instance) return;
+  desktops.delete(id);
+  await instance.close().catch(() => {});
+}
+
 const shuttingDown = new AbortController();
 const active = new Map<string, AbortController>();
 const online = new Set<string>();
@@ -55,7 +121,8 @@ function status() {
     ids: visible.map(link => link.id),
     labels: visible.map(link => link.email + (online.has(link.id) ? " (online)" : " (offline)")),
     pending: links.length - visible.length,
-    workspace: root
+    workspace: root,
+    mode: publicMode
   });
 }
 
@@ -65,14 +132,13 @@ function connect(link: Link) {
   const control = new AbortController();
   active.set(link.id, control);
   if (consoleMode) logLine(`Connecting ${link.email}...`);
-  void maintainLink(ORIGIN, link, control.signal, async (call, signal) => {
-    // Idle guards would look like an active private session to the manager.
-    try { return await perform(call, signal); } finally { closeGuardPool(); }
+  void maintainLink(ORIGIN, link, control.signal, async (req, signal) => {
+    try { return await invokeDesktop(link, req, signal); } finally { closeGuardPool(); }
   }, connected => {
     const changed = connected ? !online.has(link.id) : online.has(link.id);
     if (!changed) return;
     if (connected) online.add(link.id); else online.delete(link.id);
-    if (consoleMode) logLine(`${link.email} ${connected ? "is online." : "disconnected (retrying)."}`);
+    if (consoleMode) logLine(`${link.email} ${connected ? "is online (all tools ready)." : "disconnected (retrying)."}`);
     else status();
   });
 }
@@ -143,6 +209,15 @@ function signIn() {
 }
 
 async function action(line: string) {
+  if (line === "mode:review" || line === "mode:routine") {
+    const next = line === "mode:routine" ? "routine" : "review";
+    if (next === publicMode) return;
+    await atomicWriteText(modeFile, next);
+    publicMode = next;
+    await Promise.all(Array.from(desktops.keys(), id => closeDesktop(id)));
+    status();
+    return;
+  }
   if (line === "add") return signIn();
   if (line === "cancel") { waiting = undefined; return; }
   if (line === "approve") {
@@ -162,7 +237,7 @@ async function action(line: string) {
     const link = { ...grant, email: user.email, origin: ORIGIN, issuer: ISSUER, workspace: root, revoked: false };
     try {
       if (grant.account !== user.account) throw new Error();
-      await mkdir(file(folderFor(link.id), true));
+      await mkdir(file("ChatGPT-" + link.id, true));
       await save([...links, link]);
     } catch (e) {
       const cleanup = await fetch(ORIGIN + "/revoke", { method: "POST", redirect: "error",
@@ -179,6 +254,7 @@ async function action(line: string) {
   active.get(link.id)?.abort();
   active.delete(link.id);
   online.delete(link.id);
+  await closeDesktop(link.id);
   await save(links.map(item => item === link ? { ...item, revoked: true } : item));
   status();
   purgeDelay = 60000;
@@ -191,6 +267,7 @@ function serialize(task: () => Promise<void>) {
     send({ error: "Could not save the connection change. Check the network and local installation before reopening." });
   });
 }
+
 let closing = false;
 function shutdown() {
   if (closing) return;
@@ -199,6 +276,7 @@ function shutdown() {
   clearTimeout(purgeTimer);
   for (const control of active.values()) control.abort();
   void queue.finally(async () => {
+    await Promise.all(Array.from(desktops.keys(), id => closeDesktop(id)));
     if (consoleMode) await unlink(consolePidFile).catch(() => {});
     process.exit();
   });
@@ -208,7 +286,7 @@ if (consoleMode) {
   process.title = "Private Desktop \u2014 ChatGPT access";
   await atomicWriteText(consolePidFile, JSON.stringify({ pid: process.pid })).catch(() => {});
   process.stdout.write(`Private Desktop \u2014 ChatGPT access (v${pkg.version})\n`);
-  process.stdout.write(`Relay: ${ORIGIN} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n\n`);
+  process.stdout.write(`Relay: ${ORIGIN} | Mode: ${publicMode} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n\n`);
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   const visibleCount = links.filter(link => !link.revoked).length;

@@ -4,18 +4,19 @@ import { request as httpsRequest } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
-import { requestFrame, type DesktopCall } from "./public-tools.ts";
+import { requestFrame, type RelayRequest } from "./public-tools.ts";
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const credential = z.strictObject({ account: hash, id: z.uuid(), secret: hash });
 type Credential = z.infer<typeof credential>;
-type Operation = (call: DesktopCall, signal: AbortSignal) => Promise<unknown>;
+type Operation = (req: RelayRequest, signal: AbortSignal) => Promise<unknown>;
 
 // Identify the native client on workers.dev, which checks default library user agents.
 export const userAgent = "Private-Desktop/" + pkg.version + " (+https://github.com/AntnyGamer/private-desktop)";
 
 const wsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const maxIncomingBytes = 16384;
+const maxIncomingBytes = 512 * 1024;
+const maxOutgoingBytes = 1024 * 1024;
 const maxErrorBodyBytes = 16384;
 const emptyBuf = Buffer.alloc(0);
 export const quotaExhaustedRe = /(?:error(?:\s+code)?[:\s]+1027\b|exceeded\s+(?:the\s+)?daily\s+(?:request\s+)?limit)/i;
@@ -255,7 +256,7 @@ function openRfc6455(origin: string, headers: Record<string, string>, cb: WsCall
 
 export async function maintainLink(origin: string, link: Credential, stop: AbortSignal,
   perform: Operation, status: (online: boolean) => void) {
-  let delay = 2000;
+  let delay = 3000;
   while (!stop.aborted) {
     const session = new AbortController();
     const signal = AbortSignal.any([stop, session.signal]);
@@ -299,12 +300,14 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         status(true);
         last = Date.now();
         schedulePing();
-        healthyTimer = setTimeout(() => { delay = 2000; }, 10000);
+        // Require 60 s of stable connection before resetting reconnect backoff so flapping
+        // networks cannot burn thousands of /connect Worker requests per day.
+        healthyTimer = setTimeout(() => { delay = 3000; }, 60000);
         healthyTimer.unref();
       },
       onPong() {
         last = Date.now();
-        delay = 2000;
+        delay = 3000;
       },
       onReject(statusCode, headers, body) {
         if (statusCode === 403 && headers["x-device-state"] === "absent") {
@@ -320,28 +323,38 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
         if (signal.aborted || data.length > maxIncomingBytes) return end();
         if (data === "disconnect") return end();
         last = Date.now();
-        delay = 2000;
+        delay = 3000;
         if (data === "pong") return;
         let frame;
         try { frame = requestFrame.parse(JSON.parse(data)); } catch { return end(); }
-        const { id, deadline, call } = frame;
-        const remaining = Math.min(44000, deadline - Date.now());
-        if (call.args.computer !== link.id || remaining <= 0 || active.has(id)) return end();
+        const { id, deadline } = frame;
+        const remaining = Math.min(104000, deadline - Date.now());
+        if (remaining <= 0 || active.has(id)) return end();
         const callAbort = new AbortController();
         const callTimer = setTimeout(() => callAbort.abort(), remaining);
         callTimer.unref();
         const limit = AbortSignal.any([signal, callAbort.signal]);
         let reply;
         try {
-          if (active.size < 4) {
+          if (active.size < 8) {
             active.add(id);
-            try { reply = await perform(call, limit); } catch { /* no local paths/errors over the wire */ }
+            try { reply = await perform(frame, limit); } catch { /* no local paths/errors over the wire */ }
             finally { active.delete(id); }
           }
         } finally {
           clearTimeout(callTimer);
         }
-        if (!limit.aborted && client) client.sendText(JSON.stringify({ id, data: reply }));
+        if (!limit.aborted && client) {
+          const encoded = JSON.stringify({ id, data: reply });
+          if (Buffer.byteLength(encoded, "utf8") <= maxOutgoingBytes) {
+            client.sendText(encoded);
+          } else {
+            client.sendText(JSON.stringify({
+              id,
+              data: { isError: true, content: [{ type: "text", text: "Response exceeded the 1 MiB relay limit. Request a smaller page or lower preview resolution." }] }
+            }));
+          }
+        }
       },
       onClose: end
     });
