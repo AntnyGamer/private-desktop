@@ -28,14 +28,13 @@
   :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: transparent; color: var(--fg); font: 13.5px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
-  main { width: 100%; padding: 14px 16px; }
+  main { width: 100%; padding: 0; }
   .card {
     animation: enter 150ms cubic-bezier(.16,1,.3,1);
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 14px 15px 12px;
-    box-shadow: 0 1px 2px light-dark(rgba(15,23,42,.04), rgba(0,0,0,.35));
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 14px 16px 12px;
   }
   .head {
     display: flex;
@@ -179,12 +178,13 @@
   button:disabled { opacity: 0.45; cursor: default; }
   #state {
     margin: 0;
-    padding: 4px 2px;
+    padding: 12px 16px;
     font-size: 12.5px;
     font-weight: 500;
     color: var(--muted);
     transition: opacity 120ms ease;
   }
+  #recheck { margin: 0 16px 12px; }
   #state:empty { display: none; }
   #state[data-tone="ok"] { color: var(--ok); }
   #state[data-tone="err"] { color: var(--danger); }
@@ -194,7 +194,7 @@
     .card, summary::before, button, #state { animation: none; transition: none; }
   }
   @media (max-width: 360px) {
-    main { padding: 10px; }
+    main { padding: 0; }
     .card { padding: 12px; }
     .actions { width: 100%; justify-content: flex-end; }
     button { flex: 1 1 auto; }
@@ -285,6 +285,7 @@
     finished=true;
     recheck.hidden=true;
     clearInterval(timer);
+    clearTimeout(layoutRetry);
     el("timer").textContent="";
     view.hidden=true;
     el("target").textContent="";
@@ -390,7 +391,7 @@
       }else{
         const titles={fill:"Fill browser field",select:"Select dropdown option",check:"Check browser control",uncheck:"Uncheck browser control",
           hover:"Hover browser element",press:"Press key on element",click:"Click browser element"};
-        title=prefix+titles[args.action];
+        title=prefix+(titles[args.action]??"Browser action");
         target=describeTarget(args);
       }
       note=typeof args.page_url==="string"?args.page_url:"";
@@ -439,10 +440,8 @@
     if(seconds<=0){end("Expired","","expired");return;}
     el("timer").textContent=Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
   }
-  function reveal(item){
-    if(finished||busy||submittedProofs.has(item.proof))return;
+  function showCard(item,enabled){
     const info=describe(item);
-    review=Object.freeze(item);
     view.dataset.phase=item.phase;
     view.dataset.delete=String(info.deletion);
     el("eyebrow").textContent=info.output?"Output sharing review":info.recycle?"Recycle Bin":info.deletion?"Permanent deletion":"Action review";
@@ -457,44 +456,60 @@
     el("exact").scrollTop=0;
     details.open=false;
     allow.textContent=info.output?"Share once":info.recycle?"Move to Recycle Bin":info.deletion?"Delete permanently":"Run once";
-    deny.disabled=allow.disabled=false;
+    deny.disabled=allow.disabled=!enabled;
     setStatus("");
     view.hidden=false;
+    notifySize();
+  }
+  function reveal(item){
+    if(finished||busy||submittedProofs.has(item.proof))return;
+    review=Object.freeze(item);
+    if(view.hidden)showCard(item,true);
+    else deny.disabled=allow.disabled=false;
     clearInterval(timer);
     timer=setInterval(tick,1000);
     tick();
-    notifySize();
   }
-  // Always verify via review_status BEFORE revealing controls so a remounted or
+  let layoutRetry;
+  // Always verify via review_status BEFORE enabling controls so a remounted or
   // cached review never flashes enabled buttons after a decision was submitted.
-  function verifyAndReveal(item){
+  async function verifyAndReveal(item){
     if(finished||busy||submittedProofs.has(item.proof))return;
-    if(!ready){pendingCandidate=item;return;}
+    pendingCandidate=item;
+    if(!ready)return;
     if(verifyingProof===item.proof||review?.proof===item.proof)return;
-    pendingCandidate=undefined;
+    if(!document.documentElement.getClientRects().length){
+      if(Date.now()>=item.expiresAt){end("Expired","","expired");return;}
+      clearTimeout(layoutRetry);
+      layoutRetry=setTimeout(()=>retryPending(()=>true),300);
+      return;
+    }
+    clearTimeout(layoutRetry);
     recheck.hidden=true;
     verifyingProof=item.proof;
-    requestAnimationFrame(async()=>{
+    // Show the preview immediately with disabled controls so the user is not stuck on "Loading…".
+    el("timer").textContent="Checking…";
+    showCard(item,false);
+    try{
+      const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}},6000);
       if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-      if(!document.documentElement.getClientRects().length){verifyingProof=undefined;return;}
-      try{
-        const status=await rpc("tools/call",{name:"review_status",arguments:{id:item.id,proof:item.proof}});
-        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-        const st=status?.structuredContent?.status;
-        if(!st||status.structuredContent.callId!==item.id)throw new Error("Missing status");
-        verifyingProof=undefined;
-        if(status.isError){end("No longer pending","","done");return;}
-        if(st==="awaiting_user")reveal(item);
-        else show(status);
-      }catch{
-        if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
-        verifyingProof=undefined;
-        // A cached card can outlive its approval. Retry only the read-only status check.
-        pendingCandidate=item;
-        recheck.hidden=false;
-        setStatus("Could not confirm this review is still pending.","err");
-      }
-    });
+      const st=status?.structuredContent?.status;
+      if(!st||status.structuredContent.callId!==item.id)throw new Error("Missing status");
+      verifyingProof=undefined;
+      pendingCandidate=undefined;
+      if(status.isError){end("No longer pending","","done");return;}
+      if(st==="awaiting_user")reveal(item);
+      else show(status);
+    }catch{
+      if(finished||busy||verifyingProof!==item.proof||submittedProofs.has(item.proof))return;
+      verifyingProof=undefined;
+      // A cached card can outlive its approval. Retry only the read-only status check.
+      pendingCandidate=item;
+      view.hidden=true;
+      el("timer").textContent="";
+      recheck.hidden=false;
+      setStatus("Could not confirm this review is still pending.","err");
+    }
   }
   function terminalMessage(data){
     const reason={approval_declined:"denied",approval_expired:"expired",approval_cancelled:"cancelled"};
@@ -559,6 +574,7 @@
     busy=true;
     submittedProofs.add(active.proof);
     clearInterval(timer);
+    clearTimeout(layoutRetry);
     el("timer").textContent="";
     deny.disabled=allow.disabled=true;
     view.hidden=true;
@@ -623,12 +639,19 @@
     clearTimeout(slot.expiry);
     if(msg.error)slot.reject(msg.error);else slot.resolve(msg.result);
   });
+  function retryPending(check){
+    if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&check())verifyAndReveal(pendingCandidate);
+  }
   rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);
       send({method:"ui/notifications/initialized",params:{}});
-      new ResizeObserver(notifySize).observe(document.getElementById("root"));
+      new ResizeObserver(()=>{
+        retryPending(()=>document.documentElement.getClientRects().length);
+        notifySize();
+      }).observe(document.getElementById("root"));
+      document.addEventListener("visibilitychange",()=>retryPending(()=>document.visibilityState!=="hidden"));
       notifySize();
       if(pendingCandidate&&!finished&&!busy){verifyAndReveal(pendingCandidate);}
       else if(!review&&!verifyingProof&&!finished){

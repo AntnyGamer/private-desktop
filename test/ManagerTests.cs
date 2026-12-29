@@ -240,6 +240,22 @@ internal static class ManagerTests
         CallMethod("UpdateModeVisibility");
         Console.WriteLine("Passed six-tab order, unconfigured/public ChatGPT summaries, console restart, shared folder reuse, auto-close, modeSeq sync, and independent Settings checks.");
 
+        using (var reopened = new PrivateDesktopManager(true) { ShowInTaskbar=false, Opacity=0, StartPosition=FormStartPosition.Manual,
+                                                              Location=new System.Drawing.Point(-5000,-5000) }) {
+            var oldApp = app;
+            app = reopened;
+            try {
+                SetField("autoUpdateChecked", true);
+                app.Show();
+                Until(() => !Field<bool>("busy") && Field<string>("original") != null, "Reopen (--keep-open) startup failed.");
+                Check(!Field<bool>("autoCloseEligible"), "Reopening with --keep-open must not arm auto-close.");
+            } finally {
+                app.Close();
+                app = oldApp;
+            }
+        }
+        Console.WriteLine("Passed --keep-open reopen check.");
+
         tabs.SelectedTab = devicesTab;
         Until(() => Field<DataGridView>("devices").Enabled,"Devices did not load.");
         Check(Field<string>("originalDevices")=="[]","Expected empty device list.");
