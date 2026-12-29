@@ -41,7 +41,8 @@ test("native Rust regex, Unicode columns, globs, context, and invalid patterns",
 });
 test("large text line paging and streamed file copy preserve hashes and boundaries",async t=>{
   const {dir,path}=await fixture(t);
-  const data=Buffer.from("12345678\n".repeat(4000000)+"😀tail\r\nlast");
+  const lineCount=Math.ceil((policy.editMiB*1024*1024+65536)/9);
+  const data=Buffer.from("12345678\n".repeat(lineCount)+"😀tail\r\nlast");
   await writeFile(join(dir,"large.txt"),data);
   const signal=AbortSignal.timeout(30000),hash=createHash("sha256").update(data).digest("hex");
   const fastFirst=await readLines(path("large.txt"),0,2,90000,signal);
@@ -53,7 +54,7 @@ test("large text line paging and streamed file copy preserve hashes and boundari
   const first=await readLines(path("large.txt"),0,2,90000,signal,true);
   assert.equal(first.text,"12345678\n12345678\n");assert.equal(first.sha256,hash);
   const tail=await readLines(path("large.txt"),-2,2,90000,signal,true);
-  assert.equal(tail.totalLines,4000002);assert.equal(tail.text,"😀tail\r\nlast");
+  assert.equal(tail.totalLines,lineCount+2);assert.equal(tail.text,"😀tail\r\nlast");
   assert.equal(tail.sha256,hash);assert.equal(tail.nextLine,null);
   const copy=await copyRegular(path("large.txt"),path("copy.txt"),signal);
   assert.equal(copy.bytes,data.length);assert.equal(copy.sha256,hash);

@@ -16,7 +16,7 @@ import { peers, peerRequest, PeerReview } from "./peer.ts";
 import { allowedPeerTool } from "./peer-rpc.ts";
 import { editLegacyXls } from "./legacy-xls.ts";
 import {BrowserSessions,BrowserFailure,browserWaitStates,isolatedMinutes,attachedMinutes} from "./browser.ts";
-import {serverIcon,toolPresentation,activityRequest,activityResult,localCommandPreview,type ToolActivityEvent} from "./presentation.ts";
+import {serverIcon,toolPresentation,activityRequest,activityResult,type ToolActivityEvent} from "./presentation.ts";
 import {redactText} from "./redact.ts";
 
 const duration=(m:typeof isolatedMinutes)=>m.idle+" min idle, "+m.max+" min maximum";
@@ -113,7 +113,7 @@ export function needsOutputReview(a:{
   if(a.name==="read_process_output"&&a.routine)return !a.terminalStatusOnly;
   return a.reviewOutput||a.sharedSession||a.combined;
 }
-export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, routine=false, browsers?:BrowserSessions, unrestricted=false, displayCommand?:(preview:string)=>void, onActivity?:(event:ToolActivityEvent)=>void) {
+export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, routine=false, browsers?:BrowserSessions, unrestricted=false, onActivity?:(event:ToolActivityEvent)=>void) {
   const browserSessions=browsers??new BrowserSessions(undefined,undefined,undefined,unrestricted);
   const fullAccess=unrestricted;
   const modeName=fullAccess?"unrestricted":trusted?"trusted":routine?"routine":"review";
@@ -446,10 +446,6 @@ export function desktop(audit:Audit, trusted:boolean, disconnect?:()=>void, rout
               const actionSummary=activityRequest(name,args);
               event("execution.started",actionSummary?"activity="+actionSummary:"");
               const approvalLabel=fullAccess?undefined:saved?"Saved command":githubWrite?"GitHub write":verifiedDelete?"Verified delete":automatic?"Diagnostic":(!routine&&!trusted&&(readOnlyMetaTools.has(name)||reviewExemptTools.has(name)))?"Exempt":undefined;
-              // Separate local-only callbacks keep commands, args and results out of audit files and MCP replies.
-              if(name==="start_process"&&typeof args.command==="string"&&args.command&&displayCommand){
-                try{displayCommand(localCommandPreview(args.command));}catch{/* Display never blocks execution. */}
-              }
               emitActivity({type:"started",callId:entry.id,tool:name,mode:modeName,approvalLabel,summary:actionSummary||undefined,args});
               const wasPeerApproved=Boolean(peerReview);
               const data=peerReview?await peerReview.decide("allow",signal):await fn(combinedStart||combinedInput?{...args,share_text_output:combined}:args,signal,approvedPeers??[],automatic||githubWrite,()=>{entry.operationMayHaveRun=true;});

@@ -13,7 +13,7 @@ test("prompt recognition handles ANSI sequences, REPLs, shell and confirmation p
     ["sqlite> ","database"],["postgres=> ","database"],
     ["Continue? [Y/n] ","confirmation"],["Password: ","sensitive_input"]
   ])assert.equal(detectPrompt(text!),kind,text);
-  for(const text of ["completed > 5\n","ordinary output\n","value=","name#","PS C:\\Workspace>\nfinished"])assert.equal(detectPrompt(text),undefined,text);
+  for(const text of ["completed > 5\n","foo=>","ordinary output\n","value=","name#","PS C:\\Workspace>\nfinished"])assert.equal(detectPrompt(text),undefined,text);
 });
 
 test("prompt wait after input cannot reuse a stale prompt",async t=>{

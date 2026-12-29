@@ -36,7 +36,7 @@ export function redactText(value: string): string {
       });
 }
 
-const sensitiveTextRe = /(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|asplaintext|encodedcommand|sshpass|auth\s+token|oauth2[-_]?bearer|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u\s|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|https?:\/\/[^/\s]+:[^@\s]+@)/i;
+const sensitiveTextRe = /(?:password|passwd|passphrase|secret|token|api[_ -]?key|authorization|cookie|credential|private[_ -]?key|client[_ -]?secret|connection[_ -]?string|access[_ -]?key|securestring|asplaintext|encodedcommand|sshpass|auth\s+token|oauth2[-_]?bearer|net\s+use|(?:curl|wget)\s+[^\r\n]*?(?:-u|--user\b)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|https?:\/\/[^/\s]+:[^@\s]+@)/i;
 
 export const sensitivePromptRe = /(?:password|passphrase|verification code|security code|recovery code|one.time (?:code|password)|enter pin|authenticator code|api key|access token)(?: for [^:\r\n]{1,200})?\s*:\s*$/i;
 
@@ -64,8 +64,8 @@ const consoleExtraKvRe = /((?:connection[_-]?string|private[_-]?key|access[_-]?k
 const cliSecretFlagRe = /((?:^|\s)--?(?:password|passwd|passphrase|token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|bearer|oauth2[-_]?bearer)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
 const urlUserInfoRe = /(https?:\/\/)[^/\s@:]+:[^/\s@]+@/gi;
 const jwtRe = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g;
-const curlUserFlagRe = /(\b(?:curl|wget)\b[^\r\n]*?(?:-u|--user)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
-const sshpassFlagRe = /(\bsshpass\b[^\r\n]*?(?:-p|--password)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+const curlUserFlagRe = /(\b(?:curl|wget)\b[^\r\n]*?(?:-u\s*|--user(?:=|\s+)))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
+const sshpassFlagRe = /(\bsshpass\b[^\r\n]*?(?:-p\s*|--password(?:=|\s+)))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"';&|)]+)/gi;
 
 /** Always redacts recognized secrets for local console display, even in Unrestricted mode. */
 export function redactConsoleText(value: string): string {

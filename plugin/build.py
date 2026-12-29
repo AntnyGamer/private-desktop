@@ -40,7 +40,7 @@ if cfg.get("video") and not cfg["video"].startswith("https://"):
     sys.exit("Use an HTTPS demo URL.")
 if cfg.get("video"):
     metadata["review"]["demo_recording_url"] = cfg["video"]
-mcp = (plugin / "mcp.json").read_text().replace("https://desktop.invalid", origin).replace(
+mcp = (plugin / "mcp.json").read_text(encoding="utf-8").replace("https://desktop.invalid", origin).replace(
     "https://login.invalid/", issuer).replace("replace-chat-client", cfg["CHAT_CLIENT"])
 setup = (plugin / "skills/setup/SKILL.md").read_text(encoding="utf-8").replace("https://desktop.invalid", origin)
 with ZipFile(out / "private-desktop-plugin.zip", "w", ZIP_DEFLATED) as package:

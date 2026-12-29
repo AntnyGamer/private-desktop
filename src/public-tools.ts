@@ -19,7 +19,7 @@ export const requestFrame = z.strictObject({
 export type DesktopCall = z.infer<typeof callFrame>;
 export type RelayRequest = z.infer<typeof requestFrame>;
 export type PublicMode = "review" | "routine" | "unrestricted";
-export type PublicLogLevel = "off" | "standard" | "detailed";
+export type PublicLogLevel = "standard" | "detailed";
 
 function parseSequencedAction<T extends string>(line: string, re: RegExp): { value: T; seq?: number } | null {
   const match = re.exec(line);
@@ -34,8 +34,10 @@ export function parsePublicModeAction(line: string): { mode: PublicMode; seq?: n
   return parsed ? (parsed.seq !== undefined ? { mode: parsed.value, seq: parsed.seq } : { mode: parsed.value }) : null;
 }
 
-const logActionRe = /^log:(off|standard|detailed)(?::([1-9][0-9]{0,8}))?$/;
+const logActionRe = /^log:(off|compact|standard|detailed)(?::([1-9][0-9]{0,8}))?$/;
 export function parsePublicLogAction(line: string): { level: PublicLogLevel; seq?: number } | null {
-  const parsed = parseSequencedAction<PublicLogLevel>(line, logActionRe);
-  return parsed ? (parsed.seq !== undefined ? { level: parsed.value, seq: parsed.seq } : { level: parsed.value }) : null;
+  const parsed = parseSequencedAction<string>(line, logActionRe);
+  if (!parsed) return null;
+  const level: PublicLogLevel = parsed.value === "detailed" ? "detailed" : "standard";
+  return parsed.seq !== undefined ? { level, seq: parsed.seq } : { level };
 }

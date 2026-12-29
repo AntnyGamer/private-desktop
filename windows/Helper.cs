@@ -256,13 +256,13 @@ class Helper {
         if (launcher != null) WatchLauncher(launcher);
         bool diagnosticConsole = launcher != null || standaloneConsole;
         if (standaloneConsole) {
-            try { Console.Title = "Private Desktop \u2014 ChatGPT access"; } catch {}
+            try { Console.Title = "Private Desktop: ChatGPT access"; } catch {}
         }
         var info = new ProcessStartInfo(program, args) {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
-        if (standaloneConsole && EnableConsoleColors()) {
+        if (diagnosticConsole && EnableConsoleColors()) {
             info.EnvironmentVariables["PRIVATE_PC_CONSOLE_COLOR"] = "1";
         }
         if (standaloneConsole) {
@@ -445,7 +445,7 @@ class Helper {
                 return File.Exists(app) && LaunchDetached(app) ? 0 : 1;
             }
             if (args[0] == "guarded-session" && args.Length == 4) return Run(args[1], args[2], null, args[3]);
-        } catch (Exception e) { Console.Error.WriteLine("Private PC helper could not complete this request: " + e.GetType().Name); }
+        } catch (Exception e) { Console.Error.WriteLine("Private Desktop helper could not complete this request: " + e.GetType().Name); }
         return 2;
     }
 }

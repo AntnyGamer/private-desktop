@@ -75,8 +75,6 @@ test("line reads, atomic multi-edit, and filtered persistent search",async t=>{
   await call("write_file",{path:dir+"/excluded/other.ts",mode:"create",content:"Needle"});
   let page2=await call("start_search",{path:dir,query:"Needle",in_content:true,extensions:[".ts"],exclude_directories:["excluded"],case_sensitive:true,wait_ms:5000,wait_for:"done",limit:10});
   assert.equal(page2.done,true);
-  for(let i=0;i<20&&!page2.done;i++)page2=await call("get_more_search_results",{search:page2.search,offset:0,wait_ms:1000});
-  assert.equal(page2.done,true);
   assert.equal(page2.available,1);
   assert.equal(page2.results[0].path.replaceAll("\\","/"),path);
 });

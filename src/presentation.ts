@@ -103,16 +103,6 @@ function fileKinds(values: unknown[]) {
   return kinds.length ? "; " + kinds.slice(0, 3).join(", ") + (kinds.length > 3 ? ", other types" : "") : "";
 }
 
-// Local console only, never appended to audit events or returned over MCP.
-// Hide commands that may carry credentials even in Unrestricted mode.
-export function localCommandPreview(command: string): string {
-  if (isSensitiveCommand(command)) return "[command hidden: possible sensitive value]";
-  const clipped = command.slice(0, 3000);
-  const safe = clipped.replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, c =>
-    c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
-  return safe + (command.length > clipped.length ? " … [command truncated]" : "");
-}
-
 export function activityRequest(name: string, a: Record<string, unknown>): string {
   switch (name) {
     case "start_process": {
@@ -201,12 +191,14 @@ export function activityResult(name: string, text: string): string {
 
 // --- Shared console logging (used by both ChatGPT relay console and Private Tunnel console) ---
 
-export type LogLevel = "off" | "standard" | "detailed";
+export type LogLevel = "standard" | "detailed";
 
 export function parseLogLevel(raw: string | undefined | null): LogLevel | null {
   const value = (raw ?? "").trim();
-  if (value === "off" || value === "standard" || value === "detailed") return value;
-  if (value === "compact") return "standard";
+  if (value === "detailed") return "detailed";
+  // Map legacy "compact" and "off" values to concise "standard" output so the
+  // two-state Console activity checkbox always reflects actual console behavior.
+  if (value === "standard" || value === "compact" || value === "off") return "standard";
   return null;
 }
 
@@ -220,7 +212,7 @@ export function readBoundedPreference<T extends string>(filePath: string, parse:
   }
 }
 
-export function readLogLevelPreference(filePath: string, fallback: LogLevel = "standard"): LogLevel {
+export function readLogLevelPreference(filePath: string, fallback: LogLevel = "detailed"): LogLevel {
   return readBoundedPreference(filePath, parseLogLevel, fallback);
 }
 
@@ -261,6 +253,13 @@ export function sanitizeConsoleText(raw: string, multiline = true): string {
   return clean;
 }
 
+function safeSlice(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (value.length <= maxChars) return value;
+  const last = value.charCodeAt(maxChars - 1);
+  return value.slice(0, last >= 0xD800 && last <= 0xDBFF ? maxChars - 1 : maxChars);
+}
+
 function truncateBlock(raw: string, maxChars: number, maxLines: number): { lines: string[]; note?: string } {
   const normalized = sanitizeConsoleText(raw, true).replace(/\n+$/g, "");
   if (!normalized) return { lines: [] };
@@ -277,7 +276,7 @@ function truncateBlock(raw: string, maxChars: number, maxLines: number): { lines
     const remaining = maxChars - usedChars - sep;
     if (remaining <= 0) { truncated = true; break; }
     if (line.length > remaining) {
-      line = line.slice(0, remaining);
+      line = safeSlice(line, remaining);
       truncated = true;
     }
     out.push(line);
@@ -328,7 +327,50 @@ function shortId(value: unknown): string {
 
 function safeInline(value: string, maxLen = 260): string {
   const redacted = sanitizeConsoleText(redactConsoleText(value), false);
-  return redacted.length > maxLen ? redacted.slice(0, maxLen) + "…" : redacted;
+  return redacted.length > maxLen ? safeSlice(redacted, maxLen) + "…" : redacted;
+}
+
+function effectiveCall(tool: string, args: Record<string, unknown> | undefined): { tool: string; args?: Record<string, unknown> } {
+  if (tool === "device_call" && typeof args?.tool === "string" && args.args && typeof args.args === "object" && !Array.isArray(args.args)) {
+    return { tool: args.tool, args: args.args as Record<string, unknown> };
+  }
+  return { tool, args };
+}
+
+function hasSensitiveCommandOrInput(tool: string, args: Record<string, unknown> | undefined): boolean {
+  const target = effectiveCall(tool, args);
+  if (target.tool === "start_process" && typeof target.args?.command === "string" && isSensitiveCommand(target.args.command)) {
+    return true;
+  }
+  if (target.tool === "send_input" && typeof target.args?.text === "string" && isSensitiveText(target.args.text)) {
+    return true;
+  }
+  return false;
+}
+
+function collectArgPaths(args: Record<string, unknown> | undefined): string[] {
+  if (!args) return [];
+  const out: string[] = [];
+  if (typeof args.path === "string") out.push(args.path);
+  if (typeof args.other_path === "string") out.push(args.other_path);
+  if (Array.isArray(args.paths)) {
+    for (const p of args.paths) if (typeof p === "string") out.push(p);
+  }
+  if (Array.isArray(args.sections)) {
+    for (const s of args.sections) if (typeof s?.path === "string") out.push(s.path);
+  }
+  if (Array.isArray(args.files)) {
+    for (const f of args.files) if (typeof f?.path === "string") out.push(f.path);
+  }
+  return out;
+}
+
+function hasSensitiveTargetPath(tool: string, args: Record<string, unknown> | undefined, data: any): boolean {
+  const target = effectiveCall(tool, args);
+  const paths = collectArgPaths(target.args);
+  if (paths.some(p => isSensitivePath(p))) return true;
+  if (Array.isArray(data) && data.some((row: any) => typeof row?.path === "string" && isSensitivePath(row.path))) return true;
+  return false;
 }
 
 function summarizeArgValue(key: string, value: unknown): string | undefined {
@@ -341,7 +383,7 @@ function summarizeArgValue(key: string, value: unknown): string | undefined {
     return `(${value.length.toLocaleString("en-US")} chars, ${quantity(lines, "line")})`;
   }
   if (key === "text") {
-    return typeof value === "string" ? `[hidden · ${value.length.toLocaleString("en-US")} chars]` : undefined;
+    return typeof value === "string" ? `[hidden: ${value.length.toLocaleString("en-US")} chars]` : undefined;
   }
   if (key === "rows" && Array.isArray(value)) return `(${quantity(value.length, "row")})`;
   if (key === "session" || key === "browser" || key === "search" || key === "job" || key === "id" || key === "snapshot") {
@@ -354,7 +396,7 @@ function summarizeArgValue(key: string, value: unknown): string | undefined {
     const shown = value.slice(0, 3).map(v => typeof v === "string" ? sanitizeConsoleText(sanitizeConsoleUrl(v), false).slice(0, 120) : "?");
     return shown.join(", ") + (value.length > 3 ? ` (+${value.length - 3} more)` : "");
   }
-  if ((key === "query" || key === "replacement" || key === "host") && typeof value === "string") {
+  if ((key === "query" || key === "replacement" || key === "host" || key === "filter" || key === "option_query") && typeof value === "string") {
     return isSensitiveText(value) ? "[hidden: possible sensitive value]" : safeInline(value, 180);
   }
   if (typeof value === "string") return safeInline(value, 220);
@@ -363,7 +405,12 @@ function summarizeArgValue(key: string, value: unknown): string | undefined {
     if (!value.length) return undefined;
     if (key === "additional") return quantity(value.length, "extra item");
     if (value.every(v => typeof v === "string" || typeof v === "number")) {
-      const shown = value.slice(0, 5).map(v => typeof v === "string" ? safeInline(v, 100) : String(v));
+      const checkSensitive = key === "alternatives";
+      const shown = value.slice(0, 5).map(v =>
+        typeof v === "string"
+          ? (checkSensitive && isSensitiveText(v) ? "[hidden]" : safeInline(v, 100))
+          : String(v)
+      );
       return shown.join(", ") + (value.length > 5 ? ` (+${value.length - 5} more)` : "");
     }
     return `(${quantity(value.length, "item")})`;
@@ -393,7 +440,7 @@ function formatDetailedArgs(tool: string, args: Record<string, unknown> | undefi
   if (tool === "send_input") {
     fields.push(`session: ${shortId(args.session)}`);
     const len = typeof args.text === "string" ? args.text.length : 0;
-    fields.push(`input: [hidden · ${len.toLocaleString("en-US")} chars]`);
+    fields.push(`input: [hidden: ${len.toLocaleString("en-US")} chars]`);
     if (args.close_input === true) fields.push("close_input: true");
     if (args.wait_for) fields.push(`wait_for: ${safeWait(args.wait_for)}`);
     return { fields };
@@ -402,7 +449,7 @@ function formatDetailedArgs(tool: string, args: Record<string, unknown> | undefi
   if (tool === "edit_files" && Array.isArray(args.files)) {
     const names = args.files.slice(0, 5).map((f: any) => safeInline(String(f?.path ?? "?"), 120));
     const edits = args.files.reduce((n: number, f: any) => n + countOf(f?.edits), 0);
-    fields.push(`${args.apply === true ? "apply" : "preview"}: ${quantity(args.files.length, "file")} (${names.join(", ")}${args.files.length > 5 ? ` +${args.files.length - 5} more` : ""}) · ${quantity(edits, "replacement")}`);
+    fields.push(`${args.apply === true ? "apply" : "preview"}: ${quantity(args.files.length, "file")} (${names.join(", ")}${args.files.length > 5 ? ` +${args.files.length - 5} more` : ""}), ${quantity(edits, "replacement")}`);
     return { fields };
   }
 
@@ -450,7 +497,11 @@ function formatBrowserStep(step: any): string {
     const shown = hidden ? "[input hidden]" : `"${safeInline(String(step?.value ?? ""), 60)}"`;
     return `fill ${label} = ${shown}`.trim();
   }
-  if (action === "select" && step?.option !== undefined) return `select ${label} -> "${safeInline(String(step.option), 60)}"`.trim();
+  if (action === "select" && step?.option !== undefined) {
+    const hidden = isSensitiveField(step?.label, step?.context, step?.role) || (typeof step?.option === "string" && isSensitiveText(step.option));
+    const shown = hidden ? "[input hidden]" : `"${safeInline(String(step.option), 60)}"`;
+    return `select ${label} -> ${shown}`.trim();
+  }
   if (action === "press" && step?.key !== undefined) return `press ${safeInline(String(step.key), 24)}`.trim();
   return `${action} ${label}`.trim();
 }
@@ -460,15 +511,43 @@ function hasSensitivePromptTail(text: string): boolean {
   return sensitivePromptRe.test(last);
 }
 
-function parseExitCode(tool: string, text: string | undefined): number | undefined {
+type ProcessOutcome = {
+  exitCode?: number;
+  running: boolean;
+  terminated: boolean;
+  launchFailed: boolean;
+  stopReason?: string;
+  sessionId?: string;
+  more: boolean;
+  possiblePrompt: boolean;
+};
+
+function parseProcessOutcome(tool: string, text: string | undefined): ProcessOutcome | undefined {
   if (!text || (tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output")) return undefined;
   try {
-    const parsed = JSON.parse(text);
-    return typeof parsed?.exit === "number" && Number.isSafeInteger(parsed.exit) ? parsed.exit : undefined;
+    const data = JSON.parse(text);
+    if (!data || typeof data !== "object" || typeof data.done !== "boolean") return undefined;
+    const exitCode = typeof data.exit === "number" && Number.isSafeInteger(data.exit) ? data.exit : undefined;
+    const done = data.done;
+    const launchFailed = data.state === "launch_failed";
+    const stopReason = typeof data.stopReason === "string" && data.stopReason ? safeInline(data.stopReason, 40) : undefined;
+    const terminated = done && !launchFailed && (data.state === "terminated" || stopReason !== undefined || exitCode === undefined);
+    return {
+      exitCode,
+      running: !done,
+      terminated,
+      launchFailed,
+      stopReason,
+      sessionId: typeof data.session === "string" ? data.session : undefined,
+      more: data.more === true,
+      possiblePrompt: data.possiblePrompt === true
+    };
   } catch {
     return undefined;
   }
 }
+
+type ResultOutcome = "ok" | "running" | "warning" | "error";
 
 function formatResultDetails(
   tool: string,
@@ -477,7 +556,7 @@ function formatResultDetails(
   hasImage: boolean,
   responseBytes: number,
   suppressSensitiveOutput: boolean
-): { lines: string[]; note?: string; exitCode?: number; sessionId?: string; sensitivePrompt?: boolean; running?: boolean; more?: boolean; possiblePrompt?: boolean } {
+): { lines: string[]; note?: string; outcome?: ResultOutcome; exitCode?: number; sessionId?: string; sensitivePrompt?: boolean; running?: boolean; terminated?: boolean; launchFailed?: boolean; stopReason?: string; more?: boolean; possiblePrompt?: boolean } {
   if (hasImage) {
     let meta = "";
     try {
@@ -487,37 +566,60 @@ function formatResultDetails(
         if (parsed.mimeType) parts.push(String(parsed.mimeType));
         if (parsed.width && parsed.height) parts.push(`${parsed.width}×${parsed.height}`);
         if (parsed.page !== undefined) parts.push(`page ${parsed.page}`);
-        meta = parts.join(" · ");
+        meta = parts.join(", ");
       }
     } catch {}
-    return { lines: [`[image${meta ? " " + meta : ""} · ${formatBytes(responseBytes)}]`] };
+    return { lines: [`[image${meta ? " " + meta : ""}: ${formatBytes(responseBytes)}]`], outcome: "ok" };
   }
-  if (!text) return { lines: [] };
+  if (!text) return { lines: [], outcome: "ok" };
 
   let data: any;
   try { data = JSON.parse(text); } catch { data = undefined; }
 
+  const target = effectiveCall(tool, args);
+  if (tool === "device_call") {
+    const isProcessTarget = target.tool === "start_process" || target.tool === "send_input" || target.tool === "read_process_output";
+    if (!isProcessTarget && (suppressSensitiveOutput || hasSensitiveTargetPath(tool, args, data))) {
+      return { lines: ["[output hidden: possible sensitive value]"], outcome: "ok" };
+    }
+    const innerText = data && typeof data === "object" ? JSON.stringify(data) : undefined;
+    if (innerText && target.tool !== "device_call") {
+      return formatResultDetails(target.tool, innerText, target.args, false, responseBytes, suppressSensitiveOutput);
+    }
+  }
+
   if (tool === "start_process" || tool === "send_input" || tool === "read_process_output") {
-    if (!data || typeof data !== "object") return { lines: [] };
-    const exitCode = typeof data.exit === "number" && Number.isSafeInteger(data.exit) ? data.exit : undefined;
-    const sessionId = typeof data.session === "string" ? data.session : undefined;
-    const running = data.done !== true;
-    const more = data.more === true;
-    const possiblePrompt = data.possiblePrompt === true;
+    const proc = parseProcessOutcome(tool, text);
+    if (!proc) return { lines: [] };
+    const outcome: ResultOutcome = proc.launchFailed ? "error"
+      : proc.running ? "running"
+      : proc.terminated || (proc.exitCode !== undefined && proc.exitCode !== 0) ? "warning"
+      : "ok";
     const rawOut = typeof data.output === "string" ? data.output : "";
     const sensitivePrompt = hasSensitivePromptTail(rawOut);
     if (suppressSensitiveOutput || sensitivePrompt) {
       return {
         lines: [sensitivePrompt ? "[output hidden: sensitive prompt detected]" : "[output hidden: possible sensitive value]"],
-        exitCode, sessionId, sensitivePrompt, running, more, possiblePrompt
+        outcome, exitCode: proc.exitCode, sessionId: proc.sessionId, sensitivePrompt,
+        running: proc.running, terminated: proc.terminated, launchFailed: proc.launchFailed,
+        stopReason: proc.stopReason, more: proc.more, possiblePrompt: proc.possiblePrompt
       };
     }
     if (!rawOut.trim()) {
-      const hint = running ? `session ${shortId(sessionId)} still running` : "no output";
-      return { lines: [hint], exitCode, sessionId, running, more, possiblePrompt };
+      const hint = proc.running ? `session ${shortId(proc.sessionId)} still running` : "no output";
+      return {
+        lines: [hint], outcome, exitCode: proc.exitCode, sessionId: proc.sessionId,
+        running: proc.running, terminated: proc.terminated, launchFailed: proc.launchFailed,
+        stopReason: proc.stopReason, more: proc.more, possiblePrompt: proc.possiblePrompt
+      };
     }
     const clipped = truncateBlock(redactConsoleText(rawOut), 2000, 30);
-    return { lines: clipped.lines, note: clipped.note, exitCode, sessionId, running, more, possiblePrompt };
+    return {
+      lines: clipped.lines, note: clipped.note, outcome, exitCode: proc.exitCode,
+      sessionId: proc.sessionId, running: proc.running, terminated: proc.terminated,
+      launchFailed: proc.launchFailed, stopReason: proc.stopReason, more: proc.more,
+      possiblePrompt: proc.possiblePrompt
+    };
   }
 
   if (tool === "read_binary") {
@@ -525,7 +627,7 @@ function formatResultDetails(
     const parts = [`${formatBytes(returned)} returned`];
     if (typeof data?.size === "number") parts.push(`of ${formatBytes(data.size)}`);
     if (data?.next !== null && data?.next !== undefined) parts.push(`next: ${data.next}`);
-    return { lines: [parts.join(" · ")] };
+    return { lines: [parts.join(" ")] };
   }
 
   if (tool === "list_directory" && data && typeof data === "object") {
@@ -550,25 +652,27 @@ function formatResultDetails(
     const header = activityResult(tool, text) || quantity(matches.length, "match");
     const lines = [header];
     for (const m of matches.slice(0, 8)) {
-      if (typeof m === "string") lines.push(safeInline(m, 160));
-      else if (m && typeof m === "object") {
-        const loc = safeInline(String(m.path ?? ""), 120) + (m.line !== undefined ? `:${m.line}` : "");
-        const snip = typeof m.text === "string" ? "  " + safeInline(m.text.trim(), 90) : "";
+      if (typeof m === "string") {
+        lines.push(isSensitivePath(m) ? "[path match hidden: possible sensitive file]" : safeInline(m, 160));
+      } else if (m && typeof m === "object") {
+        const rawPath = String(m.path ?? "");
+        const loc = safeInline(rawPath, 120) + (m.line !== undefined ? `:${m.line}` : "");
+        const snip = typeof m.text === "string"
+          ? (isSensitivePath(rawPath) ? "  [snippet hidden: possible sensitive file]" : "  " + safeInline(m.text.trim(), 90))
+          : "";
         lines.push(loc + snip);
       }
     }
-    if (matches.length > 8) return { lines, note: `… (+${matches.length - 8} more matches on page)` };
-    return { lines };
+    const outcome: ResultOutcome = data.error ? "warning" : "ok";
+    if (matches.length > 8) return { lines, outcome, note: `… (+${matches.length - 8} more matches on page)` };
+    return { lines, outcome };
   }
 
   if (tool === "read_file" || tool === "read_file_lines" || tool === "read_files" || tool === "read_docx_xml") {
-    const pathArg = typeof args?.path === "string" ? args.path : "";
-    const arrayPaths = Array.isArray(args?.paths) ? args.paths : Array.isArray(args?.sections) ? args.sections.map((s: any) => s?.path) : [];
-    const anySensitive = (pathArg && isSensitivePath(pathArg)) ||
-      arrayPaths.some((p: unknown) => typeof p === "string" && isSensitivePath(p)) ||
-      (Array.isArray(data) && data.some((row: any) => typeof row?.path === "string" && isSensitivePath(row.path)));
-    if (anySensitive) {
-      return { lines: ["[content hidden: possible sensitive file]"] };
+    const hasErrors = Array.isArray(data) && data.some((row: any) => row && row.error !== undefined);
+    const outcome: ResultOutcome = hasErrors ? "warning" : "ok";
+    if (hasSensitiveTargetPath(tool, args, data)) {
+      return { lines: ["[content hidden: possible sensitive file]"], outcome };
     }
     if (data && typeof data === "object" && !Array.isArray(data)) {
       if (typeof data.content === "string") {
@@ -577,24 +681,43 @@ function formatResultDetails(
         if (typeof data.lineCount === "number") meta.push(quantity(data.lineCount, "line"));
         if (data.next !== null && data.next !== undefined) meta.push(`next: ${data.next}`);
         const clipped = truncateBlock(redactConsoleText(data.content), 900, 14);
-        return { lines: meta.length ? [meta.join(" · "), ...clipped.lines] : clipped.lines, note: clipped.note };
+        return { lines: meta.length ? [meta.join(", "), ...clipped.lines] : clipped.lines, note: clipped.note, outcome };
       }
       if (typeof data.xml === "string") {
         const clipped = truncateBlock(redactConsoleText(data.xml), 900, 14);
-        return { lines: clipped.lines, note: clipped.note };
+        return { lines: clipped.lines, note: clipped.note, outcome };
       }
     }
+    const summary = activityResult(tool, text);
+    if (hasErrors && summary) return { lines: [summary], outcome };
   }
 
   if ((tool === "diff_files" || tool === "edit_files") && data && typeof data === "object") {
+    const outcome: ResultOutcome = data.status === "partial_or_failed" ? "warning" : "ok";
+    if (hasSensitiveTargetPath(tool, args, data)) {
+      return { lines: ["[diff hidden: possible sensitive file]"], outcome };
+    }
     const diffText = typeof data.diff === "string" ? data.diff
       : Array.isArray(data.previews) ? data.previews.map((p: any) => typeof p?.diff === "string" ? p.diff : "").filter(Boolean).join("\n")
       : "";
     if (diffText) {
       const clipped = truncateBlock(redactConsoleText(diffText), 1500, 24);
       const summary = activityResult(tool, text);
-      return { lines: summary ? [summary, ...clipped.lines] : clipped.lines, note: clipped.note };
+      return { lines: summary ? [summary, ...clipped.lines] : clipped.lines, note: clipped.note, outcome };
     }
+    if (outcome === "warning") return { lines: [activityResult(tool, text) || "incomplete batch"], outcome };
+  }
+
+  if (tool === "file_info" && Array.isArray(data)) {
+    const hasErrors = data.some((row: any) => row && row.error !== undefined);
+    const summary = activityResult(tool, text);
+    if (summary) return { lines: [summary], outcome: hasErrors ? "warning" : "ok" };
+  }
+
+  if ((tool === "replace_in_files" || tool === "transfer_file" || tool === "delete_file") && data && typeof data === "object") {
+    const outcome: ResultOutcome = data.status === "partial_or_failed" ? "warning" : "ok";
+    const summary = activityResult(tool, text);
+    if (summary) return { lines: [summary], outcome };
   }
 
   if (tool === "read_sqlite" && data && typeof data === "object") {
@@ -625,7 +748,7 @@ function formatResultDetails(
     if (Array.isArray(data.elements)) parts.push(quantity(data.elements.length, "element"));
     if (Array.isArray(data.tabs)) parts.push(quantity(data.tabs.length, "tab"));
     if (typeof data.text === "string" && data.text) parts.push(`${data.text.length.toLocaleString("en-US")} text chars`);
-    return { lines: parts.length ? [parts.join(" · ")] : [formatBytes(responseBytes)] };
+    return { lines: parts.length ? [parts.join(", ")] : [formatBytes(responseBytes)] };
   }
 
   if (tool === "read_url" && data && typeof data === "object") {
@@ -633,7 +756,7 @@ function formatResultDetails(
     if (typeof data.status === "number") parts.push(`HTTP ${data.status}`);
     if (typeof data.contentType === "string") parts.push(safeInline(data.contentType, 60));
     if (typeof data.url === "string") parts.push(sanitizeConsoleText(sanitizeConsoleUrl(data.url), false).slice(0, 160));
-    const lines = parts.length ? [parts.join(" · ")] : [];
+    const lines = parts.length ? [parts.join(" | ")] : [];
     if (typeof data.text === "string" && data.text.trim()) {
       const clipped = truncateBlock(redactConsoleText(data.text), 800, 12);
       return { lines: [...lines, ...clipped.lines], note: clipped.note };
@@ -651,15 +774,15 @@ function formatResultDetails(
     if (inner && typeof inner === "object") {
       const innerStr = JSON.stringify(inner, (k, v) => {
         if (k === "proof" || k === "base64" || (k === "data" && innerTool === "browser_screenshot")) return "[omitted]";
-        if ((k === "content" || k === "output") && typeof v === "string") return `[hidden · ${v.length.toLocaleString("en-US")} chars]`;
+        if ((k === "content" || k === "output" || k === "text" || k === "xml" || k === "diff") && typeof v === "string") return `[hidden: ${v.length.toLocaleString("en-US")} chars]`;
         return typeof v === "string" ? redactConsoleText(v.slice(0, 200)) : v;
       }, 2);
       if (innerStr) {
         const clipped = truncateBlock(innerStr, 700, 12);
-        return { lines: parts.length ? [parts.join(" · "), ...clipped.lines] : clipped.lines, note: clipped.note };
+        return { lines: parts.length ? [parts.join(", "), ...clipped.lines] : clipped.lines, note: clipped.note };
       }
     }
-    return { lines: parts.length ? [parts.join(" · ")] : [formatBytes(responseBytes)] };
+    return { lines: parts.length ? [parts.join(", ")] : [formatBytes(responseBytes)] };
   }
 
   const summary = activityResult(tool, text);
@@ -785,7 +908,7 @@ function describeFailure(code: string, capitalize = false): string {
 }
 
 export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
-  let level: LogLevel = options.level ?? "standard";
+  let level: LogLevel = options.level ?? "detailed";
   const write = options.write ?? ((line: string) => process.stdout.write(line + "\n"));
   const useColor = options.color ?? shouldUseColor();
   const now = options.now ?? (() => new Date());
@@ -796,7 +919,7 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
   const yellow = (t: string) => paint("33", t);
   const red = (t: string) => paint("31", t);
   const cyan = (t: string) => paint("36", t);
-  const sep = () => dim(" · ");
+  const sep = () => dim(" | ");
 
   const stamp = () => dim(now().toISOString().slice(11, 19) + " UTC");
   const acctPrefix = (account?: string) => account ? cyan(`[${sanitizeConsoleText(account, false)}]`) + " " : "";
@@ -882,12 +1005,7 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
       if (event.startsWith("tool.") || event === "approval.review_requested" ||
           event.startsWith("approval.waiting") || event.startsWith("approval.granted") ||
           event.startsWith("approval.not_required")) return;
-      if (level === "off") {
-        const essential = event === "tunnel.ready" || event === "tunnel.waiting" ||
-          /^(?:tunnel\.(?:restart_limit|integrity_failed|stop_timeout|exited|poll_error|mcp_error|connect_error|upstream_status|readiness_reason)|doctor\.failed|request\.failed|bridge\.stopped)(?:\s|$)/.test(event);
-        if (!essential) return;
-      }
-      const msg = consoleMessage(event, description, false);
+      const msg = consoleMessage(event, description);
       if (!msg) return;
       noteOtherLine();
       const safe = sanitizeConsoleText(redactConsoleText(msg), false);
@@ -899,11 +1017,8 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
 
     activity(event: ToolActivityEvent, account?: string) {
       if (event.type === "approval_waiting") {
-        if (level === "off") return;
         const t = track(event.callId, event.tool, event.args);
-        if (event.tool === "start_process" && typeof event.args?.command === "string" && isSensitiveCommand(event.args.command)) {
-          t.sensitiveCommand = true;
-        }
+        if (hasSensitiveCommandOrInput(event.tool, event.args)) t.sensitiveCommand = true;
         const phaseText = event.phase === "output" ? "Output approval pending" : "Approval pending";
         const summary = level === "standard" && event.summary ? `${sep()}${dim(sanitizeConsoleText(event.summary, false))}` : "";
         const extra = event.phase === "output" && event.responseBytes !== undefined ? `${sep()}${dim(formatBytes(event.responseBytes))}` : "";
@@ -920,14 +1035,14 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
       }
 
       if (event.type === "started") {
-        if (level === "off") return;
         const t = track(event.callId, event.tool, event.args);
         t.startedPrinted = true;
-        const cmd = event.tool === "start_process" && typeof event.args?.command === "string" ? event.args.command : "";
-        if (cmd && isSensitiveCommand(cmd)) t.sensitiveCommand = true;
-        if (event.tool === "send_input" && typeof event.args?.text === "string" && isSensitiveText(event.args.text)) {
-          rememberSession(typeof event.args.session === "string" ? event.args.session : undefined, true);
+        const target = effectiveCall(event.tool, event.args);
+        if (hasSensitiveCommandOrInput(event.tool, event.args)) {
           t.sensitiveCommand = true;
+          if (target.tool === "send_input") {
+            rememberSession(typeof target.args?.session === "string" ? target.args.session : undefined, true);
+          }
         }
         const approvalLabel = t.pendingApproval?.phase === "request"
           ? (t.pendingApproval.source === "peer" ? "Peer approved" : "Approved in ChatGPT")
@@ -955,9 +1070,9 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
           : undefined;
         t.pendingApproval = undefined;
         calls.delete(event.callId);
-        if (level === "off") return;
 
-        const sessionArg = typeof event.args?.session === "string" ? event.args.session : undefined;
+        const target = effectiveCall(event.tool, event.args);
+        const sessionArg = typeof target.args?.session === "string" ? target.args.session : undefined;
         const suppressOutput = Boolean(t.sensitiveCommand || (sessionArg && sensitiveSessions.has(sessionArg)));
         const details = level === "detailed"
           ? formatResultDetails(event.tool, event.text, event.args, Boolean(event.hasImage), event.responseBytes, suppressOutput)
@@ -976,10 +1091,16 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
           if (details.lines.length) emit("");
           const parts: string[] = [];
           const hasNonZeroExit = details.exitCode !== undefined && details.exitCode !== 0;
-          if (details.exitCode !== undefined) {
+          if (details.launchFailed) {
+            parts.push(red("Launch failed"));
+          } else if (details.terminated) {
+            parts.push(yellow(details.stopReason ? `Terminated (${details.stopReason})` : "Terminated"));
+          } else if (details.exitCode !== undefined) {
             parts.push(hasNonZeroExit ? yellow(`Exited with code ${details.exitCode}`) : green("Completed successfully"));
           } else if (details.running) {
             parts.push(cyan(`Running (session ${shortId(details.sessionId)})`));
+          } else if (details.outcome === "warning") {
+            parts.push(yellow("Completed with errors"));
           } else {
             parts.push(green("Completed successfully"));
           }
@@ -995,12 +1116,22 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
         }
 
         // Standard mode: concise single outcome line
-        const exitCode = parseExitCode(event.tool, event.text);
-        const statusText = exitCode !== undefined && exitCode !== 0
-          ? yellow(`${t.label} exited ${exitCode}`)
-          : green(`${t.label} completed`);
+        const proc = parseProcessOutcome(event.tool, event.text);
+        if (proc?.sessionId && t.sensitiveCommand) rememberSession(proc.sessionId, true);
+        let statusText: string;
+        if (proc?.launchFailed) {
+          statusText = red(`${t.label} launch failed`);
+        } else if (proc?.terminated) {
+          statusText = yellow(proc.stopReason ? `${t.label} terminated (${proc.stopReason})` : `${t.label} terminated`);
+        } else if (proc?.exitCode !== undefined && proc.exitCode !== 0) {
+          statusText = yellow(`${t.label} exited ${proc.exitCode}`);
+        } else if (proc?.running) {
+          statusText = cyan(`${t.label} returned (still running)`);
+        } else {
+          statusText = green(`${t.label} completed`);
+        }
         const parts = [statusText, formatDuration(event.elapsedMs)];
-        if (exitCode !== undefined) parts.push(exitCode !== 0 ? yellow(`Exit ${exitCode}`) : `Exit ${exitCode}`);
+        if (proc?.exitCode !== undefined) parts.push(proc.exitCode !== 0 ? yellow(`Exit ${proc.exitCode}`) : `Exit ${proc.exitCode}`);
         if (approvalNote) parts.push(green(approvalNote));
         else if (event.summary) parts.push(dim(sanitizeConsoleText(event.summary, false)));
         emit(`${stamp()}  ${acctPrefix(account)}${parts.join(sep())}${tagSuffix(t.tag)}`);
@@ -1013,12 +1144,6 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
         calls.delete(event.callId);
         const isUserCancelOrDeny = event.failureCode === "approval_declined" || event.failureCode === "approval_cancelled" || event.failureCode === "approval_expired";
         const isCancelled = event.failureCode === "request_cancelled" || event.failureCode === "request_cancelled_or_timed_out";
-        if (level === "off") {
-          if (isUserCancelOrDeny && !event.operationMayHaveRun) return;
-          emit(`${stamp()}  ${acctPrefix(account)}${red(`Error${sep()}${t.label}`)}${sep()}${formatDuration(event.elapsedMs)}${sep()}${sanitizeConsoleText(event.failureCode, false)}${tagSuffix(t.tag)}`);
-          noteOtherLine();
-          return;
-        }
         const headlineText = isUserCancelOrDeny && event.operationMayHaveRun
           ? (event.failureCode === "approval_declined" ? "Output sharing denied" : event.failureCode === "approval_expired" ? "Output approval expired" : "Output approval cancelled")
           : consoleFailureHeadlines[event.failureCode];
@@ -1038,62 +1163,44 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
 
 // The audit file retains every stage. Keep the console focused on decisions,
 // outcomes and tunnel health, even when a client initializes on every call.
-export function consoleMessage(event: string, description?: string, detailed = false): string | undefined {
+export function consoleMessage(event: string, description?: string): string | undefined {
   if (event === "initialize" || event === "server/discover" || event === "tools/list" || event.startsWith("resources/") || event.startsWith("client.")) return;
-  const tool = /^tool\.([a-z0-9_]+)\.([a-z_.]+) \|/.exec(event);
   if (event.startsWith("approval.controls_mounted ")) return "Private Desktop review controls loaded in ChatGPT.";
-  if (!tool) {
-    const message = description ?? event;
-    if (event === "tunnel.ready") return "✅ " + message;
-    if (event.startsWith("tunnel.local_bridge_status | ")) {
-      const status = /\bstatus=([45][0-9]{2})\b/.exec(event)?.[1] ?? "error";
-      const area = /\barea=([a-z_]+)\b/.exec(event)?.[1];
-      const method = /\bmethod=([a-z0-9_/]+)\b/.exec(event)?.[1];
-      const kind = /\berror_kind=([a-z0-9_]+)\b/.exec(event)?.[1];
-      if (status === "400" && method === "server/discover") return "Local bridge rejected server/discover (HTTP 400); client falls back to initialize automatically.";
-      if (status === "405" && area === "session_termination") return "Local bridge returned HTTP 405 for session termination (expected on stateless bridge); no action needed.";
-      const detail = [area, method, kind].filter(Boolean).join(", ");
-      return "⚠️ Local bridge returned HTTP " + status + (detail ? " (" + detail + ")" : "") + "; the request did not complete.";
-    }
-    if (event.startsWith("tunnel.upstream_status | ")) {
-      const status = /\bstatus=([45][0-9]{2})\b/.exec(event)?.[1];
-      const area = /\barea=(poll|response|mcp|health|connect|session_termination|oauth_discovery)\b/.exec(event)?.[1];
-      const code = /\berror_code=([a-z0-9_]+)\b/.exec(event)?.[1];
-      const suffix = area ? " (" + area + (code ? ", " + code : "") + ")" : code ? " (" + code + ")" : "";
-      if (status === "429") return "⚠️ Upstream control plane returned HTTP 429" + suffix + " (rate limited); tunnel client retries automatically.";
-      if (status === "401" || status === "403") return "⚠️ Upstream control plane returned HTTP " + status + suffix + " (authentication rejected); not retried — check runtime key and tunnel association.";
-      if (status === "404") return "Upstream control plane returned HTTP 404" + suffix + " (request already fulfilled or expired); no retry needed.";
-      if (status === "413") return "⚠️ Upstream control plane returned HTTP 413" + suffix + " (payload exceeded tunnel limit); not retried — request a smaller page.";
-      if (status === "400") return "⚠️ Upstream control plane rejected " + (area ?? "request") + " (HTTP 400" + (code ? ", " + code : "") + "); not retried automatically — check protocol or payload compatibility.";
-      if (status && status.startsWith("5")) return "⚠️ Upstream control plane returned HTTP " + status + suffix + " (service error); tunnel client retries automatically.";
-      return "⚠️ Upstream control plane returned HTTP " + (status ?? "error") + suffix + "; check service status.";
-    }
-    if (event.startsWith("tunnel.readiness_transient | ")) return;
-    if (event.startsWith("tunnel.readiness_reason | ")) {
-      const reason = /\breason=([a-z0-9_]+)(?=\s|$)/.exec(event)?.[1] ?? "unknown";
-      return "Readiness probe failed (" + reason + "); waiting for tunnel client to recover.";
-    }
-    if (event.startsWith("tunnel.poll_error | ")) return "⚠️ Tunnel polling error reported by tunnel client; retrying.";
-    if (event.startsWith("tunnel.mcp_error | ")) return "⚠️ Tunnel MCP error reported by tunnel client.";
-    if (event.startsWith("tunnel.connect_error | ")) return "⚠️ Tunnel connection error reported by tunnel client; retrying.";
-    if (/^(?:tunnel\.(?:restart_limit|integrity_failed|stop_timeout)|doctor\.failed|request\.failed)(?:\s|$)/.test(event))
-      return "⚠️ " + message;
-    return message;
+  if (event.startsWith("tool.")) return;
+  const message = description ?? event;
+  if (event === "tunnel.ready") return "✅ " + message;
+  if (event.startsWith("tunnel.local_bridge_status | ")) {
+    const status = /\bstatus=([45][0-9]{2})\b/.exec(event)?.[1] ?? "error";
+    const area = /\barea=([a-z_]+)\b/.exec(event)?.[1];
+    const method = /\bmethod=([a-z0-9_/]+)\b/.exec(event)?.[1];
+    const kind = /\berror_kind=([a-z0-9_]+)\b/.exec(event)?.[1];
+    if (status === "400" && method === "server/discover") return "Local bridge rejected server/discover (HTTP 400); client falls back to initialize automatically.";
+    if (status === "405" && area === "session_termination") return "Local bridge returned HTTP 405 for session termination (expected on stateless bridge); no action needed.";
+    const detail = [area, method, kind].filter(Boolean).join(", ");
+    return "⚠️ Local bridge returned HTTP " + status + (detail ? " (" + detail + ")" : "") + "; the request did not complete.";
   }
-  const [, name, stage] = tool;
-  const label = presentation[name!]?.[0] ?? name;
-  const activity = detailed ? /\bactivity=([^|\r\n]{1,320})/.exec(event)?.[1]?.trim() : undefined;
-  if (detailed && stage === "execution.started") return (presentation[name!]?.[1] ?? label) + (activity ? " — " + activity : "") + "…";
-  if (stage === "approval.waiting")
-    return "🔐 " + label + (activity ? " — " + activity : "") + (event.includes("phase=output") ? " — review the output in ChatGPT (queued)." : " — approval queued for ChatGPT.");
-  if (stage === "failed") {
-    if (!detailed) return "⚠️ " + event;
-    const reason = /\breason=([a-zA-Z0-9_]+)\b/.exec(event)?.[1];
-    return "⚠️ " + label + (activity ? " — " + activity : "") + " — " + (reason ? describeFailure(reason, false) : "operation failed") +
-      (event.includes("operation_may_have_run=true") ? "; check the current state before retrying." : ".");
+  if (event.startsWith("tunnel.upstream_status | ")) {
+    const status = /\bstatus=([45][0-9]{2})\b/.exec(event)?.[1];
+    const area = /\barea=(poll|response|mcp|health|connect|session_termination|oauth_discovery)\b/.exec(event)?.[1];
+    const code = /\berror_code=([a-z0-9_]+)\b/.exec(event)?.[1];
+    const suffix = area ? " (" + area + (code ? ", " + code : "") + ")" : code ? " (" + code + ")" : "";
+    if (status === "429") return "⚠️ Upstream control plane returned HTTP 429" + suffix + " (rate limited); tunnel client retries automatically.";
+    if (status === "401" || status === "403") return "⚠️ Upstream control plane returned HTTP " + status + suffix + " (authentication rejected); not retried. Check runtime key and tunnel association.";
+    if (status === "404") return "Upstream control plane returned HTTP 404" + suffix + " (request already fulfilled or expired); no retry needed.";
+    if (status === "413") return "⚠️ Upstream control plane returned HTTP 413" + suffix + " (payload exceeded tunnel limit); not retried. Request a smaller page.";
+    if (status === "400") return "⚠️ Upstream control plane rejected " + (area ?? "request") + " (HTTP 400" + (code ? ", " + code : "") + "); not retried automatically. Check protocol or payload compatibility.";
+    if (status && status.startsWith("5")) return "⚠️ Upstream control plane returned HTTP " + status + suffix + " (service error); tunnel client retries automatically.";
+    return "⚠️ Upstream control plane returned HTTP " + (status ?? "error") + suffix + "; check service status.";
   }
-  if (stage === "returned") {
-    const time = /\belapsed=(\d+ms)\b/.exec(event)?.[1];
-    return label + (activity ? " — " + activity : ["start_process", "read_process_output", "send_input", "start_search", "get_more_search_results"].includes(name!) ? " returned" : " completed") + (time ? " (" + time + ")" : "") + (detailed ? "." : "");
+  if (event.startsWith("tunnel.readiness_transient | ")) return;
+  if (event.startsWith("tunnel.readiness_reason | ")) {
+    const reason = /\breason=([a-z0-9_]+)(?=\s|$)/.exec(event)?.[1] ?? "unknown";
+    return "Readiness probe failed (" + reason + "); waiting for tunnel client to recover.";
   }
+  if (event.startsWith("tunnel.poll_error | ")) return "⚠️ Tunnel polling error reported by tunnel client; retrying.";
+  if (event.startsWith("tunnel.mcp_error | ")) return "⚠️ Tunnel MCP error reported by tunnel client.";
+  if (event.startsWith("tunnel.connect_error | ")) return "⚠️ Tunnel connection error reported by tunnel client; retrying.";
+  if (/^(?:tunnel\.(?:restart_limit|integrity_failed|stop_timeout)|doctor\.failed|request\.failed)(?:\s|$)/.test(event))
+    return "⚠️ " + message;
+  return message;
 }

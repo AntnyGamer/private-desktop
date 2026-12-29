@@ -41,7 +41,7 @@ let publicMode: PublicMode = readBoundedPreference(modeFile, raw => {
   return value === "routine" || value === "review" || value === "unrestricted" ? value : null;
 }, "review");
 let lastModeSeq = 0;
-let publicLogLevel: PublicLogLevel = readLogLevelPreference(logFile, "standard");
+let publicLogLevel: PublicLogLevel = readLogLevelPreference(logFile, "detailed");
 let lastLogSeq = 0;
 
 const consoleLogger = createConsoleLogger({
@@ -81,10 +81,11 @@ function getDesktop(link: Link) {
       active.get(link.id)?.abort();
       active.delete(link.id);
       online.delete(link.id);
+      void closeDesktop(link.id);
       if (consoleMode) consoleLogger.status(`${link.email} disconnected via shutdown tool.`);
       status();
     };
-    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, publicMode === "unrestricted", undefined, onActivity);
+    instance = desktop(audit, false, disconnect, publicMode === "routine", undefined, publicMode === "unrestricted", onActivity);
     desktops.set(link.id, instance);
   }
   return instance;
@@ -152,8 +153,12 @@ function status() {
 }
 
 function connect(link: Link) {
-  // Never forward a saved device secret to a different deployment after an update.
-  if (link.revoked || link.workspace !== root || link.origin !== ORIGIN || link.issuer !== ISSUER) return;
+  if (link.revoked) return;
+  // Never forward a saved device secret to a different deployment or workspace after an update.
+  if (link.workspace !== root || link.origin !== ORIGIN || link.issuer !== ISSUER) {
+    if (consoleMode) consoleLogger.warn(`${link.email} skipped: workspace or relay changed. Revoke and re-link on the ChatGPT tab.`);
+    return;
+  }
   const control = new AbortController();
   active.set(link.id, control);
   if (consoleMode) consoleLogger.status(`Connecting ${link.email}...`);
@@ -269,11 +274,11 @@ async function action(line: string) {
       logFile,
       logCmd.level,
       publicLogLevel,
-      "Could not save the ChatGPT console logging level. The previous setting is still active.",
+      "Could not save the ChatGPT console activity setting. The previous setting is still active.",
       () => {
         publicLogLevel = logCmd.level;
         consoleLogger.setLevel(publicLogLevel);
-        if (consoleMode) consoleLogger.status(`Console logging: ${publicLogLevel}`);
+        if (consoleMode) consoleLogger.status(`Activity display: ${publicLogLevel === "detailed" ? "detailed" : "compact"}`);
       }
     );
     return;
@@ -374,7 +379,7 @@ function shutdown() {
 }
 
 if (consoleMode) {
-  process.title = "Private Desktop \u2014 ChatGPT access";
+  process.title = "Private Desktop: ChatGPT access";
   const pipeName = publicConsolePipeName(base);
   try {
     controlPipe = await startPublicControlPipe(pipeName, line => serialize(() => action(line)), buildStatus);
@@ -388,8 +393,8 @@ if (consoleMode) {
   const descriptor = await protect(JSON.stringify({ pid: process.pid, pipe: pipeName, token: controlPipe.token }), AbortSignal.timeout(5000));
   await atomicWriteText(consoleStateFile, descriptor);
   await unlink(legacyConsolePidFile).catch(() => {});
-  process.stdout.write(`Private Desktop \u2014 ChatGPT access (v${pkg.version})\n`);
-  process.stdout.write(`Relay: ${ORIGIN} | Mode: ${publicMode} | Logging: ${publicLogLevel} | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n`);
+  process.stdout.write(`Private Desktop: ChatGPT access (v${pkg.version})\n`);
+  process.stdout.write(`Relay: ${ORIGIN} | Mode: ${publicMode} | Activity display: ${publicLogLevel === "detailed" ? "detailed" : "compact"} | ChatGPT > Console activity | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n`);
   if (process.stdin.isTTY) {
     process.stdout.write("Type ui and press Enter to open Private Desktop.\n");
     const tty = createInterface({ input: process.stdin });

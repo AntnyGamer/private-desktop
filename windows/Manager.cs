@@ -221,11 +221,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly Label overviewChatGptState = new Label(), overviewChatGptDetail = new Label();
     private readonly Label overviewTunnelState = new Label(), overviewTunnelDetail = new Label(), overviewAppMeta = new Label();
     private readonly Label publicStatusState = new Label(), publicEmptyLabel = new Label(), publicSharedPathLabel = new Label();
-    private readonly Label publicModeSummary = new Label(), publicLogSummary = new Label(), publicUnrestrictedNote = new Label(), settingsApplyNote = new Label();
+    private readonly Label publicModeSummary = new Label(), tunnelModeSummary = new Label(), publicUnrestrictedNote = new Label(), tunnelUnrestrictedNote = new Label(), settingsApplyNote = new Label(), advancedApplyNote = new Label();
     private readonly TextBox tunnel = new ManagerTextBox(), key = new ManagerTextBox(), workspace = new ManagerTextBox(), drives = new ManagerTextBox();
-    private readonly ComboBox mode = new ComboBox();
+    private readonly ComboBox mode = CreateApprovalModeCombo("Private Tunnel approval mode");
     private readonly CheckBox writable = new CheckBox(), review = new CheckBox(), ps = new CheckBox(), cmd = new CheckBox(), ssh = new CheckBox();
-    private readonly CheckBox detailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), startup = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
+    private readonly CheckBox detailedActivity = new CheckBox(), publicDetailedActivity = new CheckBox(), connectOnOpen = new CheckBox(), startup = new CheckBox(), autoDelete = new CheckBox(), autoPreview = new CheckBox(), autoBrowser = new CheckBox(), autoGitHub = new CheckBox(), showKey = new CheckBox();
     private readonly StatusDot statusDot = new StatusDot(22);
     private readonly StatusDot overviewChatGptDot = new StatusDot(22);
     private readonly StatusDot overviewTunnelDot = new StatusDot(18);
@@ -243,7 +243,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly ToolTip tips = new ToolTip();
     private readonly ComboBox[] dropdowns;
     private readonly TextBox pairCode = new ManagerTextBox(), sshNameBox = new ManagerTextBox(), sshInstallBox = new ManagerTextBox(), sharingCodeBox = new ManagerTextBox();
-    private readonly ComboBox sshHostCombo = new ComboBox();
+    private readonly ComboBox sshHostCombo = new ManagerComboBox();
     private readonly TableLayoutPanel sshPanel = Card(Color.FromArgb(248, 250, 252), CardBorder);
     private readonly Label sshHintLabel = new Label(), sharingStateLabel = new Label(), sharingDetailLabel = new Label();
     private readonly Button pairBtn, toggleSshBtn, addSshBtn, saveSshOfflineBtn, checkDevicesBtn, saveDevicesBtn, removeDeviceBtn, reloadDevicesBtn;
@@ -280,9 +280,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         control.Text = text;
         return true;
     }
-    private static bool SetVisible(Control control, bool visible)
+    private readonly Dictionary<Control, bool> desiredVisibility = new Dictionary<Control, bool>();
+    private bool SetVisible(Control control, bool visible)
     {
-        if (control.Visible == visible) return false;
+        bool prev;
+        if (desiredVisibility.TryGetValue(control, out prev) && prev == visible) return false;
+        desiredVisibility[control] = visible;
         control.Visible = visible;
         return true;
     }
@@ -390,18 +393,33 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private string publicNodePath = "";
     private bool publicHostConfigured, publicHostExited, publicHasPending;
     private int publicOnlineCount;
-    private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "Linked ChatGPT accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT approval mode for all linked accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private readonly ComboBox publicLogBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT console logging level", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
-    private bool syncingPublicMode, syncingPublicLog, syncingAccounts;
+    private static readonly object[] ApprovalModeItems = new object[] {
+        "Review: individual approvals",
+        "Routine: non-dangerous authorized actions",
+        "Unrestricted: no approvals or restrictions"
+    };
+    private static ComboBox CreateApprovalModeCombo(string accessibleName)
+    {
+        var box = new ManagerComboBox {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Font = UiFont(10f),
+            AccessibleName = accessibleName
+        };
+        box.Items.AddRange(ApprovalModeItems);
+        box.SelectedIndex = 0;
+        return box;
+    }
+    private readonly ComboBox accounts = new ManagerComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "Linked ChatGPT accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 0, 5) };
+    private readonly ComboBox publicModeBox = CreateApprovalModeCombo("ChatGPT approval mode for all linked accounts");
+    private bool syncingPublicMode, syncingAccounts;
     private int lastPublicMode, pendingPublicMode = -1, publicModeSeq, ackedPublicModeSeq;
     private int lastPublicLog = 1, pendingPublicLog = -1, publicLogSeq, ackedPublicLogSeq;
-    private CardPanel publicUnrestrictedBanner;
+    private CardPanel publicUnrestrictedBanner, tunnelUnrestrictedBanner;
     private Button publicLinkBtn, publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
     private string publicWorkspace;
     private Label publicInfo;
-    private const string PublicSetupHint = "Open the ChatGPT tab to link your ChatGPT account and get started.";
+    private const string PublicSetupHint = "Go to the ChatGPT tab to link your ChatGPT account and get started.";
     private const string PublicPipePrefix = @"\\.\pipe\PrivatePD-Public-";
 
     private void StopLegacyPublicConsole()
@@ -576,15 +594,27 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         return index == 2 ? "Unrestricted" : index == 1 ? "Routine" : "Review";
     }
-    private static string PublicModeDescription(int index)
+    private static string ApprovalModeDescription(int index, string scope)
     {
-        if (index == 2) return "Disables local approval prompts, output reviews, and normal desktop access restrictions for ALL linked ChatGPT accounts on this computer.";
-        if (index == 1) return "Auto-runs authorized file reads, edits, searches, basic diagnostics, and local opt-ins. Still asks before destructive, arbitrary shell, or sensitive actions.";
-        return "Asks in ChatGPT before most actions and sensitive output sharing (default).";
+        if (index == 2) return "Turns off local approvals, output reviews, and normal access restrictions for " + scope + ".";
+        if (index == 1) return "Runs authorized file edits, searches, basic diagnostics, and local opt-ins automatically. Still asks before destructive, shell, or sensitive actions.";
+        return "Asks in ChatGPT before most actions and sensitive output (default).";
     }
     private static string LogLevelWireName(int index)
     {
-        return index == 2 ? "detailed" : index == 0 ? "off" : "standard";
+        return index == 1 ? "detailed" : "standard";
+    }
+    private CardPanel BuildConsoleActivityCard(CheckBox checkbox, string description, Action onToggle)
+    {
+        var card = CardOf("Console activity");
+        Check(checkbox, "Detailed activity messages");
+        checkbox.Margin = new Padding(0, 3, 0, 5);
+        checkbox.AutoCheck = false;
+        checkbox.Checked = true;
+        checkbox.Click += delegate { onToggle(); };
+        Add(card, checkbox);
+        Add(card, LabelOf(description, false, wrappingLabels));
+        return card;
     }
     private void SyncPublicSequenced(Dictionary<string, object> message, string seqKey, int targetValue, ref int localSeq, ref int ackedSeq, ref int lastValue, ref int pendingValue, Action<int> apply)
     {
@@ -612,27 +642,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             pendingValue = chosen;
         }
     }
-    private static string LogLevelDescription(int index)
-    {
-        if (index == 2) return "Shows commands, relevant tool arguments, results, exit codes and durations in the console only. Sensitive-information detection is best-effort; interactive input is hidden and nothing raw is saved to disk.";
-        if (index == 0) return "Shows only essential connection status and errors in the ChatGPT console.";
-        return "Shows concise tool activity, approval decisions, execution status and errors (default).";
-    }
-    private string SelectedPublicId()
-    {
-        return accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length ? publicIds[accounts.SelectedIndex] : "";
-    }
-    private void ApplyPublicModeSelection(int index)
-    {
-        if (publicModeBox.SelectedIndex == index) return;
-        syncingPublicMode = true;
-        try { publicModeBox.SelectedIndex = index; } finally { syncingPublicMode = false; }
-    }
     private void ApplyPublicLogSelection(int index)
     {
-        if (publicLogBox.SelectedIndex == index) return;
-        syncingPublicLog = true;
-        try { publicLogBox.SelectedIndex = index; } finally { syncingPublicLog = false; }
+        bool check = index == 1;
+        if (publicDetailedActivity.Checked != check) publicDetailedActivity.Checked = check;
     }
     private void InvalidateTabLayout(TabPage page)
     {
@@ -645,17 +658,22 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         int idx = tabs.TabPages.IndexOf(page);
         if (bt != null && idx >= 0) bt.InvalidatePageLayout(idx);
     }
+    private string SelectedPublicId()
+    {
+        return accounts.SelectedIndex >= 0 && accounts.SelectedIndex < publicIds.Length ? publicIds[accounts.SelectedIndex] : "";
+    }
+    private void ApplyPublicModeSelection(int index)
+    {
+        if (publicModeBox.SelectedIndex == index) return;
+        syncingPublicMode = true;
+        try { publicModeBox.SelectedIndex = index; } finally { syncingPublicMode = false; }
+    }
     private void UpdatePublicSummary()
     {
         int selectedMode = publicModeBox.SelectedIndex >= 0 ? publicModeBox.SelectedIndex : (pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode);
-        int selectedLog = publicLogBox.SelectedIndex >= 0 ? publicLogBox.SelectedIndex : (pendingPublicLog >= 0 ? pendingPublicLog : lastPublicLog);
         string modeName = PublicModeName(selectedMode);
         bool chatGptChanged = false, overviewChanged = false;
-        bool showBanner = publicHostConfigured && selectedMode == 2;
-        if (publicUnrestrictedBanner != null) chatGptChanged |= SetVisible(publicUnrestrictedBanner, showBanner);
-        if (publicUnrestrictedNote != null) chatGptChanged |= SetVisible(publicUnrestrictedNote, showBanner);
-        chatGptChanged |= SetText(publicModeSummary, PublicModeDescription(selectedMode));
-        chatGptChanged |= SetText(publicLogSummary, LogLevelDescription(selectedLog));
+        chatGptChanged |= SetText(publicModeSummary, ApprovalModeDescription(selectedMode, "ALL linked ChatGPT accounts on this computer"));
         if (publicUnconfiguredTunnelBtn != null) chatGptChanged |= SetVisible(publicUnconfiguredTunnelBtn, !publicHostConfigured);
 
         Color dot, halo, fg;
@@ -675,42 +693,42 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         } else if (!publicHostConfigured) {
             dot = Color.FromArgb(100, 116, 139); halo = Color.FromArgb(241, 245, 249); fg = Muted;
             heading = "Not configured in this build";
-            summary = "This source build does not include a public ChatGPT relay configuration (src\\public-release.json). Use the Private Tunnel tab to connect with your own OpenAI tunnel, or install a configured public build.";
-            overviewDetail = "Public relay linking is not configured in this build. Use Private Tunnel below to connect with your own OpenAI tunnel.";
+            summary = "This build has no relay config (src\\public-release.json). Use the Private Tunnel tab with your own OpenAI tunnel, or install a release build.";
+            overviewDetail = "Relay linking is not configured in this build. Use Private Tunnel below with your own OpenAI tunnel.";
         } else if (publicHostStarting) {
             dot = Accent; halo = AccentSoft; fg = Accent;
             heading = "Starting ChatGPT console\u2026";
-            summary = "Launching or attaching to the ChatGPT console window. Type ui there anytime to bring this window forward.";
+            summary = "Starting or attaching to the ChatGPT console window. Type ui there to bring this window forward.";
             overviewDetail = summary;
         } else if (publicHostExited) {
             dot = Danger; halo = DangerSoft; fg = Danger;
             heading = "ChatGPT console stopped";
-            summary = "Reopen Private Desktop to restart the ChatGPT console and restore linked connections.";
+            summary = "Reopen Private Desktop to restart the ChatGPT console and reconnect linked accounts.";
             overviewDetail = summary;
         } else if (publicHasPending) {
             dot = WarningInk; halo = WarningSoft; fg = WarningInk;
             heading = "Pending revocation";
-            summary = "Access stopped locally. The ChatGPT console finishes revocation when online; type ui there to reopen this manager.";
+            summary = "Local access stopped. The ChatGPT console will finish revoking when online. Type ui there to reopen this window.";
             overviewDetail = "Approval mode: " + modeName + " (all linked ChatGPT accounts). " + summary;
         } else if (publicIds.Length == 0) {
             dot = Color.FromArgb(100, 116, 139); halo = Color.FromArgb(241, 245, 249); fg = Ink;
             heading = "No ChatGPT account linked";
-            summary = "Connect ChatGPT to use Private Desktop. Click Link account to sign in, then authorize Private Desktop in ChatGPT with the same account.";
-            overviewDetail = "Approval mode: " + modeName + " (applies to all linked accounts). Open ChatGPT to link your account.";
+            summary = "Click Link account to sign in, then connect the same account in ChatGPT.";
+            overviewDetail = "Approval mode: " + modeName + " (all linked accounts). Go to the ChatGPT tab to link your account.";
         } else if (publicOnlineCount > 0) {
             dot = Success; halo = SuccessSoft; fg = Success;
             string acctWord = publicIds.Length == 1 ? "account" : "accounts";
             heading = publicIds.Length == 1
                 ? "Connected (online)"
-                : "Connected \u2014 " + publicOnlineCount + " of " + publicIds.Length + " online";
-            summary = "The ChatGPT console runs in its own window. Type ui there to focus or reopen this manager, or close the console (or press Ctrl+C) to disconnect.";
-            overviewDetail = publicIds.Length + " linked " + acctWord + "  \u2022  Approval mode: " + modeName + " (all linked accounts on this PC).";
+                : "Connected (" + publicOnlineCount + " of " + publicIds.Length + " online)";
+            summary = "Running in the ChatGPT console window. Type ui there to reopen this window, or close it (or press Ctrl+C) to disconnect.";
+            overviewDetail = publicIds.Length + " linked " + acctWord + ". Approval mode: " + modeName + " (all linked accounts on this PC).";
         } else {
             dot = Accent; halo = AccentSoft; fg = Accent;
             string acctWord = publicIds.Length == 1 ? "account" : "accounts";
-            heading = publicIds.Length == 1 ? "Linked (offline \u2014 connecting)" : publicIds.Length + " linked " + acctWord + " (offline)";
-            summary = "Waiting to connect to the ChatGPT relay. Type ui in the ChatGPT console to focus or reopen this manager.";
-            overviewDetail = "Approval mode: " + modeName + " (all linked accounts on this PC). Checking relay connection automatically.";
+            heading = publicIds.Length == 1 ? "Linked (connecting\u2026)" : publicIds.Length + " linked " + acctWord + " (offline)";
+            summary = "Waiting to connect to the relay. Type ui in the ChatGPT console to reopen this window.";
+            overviewDetail = "Approval mode: " + modeName + " (all linked accounts on this PC). Checking connection automatically.";
         }
 
         publicStatusDot.SetColors(dot, halo);
@@ -739,11 +757,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         chatGptChanged |= SetVisible(publicSharedPathLabel, showPath);
         if (showPath) chatGptChanged |= SetText(publicSharedPathLabel, "Shared folder: " + Path.Combine(publicWorkspace, "ChatGPT-" + selectedId));
 
-        if (settingsApplyNote != null) {
-            SetText(settingsApplyNote, publicHostConfigured
-                ? "Changes restart ChatGPT access immediately and apply to Private Tunnel on its next connection."
-                : "Access changes apply on the next Private Tunnel connection.");
-        }
+        string applyText = publicHostConfigured
+            ? "Changes restart ChatGPT access immediately and apply to Private Tunnel on its next connection."
+            : "Access changes apply on the next Private Tunnel connection.";
+        if (settingsApplyNote != null) SetText(settingsApplyNote, applyText);
+        if (advancedApplyNote != null) SetText(advancedApplyNote, applyText);
         overviewChanged |= UpdateAppMetaSummary();
         if (chatGptChanged) InvalidateTabLayout(chatGptTab);
         if (overviewChanged) InvalidateTabLayout(overviewTab);
@@ -763,7 +781,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var parts = new List<string>();
         if (!string.IsNullOrEmpty(workspace.Text)) parts.Add("Workspace: " + workspace.Text);
         if (originalDevices != null) parts.Add("Remote devices: " + devices.Rows.Count);
-        return SetText(overviewAppMeta, string.Join("   \u2022   ", parts.ToArray()));
+        return SetText(overviewAppMeta, string.Join("   |   ", parts.ToArray()));
     }
     private void ResetPublicHostState(bool exited)
     {
@@ -806,7 +824,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             return;
         }
         if (message.ContainsKey("confirm")) {
-            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can use Private Desktop tools allowed by your local settings (current approval mode: " + PublicModeName(lastPublicMode) + ", which applies to all linked ChatGPT accounts on this computer) while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
+            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can use Private Desktop tools allowed by your local settings (current approval mode: " + PublicModeName(lastPublicMode) + ", which applies to all linked ChatGPT accounts on this computer) while the ChatGPT console is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
             PublicAction(grant ? "approve" : "cancel");
             return;
         }
@@ -836,10 +854,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         SyncPublicSequenced(message, "modeSeq", targetMode, ref publicModeSeq, ref ackedPublicModeSeq, ref lastPublicMode, ref pendingPublicMode, ApplyPublicModeSelection);
         if (message.ContainsKey("logLevel")) {
             string lv = TextValue(message, "logLevel");
-            int targetLog = lv == "detailed" ? 2 : lv == "off" ? 0 : 1;
+            int targetLog = lv == "detailed" ? 1 : 0;
             SyncPublicSequenced(message, "logSeq", targetLog, ref publicLogSeq, ref ackedPublicLogSeq, ref lastPublicLog, ref pendingPublicLog, ApplyPublicLogSelection);
         }
-        publicHasPending = TextValue(message, "pending") != "0";
+        int pendingCount = 0;
+        int.TryParse(TextValue(message, "pending"), out pendingCount);
+        publicHasPending = pendingCount > 0;
         if (publicIds.Length == 0 && !publicHasPending && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
             notice.Text = PublicSetupHint;
             notice.ForeColor = Accent;
@@ -1047,7 +1067,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         protected override void OnPaint(PaintEventArgs e)
         {
             bool hc = SystemInformation.HighContrast;
-            bool dangerBtn = Text == "Disconnect" || Text == "Revoke all" || Text == "Remove";
+            bool dangerBtn = Text == "Disconnect" || Text == "Revoke" || Text == "Revoke all" || Text == "Remove";
             Color fill, text, border;
             if (hc) {
                 fill = Enabled && primary ? SystemColors.Highlight : SystemColors.Control;
@@ -1463,6 +1483,24 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         control.Anchor = AnchorStyles.Top | AnchorStyles.Left | (inline ? AnchorStyles.None : AnchorStyles.Right);
         table.Controls.Add(control, 0, i);
     }
+    private sealed class ManagerComboBox : ComboBox
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+        protected override void WndProc(ref Message m)
+        {
+            // Prevent scrolling the page from silently changing a closed dropdown value.
+            if (m.Msg == WM_MOUSEWHEEL && !DroppedDown) {
+                for (Control parent = Parent; parent != null; parent = parent.Parent) {
+                    var scroll = parent as ScrollableControl;
+                    if (scroll != null && scroll.AutoScroll) {
+                        PrivateDesktopManager.SendMessage(scroll.Handle, m.Msg, m.WParam, m.LParam);
+                        return;
+                    }
+                }
+            }
+            base.WndProc(ref m);
+        }
+    }
     private sealed class ManagerTextBox : TextBox
     {
         private const int WM_MOUSEWHEEL = 0x020A;
@@ -1707,7 +1745,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         overviewChatGptState.Text = "Loading ChatGPT access\u2026";
         overviewChatGptDot.AccessibleName = "ChatGPT access indicator";
         Add(overviewChatGptCard, StateRow(overviewChatGptDot, overviewChatGptState, overviewChatGptDetail, 14, 5, 10, 9.5f, 10));
-        overviewChatGptBtn = ButtonOf("Open ChatGPT", () => tabs.SelectedTab = chatGptTab, true);
+        overviewChatGptBtn = ButtonOf("Go to ChatGPT tab", () => tabs.SelectedTab = chatGptTab, true);
         Add(overviewChatGptCard, Row(overviewChatGptBtn));
         Add(overview, overviewChatGptCard);
 
@@ -1723,7 +1761,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             if (string.IsNullOrEmpty(root)) await Initialize(false);
             else await RefreshStatus(false, true);
         });
-        overviewTunnelBtn = ButtonOf("Open Private Tunnel", () => tabs.SelectedTab = tunnelTab);
+        overviewTunnelBtn = ButtonOf("Go to Private Tunnel tab", () => tabs.SelectedTab = tunnelTab);
         Add(overviewStatusCard, Row(refresh, overviewTunnelBtn));
         Add(overview, overviewStatusCard);
 
@@ -1746,9 +1784,9 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var publicStatusCard = CardOf("Connection status");
         publicStatusState.Text = "Loading ChatGPT access\u2026";
         publicStatusDot.AccessibleName = "ChatGPT connection indicator";
-        publicInfo = new Label { Text = "Checking configured connections\u2026" };
+        publicInfo = new Label { Text = "Checking connections\u2026" };
         Add(publicStatusCard, StateRow(publicStatusDot, publicStatusState, publicInfo, 14, 5, 10, 9f, 8));
-        publicUnconfiguredTunnelBtn = ButtonOf("Open Private Tunnel", () => tabs.SelectedTab = tunnelTab);
+        publicUnconfiguredTunnelBtn = ButtonOf("Go to Private Tunnel tab", () => tabs.SelectedTab = tunnelTab);
         publicUnconfiguredTunnelBtn.Visible = false;
         Add(publicStatusCard, Row(publicUnconfiguredTunnelBtn));
         Add(chatGpt, publicStatusCard);
@@ -1799,18 +1837,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(chatGpt, publicAccountsCard);
 
         var publicModeCard = CardOf("Approval mode");
-        Add(publicModeCard, LabelOf("Applies to ALL linked ChatGPT accounts on this computer, not just the selected account. Changing this mode replaces active desktop sessions for all linked accounts and persists across restarts. Private Tunnel keeps its own separate approval mode.", false, wrappingLabels));
-        CenterCombo(publicModeBox);
-        publicModeBox.Font = UiFont(10f);
-        publicModeBox.Items.AddRange(new object[] { "Review mode", "Routine mode", "Unrestricted mode" });
-        syncingPublicMode = true;
-        try { publicModeBox.SelectedIndex = 0; } finally { syncingPublicMode = false; }
+        Field(publicModeCard, "Approval mode (all linked ChatGPT accounts)", publicModeBox);
+        publicModeBox.Margin = new Padding(0, 0, 0, 4);
         publicModeBox.SelectedIndexChanged += delegate {
             if (syncingPublicMode || !publicHostConnected || publicModeBox.SelectedIndex < 0) return;
             int chosen = publicModeBox.SelectedIndex;
             int fallbackMode = pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode;
             if (chosen == lastPublicMode && publicModeSeq == ackedPublicModeSeq) return;
-            if (chosen == 2 && !Confirm("Unrestricted mode disables local approval prompts, output reviews, and normal desktop access restrictions for ALL linked ChatGPT accounts on this computer \u2014 not just the selected account.\n\nAnyone with access to any linked ChatGPT account will have full access as your Windows user account. Continue?")) {
+            if (chosen == 2 && !Confirm("Unrestricted mode turns off local approvals, output reviews, and normal access restrictions for ALL linked ChatGPT accounts on this computer, not just the selected account.\n\nAnyone with access to any linked ChatGPT account can use your Windows account directly. Continue?")) {
                 ApplyPublicModeSelection(fallbackMode);
                 UpdatePublicSummary();
                 UpdateModeVisibility();
@@ -1822,47 +1856,124 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             UpdateModeVisibility();
         };
         tips.SetToolTip(publicModeBox, "Applies to all linked ChatGPT accounts on this computer. Independent of Private Tunnel.");
-        Add(publicModeCard, publicModeBox);
         publicModeSummary.AutoSize = true;
         publicModeSummary.ForeColor = Muted;
         publicModeSummary.BackColor = Color.Transparent;
         publicModeSummary.Font = UiFont(9f);
-        publicModeSummary.Margin = new Padding(0, 2, 0, 2);
+        publicModeSummary.Margin = new Padding(0, 2, 0, 4);
         publicModeSummary.MaximumSize = new Size(660, 0);
-        publicModeSummary.Text = PublicModeDescription(0);
+        publicModeSummary.Text = ApprovalModeDescription(0, "ALL linked ChatGPT accounts on this computer");
         wrappingLabels.Add(publicModeSummary);
         Add(publicModeCard, publicModeSummary);
+        Add(publicModeCard, LabelOf("Persists across restarts and replaces active sessions when changed. Independent of Private Tunnel.", false, wrappingLabels));
         Add(chatGpt, publicModeCard);
 
-        var publicLogCard = CardOf("Console logging");
-        Add(publicLogCard, LabelOf("Applies to the ChatGPT console window and persists across restarts. Independent of approval mode and Private Tunnel logging.", false, wrappingLabels));
-        CenterCombo(publicLogBox);
-        publicLogBox.Font = UiFont(10f);
-        publicLogBox.Items.AddRange(new object[] { "Off", "Standard", "Detailed" });
-        syncingPublicLog = true;
-        try { publicLogBox.SelectedIndex = 1; } finally { syncingPublicLog = false; }
-        publicLogBox.SelectedIndexChanged += delegate {
-            if (syncingPublicLog || !publicHostConnected || publicLogBox.SelectedIndex < 0) return;
-            int chosen = publicLogBox.SelectedIndex;
-            if (chosen == lastPublicLog && publicLogSeq == ackedPublicLogSeq) return;
-            SendPublicSequenced(chosen, "log", LogLevelWireName(chosen), ref publicLogSeq, ackedPublicLogSeq, lastPublicLog, ref pendingPublicLog, ApplyPublicLogSelection);
-            UpdatePublicSummary();
-        };
-        tips.SetToolTip(publicLogBox, "Controls ChatGPT console verbosity. Independent of Review, Routine, Unrestricted, and Private Tunnel.");
-        Add(publicLogCard, publicLogBox);
-        publicLogSummary.AutoSize = true;
-        publicLogSummary.ForeColor = Muted;
-        publicLogSummary.BackColor = Color.Transparent;
-        publicLogSummary.Font = UiFont(9f);
-        publicLogSummary.Margin = new Padding(0, 2, 0, 2);
-        publicLogSummary.MaximumSize = new Size(660, 0);
-        publicLogSummary.Text = LogLevelDescription(1);
-        wrappingLabels.Add(publicLogSummary);
-        Add(publicLogCard, publicLogSummary);
-        Add(chatGpt, publicLogCard);
+        var publicActivityCard = BuildConsoleActivityCard(
+            publicDetailedActivity,
+            "Show commands and results in the ChatGPT console. Sensitive-command detection is best-effort; interactive input is hidden. Saved logs contain only metadata.",
+            delegate {
+                if (!publicHostConnected) return;
+                int chosen = publicDetailedActivity.Checked ? 0 : 1;
+                publicDetailedActivity.Checked = chosen == 1;
+                SendPublicSequenced(chosen, "log", LogLevelWireName(chosen), ref publicLogSeq, ackedPublicLogSeq, lastPublicLog, ref pendingPublicLog, ApplyPublicLogSelection);
+            }
+        );
+        tips.SetToolTip(publicDetailedActivity, "Controls ChatGPT console verbosity. Independent of approval mode and Private Tunnel.");
+        Add(chatGpt, publicActivityCard);
 
-        publicUnrestrictedBanner = WarningBanner(publicUnrestrictedNote, "Unrestricted mode is active for ALL linked ChatGPT accounts on this computer. Local approval prompts, output reviews, and desktop access restrictions are disabled.");
+        publicUnrestrictedBanner = WarningBanner(publicUnrestrictedNote, "Unrestricted mode is on for ALL linked ChatGPT accounts on this PC. Local approvals and access restrictions are turned off.");
         Add(chatGpt, publicUnrestrictedBanner);
+
+        var privateTunnel = Page(tabs, "Private Tunnel");
+        tunnelTab = privateTunnel.Parent as TabPage;
+        Add(privateTunnel, LabelOf("Optional alternative using your own OpenAI tunnel with its own approval mode.", false, wrappingLabels));
+
+        var statusCard = CardOf("Tunnel status");
+        state.Text = "Loading connection\u2026";
+        statusDot.AccessibleName = "Private Tunnel connection indicator";
+        Add(statusCard, StateRow(statusDot, state, detail, 14, 5, 10, 9.5f, 10));
+        connect = ButtonOf("Connect", async () => {
+            if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
+            await Run("start");
+        }, true);
+        disconnect = ButtonOf("Disconnect", async () => { if (Confirm("Disconnect the Private Tunnel and stop active work on it?")) await Run("stop"); });
+        Check(startup, "Run on Windows startup");
+        startup.AccessibleName = "Start the Private Tunnel automatically when you sign in to Windows";
+        startup.AutoCheck = false;
+        startup.Anchor = AnchorStyles.Left;
+        startup.Margin = new Padding(6, 0, 12, 5);
+        startup.Click += async delegate {
+            if (autoStart || Confirm("Start the Private Tunnel automatically when you sign in to Windows?")) {
+                var r = Request("startup");
+                r["enabled"] = !autoStart;
+                await Execute(r, false);
+            }
+        };
+        Check(connectOnOpen, "Auto-connect on open");
+        connectOnOpen.AccessibleName = "Connect the Private Tunnel automatically when you open Private Desktop";
+        connectOnOpen.AutoCheck = false;
+        connectOnOpen.Anchor = AnchorStyles.Left;
+        connectOnOpen.Margin = new Padding(0, 0, 0, 5);
+        connectOnOpen.Click += async delegate {
+            var request = Request("autoConnect");
+            request["enabled"] = !connectOnOpen.Checked;
+            await Execute(request, false);
+        };
+        tips.SetToolTip(startup, "Start the Private Tunnel when you sign in to Windows.");
+        tips.SetToolTip(connectOnOpen, "Connect the Private Tunnel when you open Private Desktop (hold Shift to skip once).");
+        Add(statusCard, Row(connect, disconnect, startup, connectOnOpen));
+        Add(privateTunnel, statusCard);
+
+        var profileCard = CardOf("Connection profile");
+        profileState.AutoSize = true;
+        profileState.ForeColor = Muted;
+        profileState.BackColor = Color.Transparent;
+        profileState.Font = UiFont(9f);
+        profileState.Margin = new Padding(0, 0, 0, 8);
+        wrappingLabels.Add(profileState);
+        Add(profileCard, profileState);
+        LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
+        Field(profileCard, "Tunnel ID", tunnel);
+        Field(profileCard, "New API key", key);
+        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Anchor = AnchorStyles.Left; showKey.Margin = new Padding(0, 2, 14, 5);
+        showKey.TextAlign = ContentAlignment.MiddleLeft;
+        showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
+        var keepKeyNote = LabelOf("Leave blank to keep your saved key.", false, wrappingLabels);
+        keepKeyNote.Anchor = AnchorStyles.Left;
+        keepKeyNote.Margin = new Padding(0, 2, 0, 5);
+        Add(profileCard, Row(showKey, keepKeyNote));
+        tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
+        Field(profileCard, "Approval mode (Private Tunnel only)", mode);
+        mode.Margin = new Padding(0, 0, 0, 4);
+        tunnelModeSummary.AutoSize = true;
+        tunnelModeSummary.ForeColor = Muted;
+        tunnelModeSummary.BackColor = Color.Transparent;
+        tunnelModeSummary.Font = UiFont(9f);
+        tunnelModeSummary.Margin = new Padding(0, 2, 0, 4);
+        tunnelModeSummary.MaximumSize = new Size(660, 0);
+        tunnelModeSummary.Text = ApprovalModeDescription(0, "Private Tunnel");
+        wrappingLabels.Add(tunnelModeSummary);
+        Add(profileCard, tunnelModeSummary);
+        Add(profileCard, LabelOf("Independent of the ChatGPT tab approval mode.", false, wrappingLabels));
+        saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
+        saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
+        Add(profileCard, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
+        Add(privateTunnel, profileCard);
+
+        var activityCard = BuildConsoleActivityCard(
+            detailedActivity,
+            "Show commands and results in the Private Tunnel console. Sensitive-command detection is best-effort; interactive input is hidden. Saved logs contain only metadata.",
+            async delegate {
+                var request = Request("activityDisplay");
+                request["enabled"] = !detailedActivity.Checked;
+                await Execute(request, false);
+            }
+        );
+        tips.SetToolTip(detailedActivity, "Controls Private Tunnel console verbosity. Independent of approval mode and ChatGPT.");
+        Add(privateTunnel, activityCard);
+
+        tunnelUnrestrictedBanner = WarningBanner(tunnelUnrestrictedNote, "Unrestricted mode is on for Private Tunnel. Local approvals and access restrictions are turned off.");
+        Add(privateTunnel, tunnelUnrestrictedBanner);
 
         var peers = Page(tabs, "Devices");
         devicesTab = peers.Parent as TabPage;
@@ -1916,8 +2027,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         };
         LineBox(sshInstallBox); sshInstallBox.MaxLength = 260; sshInstallBox.AccessibleName = "Remote installation folder (optional)";
         Field(sshPanel, "SSH host, IP, or user@host[:port] (no alias required)", sshHostCombo);
-        Field(sshPanel, "Name (optional \u2014 auto-suggested)", sshNameBox);
-        Field(sshPanel, "Remote installation folder (optional \u2014 auto-detected)", sshInstallBox);
+        Field(sshPanel, "Name (optional, auto-suggested)", sshNameBox);
+        Field(sshPanel, "Remote installation folder (optional, auto-detected)", sshInstallBox);
         sshHintLabel.AutoSize = true;
         sshHintLabel.BackColor = Color.Transparent;
         sshHintLabel.ForeColor = Danger;
@@ -2060,7 +2171,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Add(workspaceCard, Row(ButtonOf("Select fixed drives", () => SetDrives(false)), ButtonOf("Include removable", () => { if(Confirm("Authorize currently connected removable drive letters, including future devices assigned those letters?")) SetDrives(true); }), ButtonOf("Workspace only", () => drives.Clear())));
         Add(general, workspaceCard);
 
-        Add(general, WarningBanner(unrestrictedSettingsNote, "Private Tunnel is set to Unrestricted mode, which disables approval and restriction options. Anyone with tunnel access has full Windows account access."));
+        Add(general, WarningBanner(unrestrictedSettingsNote, "Private Tunnel is in Unrestricted mode. Restrictions below are turned off."));
 
         Action<Control> addRestriction = c => { restrictionControls.Add(c); Add(general, c); };
         var accessCard = CardOf("File and output access");
@@ -2128,7 +2239,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         Field(blockCard, "Blocked command terms (one per line)", blocked);
         Add(advanced, blockCard);
 
-        Add(advanced, LabelOf("Changes apply when ChatGPT access restarts or on the next Private Tunnel connection.", false, wrappingLabels));
+        advancedApplyNote.Text = "Access changes apply on the next Private Tunnel connection.";
+        advancedApplyNote.AutoSize = true; advancedApplyNote.ForeColor = Muted; advancedApplyNote.BackColor = Color.Transparent;
+        advancedApplyNote.Font = UiFont(9f); advancedApplyNote.Margin = new Padding(0, 2, 0, 5); advancedApplyNote.MaximumSize = new Size(660, 0);
+        wrappingLabels.Add(advancedApplyNote);
+        Add(advanced, advancedApplyNote);
         saveAdvanced = ButtonOf("Save settings", async () => await SaveSettings(), true);
         var advancedSaveRow = Row(saveAdvanced, ButtonOf("Reload", async () => await ReloadSettings()));
         advancedSaveRow.Margin = saveRow.Margin;
@@ -2141,89 +2256,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         tips.SetToolTip(exportReportBtn, "Save a local-only redacted diagnostic ZIP to your user folder (nothing uploaded).");
         Add(diagnosticsCard, Row(viewLog, exportReportBtn));
         Add(advanced, diagnosticsCard);
-
-        var privateTunnel = Page(tabs, "Private Tunnel");
-        tunnelTab = privateTunnel.Parent as TabPage;
-        Add(privateTunnel, LabelOf("Optional alternative to the public ChatGPT connection. Uses your own OpenAI tunnel and keeps its own approval mode.", false, wrappingLabels));
-
-        var statusCard = CardOf("Tunnel status");
-        state.Text = "Loading connection\u2026";
-        statusDot.AccessibleName = "Private Tunnel connection indicator";
-        Add(statusCard, StateRow(statusDot, state, detail, 14, 5, 10, 9.5f, 10));
-        connect = ButtonOf("Connect", async () => {
-            if (ProfileEdited()) { ShowError("Choose Save & connect to use your profile changes."); return; }
-            await Run("start");
-        }, true);
-        disconnect = ButtonOf("Disconnect", async () => { if (Confirm("Disconnect the Private Tunnel and stop active work on it?")) await Run("stop"); });
-        Check(startup, "Run on Windows startup");
-        startup.AccessibleName = "Start the Private Tunnel automatically when you sign in to Windows";
-        startup.AutoCheck = false;
-        startup.Anchor = AnchorStyles.Left;
-        startup.Margin = new Padding(6, 0, 12, 5);
-        startup.Click += async delegate {
-            if (autoStart || Confirm("Allow the Private Tunnel connection to start when you sign in to Windows?")) {
-                var r = Request("startup");
-                r["enabled"] = !autoStart;
-                await Execute(r, false);
-            }
-        };
-        Check(connectOnOpen, "Auto-connect on open");
-        connectOnOpen.AccessibleName = "Connect the Private Tunnel automatically when you open Private Desktop";
-        connectOnOpen.AutoCheck = false;
-        connectOnOpen.Anchor = AnchorStyles.Left;
-        connectOnOpen.Margin = new Padding(0, 0, 0, 5);
-        connectOnOpen.Click += async delegate {
-            var request = Request("autoConnect");
-            request["enabled"] = !connectOnOpen.Checked;
-            await Execute(request, false);
-        };
-        tips.SetToolTip(startup, "Start the Private Tunnel automatically when you sign in to Windows.");
-        tips.SetToolTip(connectOnOpen, "Connect the Private Tunnel automatically when you open Private Desktop (hold Shift to skip once).");
-        Add(statusCard, Row(connect, disconnect, startup, connectOnOpen));
-        Add(privateTunnel, statusCard);
-
-        var profileCard = CardOf("Connection profile");
-        profileState.AutoSize = true;
-        profileState.ForeColor = Muted;
-        profileState.BackColor = Color.Transparent;
-        profileState.Font = UiFont(9f);
-        profileState.Margin = new Padding(0, 0, 0, 8);
-        wrappingLabels.Add(profileState);
-        Add(profileCard, profileState);
-        LineBox(tunnel); tunnel.MaxLength = 80; LineBox(key); key.UseSystemPasswordChar = true; key.MaxLength = 3000;
-        Field(profileCard, "Tunnel ID", tunnel);
-        Field(profileCard, "New API key", key);
-        showKey.Text = "Show API key"; showKey.AutoSize = true; showKey.BackColor = Color.Transparent; showKey.Font = UiFont(9f); showKey.Anchor = AnchorStyles.Left; showKey.Margin = new Padding(0, 2, 14, 5);
-        showKey.TextAlign = ContentAlignment.MiddleLeft;
-        showKey.CheckedChanged += delegate { key.UseSystemPasswordChar = !showKey.Checked; };
-        var keepKeyNote = LabelOf("Leave blank to keep your saved key.", false, wrappingLabels);
-        keepKeyNote.Anchor = AnchorStyles.Left;
-        keepKeyNote.Margin = new Padding(0, 2, 0, 5);
-        Add(profileCard, Row(showKey, keepKeyNote));
-        tips.SetToolTip(key, "Windows encrypts the saved API key for your account.");
-        mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Font = UiFont(10f); mode.AccessibleName = "Private Tunnel approval mode";
-        mode.Items.AddRange(new object[]{"Review \u2014 individual approvals", "Routine \u2014 non-dangerous authorized actions", "Unrestricted \u2014 no approvals or restrictions"});
-        mode.SelectedIndex = 0; Field(profileCard, "Approval mode (Private Tunnel only)", mode);
-        mode.Margin = new Padding(0, 0, 0, 4);
-        Add(profileCard, LabelOf("Independent of the ChatGPT tab approval mode.", false, wrappingLabels));
-        saveProfile = ButtonOf("Save profile", async () => await SaveProfile(false));
-        saveReconnect = ButtonOf("Save & connect", async () => await SaveProfile(true), true);
-        Add(profileCard, Row(saveReconnect, saveProfile, ButtonOf("Create API key", () => Open("https://platform.openai.com/api-keys")), ButtonOf("Tunnel settings", () => Open("https://platform.openai.com/settings/organization/tunnels"))));
-        Add(privateTunnel, profileCard);
-
-        var activityCard = CardOf("Console activity");
-        Check(detailedActivity, "Detailed activity messages");
-        detailedActivity.Margin = new Padding(0, 3, 0, 5);
-        detailedActivity.AutoCheck = false;
-        detailedActivity.Checked = true;
-        detailedActivity.Click += async delegate {
-            var request = Request("activityDisplay");
-            request["enabled"] = !detailedActivity.Checked;
-            await Execute(request, false);
-        };
-        Add(activityCard, detailedActivity);
-        Add(activityCard, LabelOf("Show commands and results in the Private Tunnel console. Sensitive-command detection is best-effort; interactive input is hidden. Saved logs contain only metadata.", false, wrappingLabels));
-        Add(privateTunnel, activityCard);
 
         tabs.Selecting += delegate(object sender, TabControlCancelEventArgs e) {
             if (e.TabPage != null && !e.TabPage.Enabled) e.Cancel = true;
@@ -2238,12 +2270,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         mode.SelectedIndexChanged += delegate {
             if (updating) return;
             if (mode.SelectedIndex == 2 && !unrestrictedWarned) {
-                if (!Confirm("Unrestricted mode disables ALL approval prompts, output reviews, file path/hidden/protected/symlink blocks, blocked command terms, output redaction, shell/SSH allowlists, process name blocklist, and browser/URL origin/IP/download/credential-field restrictions.\n\nAnyone with access to this tunnel will have full access as your Windows user account. Continue?")) {
+                if (!Confirm("Unrestricted mode turns off all approvals, path and command restrictions, output redaction, shell/SSH allowlists, and browser/URL limits.\n\nAnyone with access to this tunnel can use your Windows account directly. Continue?")) {
                     updating = true;
                     try { mode.SelectedIndex = lastMode; } finally { updating = false; }
                     return;
                 }
                 unrestrictedWarned = true;
+            } else if (lastMode == 2 && mode.SelectedIndex != 2) {
+                unrestrictedWarned = false;
             }
             lastMode = mode.SelectedIndex;
             UpdateModeVisibility();
@@ -2306,7 +2340,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             DetachPublicHost();
         };
         FormClosed += delegate { Application.RemoveMessageFilter(this); controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
-        dropdowns = new[] { mode, publicModeBox, publicLogBox, accounts, sshHostCombo };
+        dropdowns = new[] { mode, publicModeBox, accounts, sshHostCombo };
         UpdateButtons();
         Application.AddMessageFilter(this);
     }
@@ -2395,25 +2429,34 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     }
     private void UpdateModeVisibility() {
         bool tunnelUnrestricted = mode.SelectedIndex == 2;
-        bool publicUnrestricted = publicHostConfigured && publicModeBox.SelectedIndex == 2;
+        bool publicUnrestricted = publicHostConfigured && (publicModeBox.SelectedIndex >= 0 ? publicModeBox.SelectedIndex : lastPublicMode) == 2;
         bool hideRestrictions = publicHostConfigured ? (publicUnrestricted && tunnelUnrestricted) : tunnelUnrestricted;
         bool showBanner = publicUnrestricted || tunnelUnrestricted;
+        SetText(tunnelModeSummary, ApprovalModeDescription(mode.SelectedIndex, "Private Tunnel"));
+        bool chatGptBannerChanged = false;
+        if (publicUnrestrictedBanner != null) chatGptBannerChanged |= SetVisible(publicUnrestrictedBanner, publicUnrestricted);
+        if (publicUnrestrictedNote != null) chatGptBannerChanged |= SetVisible(publicUnrestrictedNote, publicUnrestricted);
+        if (chatGptBannerChanged) InvalidateTabLayout(chatGptTab);
+        bool tunnelBannerChanged = false;
+        if (tunnelUnrestrictedBanner != null) tunnelBannerChanged |= SetVisible(tunnelUnrestrictedBanner, tunnelUnrestricted);
+        if (tunnelUnrestrictedNote != null) tunnelBannerChanged |= SetVisible(tunnelUnrestrictedNote, tunnelUnrestricted);
+        if (tunnelBannerChanged) InvalidateTabLayout(tunnelTab);
         string bannerText = "";
         if (publicHostConfigured && publicUnrestricted && tunnelUnrestricted)
-            bannerText = "Both ChatGPT and Private Tunnel are set to Unrestricted mode. Local approval and restriction options below are disabled.";
+            bannerText = "Both ChatGPT and Private Tunnel are in Unrestricted mode. Restrictions below are turned off.";
         else if (publicHostConfigured && publicUnrestricted)
-            bannerText = "ChatGPT is set to Unrestricted mode (these restrictions do not apply to linked ChatGPT accounts). They still apply to Private Tunnel.";
+            bannerText = "ChatGPT is in Unrestricted mode, so these restrictions only apply to Private Tunnel.";
         else if (publicHostConfigured && tunnelUnrestricted)
-            bannerText = "Private Tunnel is set to Unrestricted mode (these restrictions do not apply to Private Tunnel). They still apply to linked ChatGPT accounts.";
+            bannerText = "Private Tunnel is in Unrestricted mode, so these restrictions only apply to ChatGPT.";
         else if (tunnelUnrestricted)
-            bannerText = "Private Tunnel is set to Unrestricted mode, which disables approval and restriction options. Anyone with tunnel access has full Windows account access.";
+            bannerText = "Private Tunnel is in Unrestricted mode. Restrictions below are turned off.";
         foreach (var control in restrictionControls) {
-            if (control.Visible == hideRestrictions) control.Visible = !hideRestrictions;
+            SetVisible(control, !hideRestrictions);
         }
         SetText(unrestrictedSettingsNote, bannerText);
-        if (unrestrictedSettingsNote.Visible != showBanner) unrestrictedSettingsNote.Visible = showBanner;
-        if (unrestrictedSettingsNote.Parent != null && unrestrictedSettingsNote.Parent.Visible != showBanner)
-            unrestrictedSettingsNote.Parent.Visible = showBanner;
+        SetVisible(unrestrictedSettingsNote, showBanner);
+        if (unrestrictedSettingsNote.Parent != null)
+            SetVisible(unrestrictedSettingsNote.Parent, showBanner);
         if (settingsTab != null) {
             int settingsIdx = tabs.TabPages.IndexOf(settingsTab);
             if (tabs.SelectedTab == settingsTab && restrictionControls.Count > 0 && restrictionControls[0].Parent != null)
@@ -2480,7 +2523,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         } catch { ShowError("Could not open the session log."); }
     }
     private bool ProfileEdited() {
-        return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text != savedTunnel || mode.SelectedIndex != savedMode));
+        return key.TextLength > 0 || (savedTunnel != null && (tunnel.Text.Trim() != savedTunnel || mode.SelectedIndex != savedMode));
     }
     private bool HasEdits() { return dirty || ProfileEdited() || devicesEdited || devices.IsCurrentCellDirty; }
     private bool Confirm(string text) {
@@ -2549,16 +2592,16 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             rollbackVersion = TextValue(data,"rollbackVersion");
         }
         string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
-            ? "v" + ver + " \u2022 v" + latestVersion + " available"
+            ? "v" + ver + " (v" + latestVersion + " available)"
             : "v" + ver;
         SetText(version, verLabel);
         if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
         else versionPill.SetStyle(verLabel, Color.FromArgb(226, 232, 240), Muted, CardBorder);
         SetText(updateLabel, updateAvailable && !string.IsNullOrEmpty(latestVersion)
-            ? "Update available: v" + latestVersion + " (settings, credentials and workspace are preserved)."
+            ? "Update available: v" + latestVersion + " (keeps your settings, accounts, and workspace)."
             : rollbackAvailable && !string.IsNullOrEmpty(rollbackVersion)
-                ? "Up to date. Previous backup v" + rollbackVersion + " is available for rollback."
-                : "Updates preserve settings, credentials, workspace and startup preferences.");
+                ? "Up to date. Backup v" + rollbackVersion + " is available for rollback."
+                : "Updates keep your settings, accounts, workspace, and startup options.");
         updateLabel.ForeColor = updateAvailable ? Accent : Muted;
         if (!updateErrorShown) {
             string lastErr = TextValue(data,"lastUpdateError");
@@ -2568,12 +2611,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 BeginInvoke((Action)(async () => { try { await Call(Request("dismissUpdateNotice")); } catch {} }));
             } else if (Flag(data,"interruptedUpdate")) {
                 updateErrorShown = true;
-                ShowError("A previous update was interrupted. Check for updates or Rollback to recover cleanly.");
+                ShowError("The last update was interrupted. Run Check for updates or Rollback to recover.");
             }
         }
         string profileText = valid ? "Profile saved" : Flag(data,"saved") ? "Check saved profile" : "No saved profile";
         string startupText = autoStart ? "Connects at Windows sign-in" : "Windows startup off";
-        SetText(profileState, profileText + "   \u2022   " + startupText);
+        SetText(profileState, profileText + ". " + startupText + ".");
         if ((valid || running) && notice.Text == PublicSetupHint) { notice.Text = ""; notice.ForeColor = Muted; }
         if (loadProfile) {
             updating = true;
@@ -2666,7 +2709,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool hasPublicAccount = publicIds.Length > 0;
         accounts.Enabled = publicReady && hasPublicAccount;
         publicModeBox.Enabled = publicReady;
-        publicLogBox.Enabled = publicReady;
+        publicDetailedActivity.Enabled = publicReady;
         buttonStates[publicLinkBtn] = publicReady;
         buttonStates[publicSharedBtn] = publicReady && hasPublicAccount && !string.IsNullOrEmpty(publicWorkspace);
         buttonStates[publicRevokeBtn] = publicReady && hasPublicAccount;
@@ -2797,7 +2840,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             rollbackVersion = TextValue(data, "rollbackVersion");
             string curVer = TextValue(data, "currentVersion");
             string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
-                ? "v" + curVer + " \u2022 v" + latestVersion + " available"
+                ? "v" + curVer + " (v" + latestVersion + " available)"
                 : "v" + curVer;
             version.Text = verLabel;
             if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
@@ -2973,7 +3016,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private async Task SaveProfile(bool reconnect)
     {
         if (running && !Confirm("Disconnect the Private Tunnel, save the new profile and start it again? Active work on the Private Tunnel will stop.")) return;
-        if (mode.SelectedIndex == 1 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
+        if (mode.SelectedIndex == 1 && savedMode != 1 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
         var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 1 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
         key.Clear(); showKey.Checked = false; UpdateTabTitles(); await Execute(r,false);
@@ -3040,13 +3083,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         sharingStateLabel.Text = endpoints.Length > 0 ? "Sharing on " + endpoints[0] : "Sharing active";
         sharingStateLabel.ForeColor = Color.FromArgb(22, 112, 75);
         string pairedText = sharingPairedCount == 1 ? "1 paired PC" : sharingPairedCount + " paired PCs";
-        string extra = endpoints.Length > 1 ? "  \u2022  Also: " + String.Join(", ", endpoints.Skip(1).Take(2).ToArray()) : "";
+        string extra = endpoints.Length > 1 ? ". Also: " + String.Join(", ", endpoints.Skip(1).Take(2).ToArray()) : "";
         string expiryText = "";
         DateTime exp;
         if (!String.IsNullOrEmpty(expiresAt) && DateTime.TryParse(expiresAt, out exp)) {
-            expiryText = "  \u2022  Code expires " + exp.ToLocalTime().ToString("t");
+            expiryText = ". Code expires " + exp.ToLocalTime().ToString("t");
         }
-        sharingDetailLabel.Text = pairedText + extra + expiryText + ". If Windows Firewall asks, allow Private networks only.";
+        sharingDetailLabel.Text = pairedText + extra + expiryText + ". Allow Private networks only if Windows Firewall asks.";
         sharingCodeBox.Text = code;
     }
     private void PopulateDevices(string raw)

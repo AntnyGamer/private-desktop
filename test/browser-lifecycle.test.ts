@@ -199,6 +199,7 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   const rejected=await call("browser_resume",{browser});
   assert.equal(body(rejected).failureCode,"approval_declined");
   assert.equal(body(await call("list_active",{kind:"browser"})).browser[0].manualSignIn,true);
+  // Allow the fixture's on-load fetch("/authenticate") to complete before browser_resume ends handoff access.
   await pause(1000);
   denyResume=false;
   const resumed=await call("browser_resume",{browser});
@@ -209,7 +210,8 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   assert.match(snap.text,/Local form request succeeded/);
   const nav=await call("browser_navigate",{browser,url:origin+"/other"});
   assert.ok(!nav.isError);
-  await pause(300);
+  const waited=await call("browser_wait",{browser,text:"Blocked",wait_ms:5000});
+  assert.ok(!waited.isError,JSON.stringify(waited.content));
   assert.match(body(await call("browser_snapshot",{browser})).text,/Blocked/);
   assert.equal(reviews.length,2);
   const duplicate=await call("browser_resume",{browser});

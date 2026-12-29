@@ -12,14 +12,13 @@ import { backupCorruptSettings } from "../src/settings-policy.ts";
 import { replaceExact } from "../src/vendor/desktop-commander/replace.ts";
 import { readText, readLines, readBatch, editFiles, replaceInFiles, removeDirectory, removeRegular, diffFiles, countTextLines, computeUnifiedDiff } from "../src/files.ts";
 import { Searches, formatOp, formatInfo, archiveOp, readSqlite } from "../src/extras.ts";
-import { needsOutputReview } from "../src/desktop.ts";
-import { detectPrompt, cleanTerminalOutput } from "../src/sessions.ts";
+import { cleanTerminalOutput } from "../src/sessions.ts";
 import { buildDiagnosticsReport } from "../src/diagnostics-report.ts";
-import { resolveRuntimeNodeRelative } from "../src/runtime-config.ts";
 import { startBridge, localHeader } from "../src/bridge.ts";
 import { BrowserSessions } from "../src/browser.ts";
 import { exchangeDirectPeer, generatePeerIdentity, sha256Base64Url, startDirectPeerServer } from "../src/peer-direct.ts";
-import { localCommandPreview, activityRequest } from "../src/presentation.ts";
+import { createConsoleLogger, activityRequest } from "../src/presentation.ts";
+import { isSensitiveCommand } from "../src/redact.ts";
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { setTimeout as pause } from "node:timers/promises";
@@ -43,8 +42,13 @@ test("redact preserves source code while masking real secrets", () => {
   for (const s of secrets) {
     assert.notEqual(redact(s), s, "should redact: " + s);
   }
-  assert.equal(localCommandPreview("echo AIzaSyAbcdefghijklmnopqrstuvwxyz1234"), "[command hidden: possible sensitive value]");
-  assert.equal(localCommandPreview("echo ASIAIOSFODNN7EXAMPLE"), "[command hidden: possible sensitive value]");
+  assert.equal(isSensitiveCommand("echo AIzaSyAbcdefghijklmnopqrstuvwxyz1234"), true);
+  assert.equal(isSensitiveCommand("echo ASIAIOSFODNN7EXAMPLE"), true);
+  const consoleLines: string[] = [];
+  const logger = createConsoleLogger({ level: "detailed", color: false, write: line => consoleLines.push(line) });
+  logger.activity({ type: "started", callId: "rc1", tool: "start_process", mode: "review", args: { shell: "powershell", command: "echo AIzaSyAbcdefghijklmnopqrstuvwxyz1234" } });
+  assert.match(consoleLines.join("\n"), /\[command hidden: possible sensitive value\]/);
+  assert.doesNotMatch(consoleLines.join("\n"), /AIzaSy/);
   assert.match(activityRequest("archive_files", { action: "create", path: "a.tar.gz" }), /create archive/);
   assert.match(activityRequest("diff_files", { path: "a.ts", other_path: "b.ts" }), /compare file/);
 });
@@ -92,23 +96,6 @@ test("backupCorruptSettings backs up corrupt settings and renameWithRetry replac
   await writeFile(b, "old", "utf8");
   await renameWithRetry(a, b);
   assert.equal(await readFile(b, "utf8"), "new");
-});
-
-test("device_call single-review prevents redundant output approval when peer already approved", () => {
-  const baseArgs = {
-    name: "device_call",
-    trusted: false,
-    external: true,
-    reviewOutput: true,
-    combined: false,
-    sharedSession: false,
-    outputGrant: false,
-    publicFetchCombined: false,
-    image: false,
-    screenshotGrant: false,
-  };
-  assert.equal(needsOutputReview({ ...baseArgs, peerApproved: true }), false);
-  assert.equal(needsOutputReview({ ...baseArgs, peerApproved: false }), true);
 });
 
 test("text encoding, line endings, diffs, and bounded batch reads preserve content", async t => {
@@ -251,9 +238,6 @@ test("Excel, DOCX, PDF info/outline/search, Office search in Searches, and tar.g
   assert.deepEqual(tailRows.rows, [["b", 2], ["c", 3]]);
   const tailLimited = await formatOp(rel("book.xlsx"), "xlsx", "read", { sheet: "My Sheet", range: "A1:B4", row_offset: -2, row_limit: 1 }, sig) as any;
   assert.deepEqual(tailLimited.rows, [["b", 2]]);
-  // >20 row sheet: read_file without range + negative row_offset must read the real tail
-  const bigRows = Array.from({ length: 25 }, (_, i) => [i + 1, `r${i + 1}`]);
-  await formatOp(rel("big.xlsx"), "xlsx", "create", { sheets: { S1: bigRows } }, sig);
   const edited = await formatOp(rel("book.xlsx"), "xlsx", "edit", { sheet: "Extra", range: "A1:B2", rows: [["findme-xlsx"]] }, sig, xlsxMade.sha256) as any;
   const extraRead = await formatOp(rel("book.xlsx"), "xlsx", "read", { sheet: "Extra", range: "A1:A1" }, sig) as any;
   assert.deepEqual(extraRead.rows, [["findme-xlsx"]]);
@@ -303,34 +287,10 @@ test("Excel, DOCX, PDF info/outline/search, Office search in Searches, and tar.g
   assert.equal(await readFile(join(dir, "out", "sub", "hello.txt"), "utf8"), "hello world");
 });
 
-test("prompt detection tightened, cleanTerminalOutput strips noise, public-url decompresses gzip, report ZIP builds", async t => {
-  // Tightened prompt detection
-  assert.equal(detectPrompt("completed > 5\n"), undefined);
-  assert.equal(detectPrompt("foo=>"), undefined);
-  assert.equal(detectPrompt("postgres=> "), "database");
-  assert.equal(detectPrompt("PS C:\\Workspace> "), "shell");
-
+test("cleanTerminalOutput strips noise, report ZIP builds, and MCP list_remote_tool_calls/xlsx tail work", async t => {
   // cleanTerminalOutput strips ANSI, echoed command, and trailing prompt
   const cleaned = cleanTerminalOutput("\x1b[32mecho hi\x1b[0m\nhi\nPS C:\\> ", "echo hi\n");
   assert.equal(cleaned, "hi");
-
-  // public-url.py gzip/deflate helper check
-  const py = join(base, ".runtime", "formats-env", "Scripts", "python.exe");
-  const pyCheck = spawnSync(py, ["-I", "-c", `
-import gzip, zlib, sys
-sys.path.insert(0, r'${join(base, "src")}')
-import importlib.util, io
-spec = importlib.util.spec_from_file_location("public_url", r'${join(base, "src", "public-url.py")}')
-m = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m)
-g = gzip.compress(b"hello-gzip")
-d = zlib.compress(b"hello-deflate")
-assert m.read_body_bounded(io.BytesIO(g), "gzip", 100)[0] == b"hello-gzip"
-assert m.read_body_bounded(io.BytesIO(d), "deflate", 100)[0] == b"hello-deflate"
-print("ok")
-`], { encoding: "utf8", windowsHide: true });
-  assert.equal(pyCheck.status, 0, pyCheck.error?.message ?? pyCheck.stderr);
-  assert.equal(pyCheck.stdout.trim(), "ok");
 
   // Diagnostics report ZIP
   const report = buildDiagnosticsReport(base);
@@ -338,7 +298,6 @@ print("ok")
   const info = await stat(report.reportPath);
   assert.ok(info.size > 100);
   assert.equal(typeof report.summary.version, "string");
-  assert.equal(typeof resolveRuntimeNodeRelative(base) === "string" || resolveRuntimeNodeRelative(base) === null, true);
 
   // list_remote_tool_calls filters via MCP bridge
   const bridge = await startBridge(() => {}, "routine");
@@ -393,6 +352,7 @@ class FakeResp:
 
 j = pm.handle_response("https://example.com/a.json", FakeResp(gzip.compress(b'{"ok":1}'), {"Content-Type": "application/json", "Content-Encoding": "gzip"}), 100)
 assert j["status"] == 201 and j["text"] == '{"ok":1}'
+assert pm.read_body_bounded(io.BytesIO(zlib.compress(b"hello-deflate")), "deflate", 100)[0] == b"hello-deflate"
 raw_def = zlib.compressobj(wbits=-zlib.MAX_WBITS)
 rd = raw_def.compress(b"raw-deflate-ok") + raw_def.flush()
 assert pm.read_body_bounded(io.BytesIO(rd), "deflate", 100)[0] == b"raw-deflate-ok"

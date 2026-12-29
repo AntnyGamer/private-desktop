@@ -96,7 +96,38 @@ function Register-Connection([bool]$startup) {
 }
 function Remaining-Helpers {
     $hostPath = Join-Path $root '.runtime\PrivatePC-v2.exe'
-    @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    $procs = @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    if (-not $procs.Count) { return @() }
+    # Ignore non-tunnel helper invocations (e.g., "public" ChatGPT console, "peer", or "guard-stream").
+    $cmdById = @{}
+    try {
+        foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name = 'PrivatePC-v2.exe'" -ErrorAction Stop)) {
+            $cmdById[[int]$row.ProcessId] = [string]$row.CommandLine
+        }
+    } catch {}
+    @($procs | Where-Object {
+        if ($_.PSObject.Properties['HasExited'] -and $_.HasExited) { return $false }
+        $procId = $null
+        if ($_.PSObject.Properties['Id'] -and $null -ne $_.Id) { $procId = [int]$_.Id }
+        if ($null -ne $procId -and $cmdById.ContainsKey($procId)) {
+            $cmd = $cmdById[$procId].Trim()
+            $exePrefix = if ($cmd.StartsWith('"' + $hostPath + '"', [StringComparison]::OrdinalIgnoreCase)) {
+                $cmd.Substring($hostPath.Length + 2)
+            } elseif ($cmd.StartsWith($hostPath, [StringComparison]::OrdinalIgnoreCase)) {
+                $cmd.Substring($hostPath.Length)
+            } else {
+                $null
+            }
+            if ($null -ne $exePrefix) {
+                $exePrefix -match '(?i)^\s+host(?:\s|$)'
+            } else {
+                $cmd -match '(?i)^(?:"[^"]*"|\S+)\s+host(?:\s|$)'
+            }
+        } else {
+            # Preserve test mocks and uninspectable processes as conservative matches.
+            $true
+        }
+    })
 }
 function Wait-Helpers {
     $until = [DateTime]::UtcNow.AddSeconds(5)

@@ -30,7 +30,12 @@ try {
         if (-not $sysNode) { throw 'Node.js runtime unavailable for manager tests.' }
         $nodeSrc = $sysNode.Source
     }
-    Copy-Item $nodeSrc "$dir\.runtime\node-v$nodeVer\node.exe"
+    $nodeDst = "$dir\.runtime\node-v$nodeVer\node.exe"
+    try {
+        $null = New-Item -ItemType HardLink -Path $nodeDst -Target $nodeSrc -ErrorAction Stop
+    } catch {
+        Copy-Item $nodeSrc $nodeDst
+    }
     $fixture = @'
 function Read-Task([string]$name) {
     if ($root -cne $env:PRIVATE_MANAGER_FIXTURE) { throw 'Not the test installation.' }
@@ -84,6 +89,44 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
             Write-Host 'Passed connected settings save, persistence and stale-save checks.'
         }
     } finally { $lease.ReleaseMutex(); $lease.Dispose(); $env:PRIVATE_MANAGER_FIXTURE=$oldFixture }
+    & {
+        $ErrorActionPreference = 'Stop'
+        $root = 'C:\Program Files\Private Desktop'
+        $hostPath = Join-Path $root '.runtime\PrivatePC-v2.exe'
+        $src = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
+        $fn = [regex]::Match($src, '(?s)function Remaining-Helpers \{.*?\r?\n\}').Value
+        if (-not $fn) { throw 'Remaining-Helpers function not found.' }
+        Invoke-Expression $fn
+        function Get-Process {
+            param($Name, $ErrorAction)
+            [pscustomobject]@{ Id = 1; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 2; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 3; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 4; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 5; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 6; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 7; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Id = 8; Path = $hostPath; HasExited = $true }
+            [pscustomobject]@{ Id = 9; Path = $hostPath; HasExited = $false }
+            [pscustomobject]@{ Path = $hostPath }
+        }
+        function Get-CimInstance {
+            param($ClassName, $Filter, $ErrorAction)
+            [pscustomobject]@{ ProcessId = 1; CommandLine = "`"$hostPath`" host" }
+            [pscustomobject]@{ ProcessId = 2; CommandLine = "$hostPath host --flag" }
+            [pscustomobject]@{ ProcessId = 3; CommandLine = "`"$hostPath`" public" }
+            [pscustomobject]@{ ProcessId = 4; CommandLine = "`"$hostPath`" public host" }
+            [pscustomobject]@{ ProcessId = 5; CommandLine = "`"$hostPath`" peer" }
+            [pscustomobject]@{ ProcessId = 6; CommandLine = "`"$hostPath`" guard-stream" }
+            [pscustomobject]@{ ProcessId = 7; CommandLine = "`"$hostPath`" hoster" }
+            [pscustomobject]@{ ProcessId = 8; CommandLine = "`"$hostPath`" host" }
+            [pscustomobject]@{ ProcessId = 9; CommandLine = "$hostPath.bak host" }
+        }
+        $got = @(Remaining-Helpers)
+        $ids = @($got | ForEach-Object { if ($_.PSObject.Properties['Id']) { [string]$_.Id } else { 'noid' } }) -join ','
+        if ($ids -ne '1,2,noid') { throw "Unexpected Remaining-Helpers match set: $ids" }
+        Write-Host 'Passed Remaining-Helpers command-line filtering checks.'
+    }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }

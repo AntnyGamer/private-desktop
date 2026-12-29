@@ -38,13 +38,14 @@ internal static class ManagerTests
     static void Until(Func<bool> done, string message)
     {
         var watch = Stopwatch.StartNew();
-        do { Application.DoEvents(); Thread.Sleep(20); } while (!done() && watch.ElapsedMilliseconds < 15000);
+        do { Application.DoEvents(); Thread.Sleep(10); } while (!done() && watch.ElapsedMilliseconds < 15000);
         Check(done(),message);
     }
     static void Open(bool unavailable = false)
     {
         app = new PrivateDesktopManager { ShowInTaskbar=false, Opacity=0, StartPosition=FormStartPosition.Manual,
                                          Location=new System.Drawing.Point(-5000,-5000) };
+        SetField("autoUpdateChecked", true);
         app.Show();
         Until(() => !Field<bool>("busy") && (unavailable ? Field<Label>("state").Text == "Status unavailable"
             : Field<string>("original") != null),"Startup failed.");
@@ -86,20 +87,31 @@ internal static class ManagerTests
         Check(tabs.TabCount == 6 &&
             tabs.TabPages[0] == overviewTab && overviewTab.Text == "Overview" &&
             tabs.TabPages[1] == chatGptTab && chatGptTab.Text == "ChatGPT" &&
-            tabs.TabPages[2] == devicesTab && devicesTab.Text == "Devices" &&
-            tabs.TabPages[3] == settingsTab && settingsTab.Text == "Settings" &&
-            tabs.TabPages[4] == advancedTab && advancedTab.Text == "Advanced" &&
-            tabs.TabPages[5] == tunnelTab && tunnelTab.Text == "Private Tunnel",
+            tabs.TabPages[2] == tunnelTab && tunnelTab.Text == "Private Tunnel" &&
+            tabs.TabPages[3] == devicesTab && devicesTab.Text == "Devices" &&
+            tabs.TabPages[4] == settingsTab && settingsTab.Text == "Settings" &&
+            tabs.TabPages[5] == advancedTab && advancedTab.Text == "Advanced",
             "Unexpected tab count or ordering.");
         Check(tabs.SelectedTab == overviewTab, "Expected Overview as the landing tab.");
         Check(Field<Label>("overviewChatGptState").Text == "Not configured in this build",
             "Overview did not report unconfigured ChatGPT state cleanly.");
+        Check(Field<Button>("overviewChatGptBtn").Text == "Go to ChatGPT tab" &&
+            Field<Button>("overviewTunnelBtn").Text == "Go to Private Tunnel tab" &&
+            Field<Button>("publicUnconfiguredTunnelBtn").Text == "Go to Private Tunnel tab",
+            "Internal navigation buttons should describe tab switching accurately.");
         tabs.SelectedTab = chatGptTab; Application.DoEvents();
         Check(!Field<Button>("publicLinkBtn").Enabled && !Field<Button>("publicSharedBtn").Enabled &&
             !Field<Button>("publicRevokeBtn").Enabled && !Field<ComboBox>("publicModeBox").Enabled &&
-            !Field<ComboBox>("publicLogBox").Enabled &&
+            !Field<CheckBox>("publicDetailedActivity").Enabled &&
             Field<Button>("publicUnconfiguredTunnelBtn").Visible,
             "Unconfigured ChatGPT tab did not report unavailable state cleanly.");
+        var publicModeControl = Field<ComboBox>("publicModeBox");
+        var tunnelModeControl = Field<ComboBox>("mode");
+        Check(publicModeControl.Items.Count == 3 && tunnelModeControl.Items.Count == 3 &&
+            Equals(publicModeControl.Items[0], tunnelModeControl.Items[0]) &&
+            Equals(publicModeControl.Items[1], tunnelModeControl.Items[1]) &&
+            Equals(publicModeControl.Items[2], tunnelModeControl.Items[2]),
+            "ChatGPT and Private Tunnel approval mode dropdowns do not match exactly.");
         tabs.SelectedTab = overviewTab; Application.DoEvents();
         Check(tabs.ItemSize.Width * tabs.TabCount <= tabs.ClientSize.Width + 2,
             "Tab strip overflowed default width: " + (tabs.ItemSize.Width * tabs.TabCount) + " > " + tabs.ClientSize.Width);
@@ -110,21 +122,22 @@ internal static class ManagerTests
         app.Size = prevSize; Application.DoEvents();
 
         SetField("publicHostConfigured", true);
-        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"standard\",\"logSeq\":0}");
-        var publicLogBox = Field<ComboBox>("publicLogBox");
-        Check(publicLogBox.Items.Count == 3 && publicLogBox.SelectedIndex == 1,
-            "ChatGPT console logging dropdown did not default to Standard.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":0}");
+        var publicActivityBox = Field<CheckBox>("publicDetailedActivity");
+        var tunnelActivityBox = Field<CheckBox>("detailedActivity");
+        Check(publicActivityBox.Text == tunnelActivityBox.Text && publicActivityBox.Checked,
+            "ChatGPT Detailed activity messages checkbox did not match Private Tunnel or default to checked.");
         SetField("publicLogSeq", 2);
-        CallMethod("ApplyPublicLogSelection", 2);
-        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"off\",\"logSeq\":1}");
-        Check(publicLogBox.SelectedIndex == 2,
-            "Stale status reverted in-flight ChatGPT console logging selection.");
-        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":2}");
-        Check(publicLogBox.SelectedIndex == 2 && Field<int>("lastPublicLog") == 2 && Field<int>("pendingPublicLog") == -1,
-            "Authoritative logLevel response did not sync ChatGPT console logging dropdown.");
-        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"standard\",\"logSeq\":2}");
-        Check(publicLogBox.SelectedIndex == 1 && Field<ComboBox>("publicModeBox").SelectedIndex == 0,
-            "ChatGPT console logging did not remain independent of approval mode.");
+        CallMethod("ApplyPublicLogSelection", 0);
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":1}");
+        Check(!publicActivityBox.Checked,
+            "Stale status reverted in-flight ChatGPT Console activity toggle.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"standard\",\"logSeq\":2}");
+        Check(!publicActivityBox.Checked && Field<int>("lastPublicLog") == 0 && Field<int>("pendingPublicLog") == -1,
+            "Authoritative logLevel response did not sync ChatGPT Console activity checkbox.");
+        CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"off\",\"logSeq\":2}");
+        Check(!publicActivityBox.Checked && tunnelActivityBox.Checked && !Field<bool>("publicHasPending") && Field<ComboBox>("publicModeBox").SelectedIndex == 0,
+            "Legacy off logLevel, missing pending field, or checkbox independence check failed.");
         Check(Field<ComboBox>("accounts").Items.Count == 2 &&
             Field<Label>("overviewChatGptState").Text.Contains("1 of 2 online") &&
             Field<Label>("overviewChatGptDetail").Text.Contains("all linked accounts") &&
@@ -144,7 +157,7 @@ internal static class ManagerTests
         CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":1,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
         Check(Field<Label>("publicStatusState").Text == "Pending revocation" &&
             Field<Label>("publicEmptyLabel").Text.Contains("pending revocation") &&
-            Field<Label>("notice").Text != "Open the ChatGPT tab to link your ChatGPT account and get started.",
+            Field<Label>("notice").Text != "Go to the ChatGPT tab to link your ChatGPT account and get started.",
             "Pending revocation with no active accounts showed misleading copy.");
         tabs.SelectedTab = settingsTab; Application.DoEvents();
         var restrictionsList = Field<System.Collections.Generic.List<Control>>("restrictionControls");
@@ -154,16 +167,28 @@ internal static class ManagerTests
         SetField("unrestrictedWarned", true);
         CallMethod("ApplyPublicModeSelection", 2);
         CallMethod("UpdateModeVisibility");
-        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("ChatGPT is set to Unrestricted"),
+        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("ChatGPT is in Unrestricted mode"),
             "ChatGPT Unrestricted hid Settings restrictions still used by Private Tunnel.");
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
+        Check(Field<Panel>("publicUnrestrictedBanner").Visible, "ChatGPT Unrestricted banner was hidden on ChatGPT tab.");
+        tabs.SelectedTab = tunnelTab; Application.DoEvents();
+        Check(!Field<Panel>("tunnelUnrestrictedBanner").Visible, "Private Tunnel Unrestricted banner showed while in Review mode.");
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
         SetField("updating", true); tunnelMode.SelectedIndex = 2; SetField("updating", false);
         CallMethod("UpdateModeVisibility");
+        tabs.SelectedTab = settingsTab; Application.DoEvents();
         Check(restrictionsList.TrueForAll(c => !c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("Both ChatGPT and Private Tunnel"),
-            "Both Unrestricted did not hide Settings restrictions.");
+            "Both Unrestricted toggled while Settings was hidden did not hide Settings restrictions.");
+        tabs.SelectedTab = tunnelTab; Application.DoEvents();
+        Check(Field<Panel>("tunnelUnrestrictedBanner").Visible, "Private Tunnel Unrestricted banner was hidden on Private Tunnel tab.");
+        tabs.SelectedTab = settingsTab; Application.DoEvents();
         CallMethod("ApplyPublicModeSelection", 0);
         CallMethod("UpdateModeVisibility");
-        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("Private Tunnel is set to Unrestricted"),
+        Check(restrictionsList.TrueForAll(c => c.Visible) && bannerNote.Visible && bannerNote.Text.Contains("Private Tunnel is in Unrestricted mode"),
             "Private Tunnel Unrestricted hid Settings restrictions still used by ChatGPT.");
+        tabs.SelectedTab = chatGptTab; Application.DoEvents();
+        Check(!Field<Panel>("publicUnrestrictedBanner").Visible, "ChatGPT Unrestricted banner stayed visible after switching back to Review.");
+        tabs.SelectedTab = settingsTab; Application.DoEvents();
         SetField("updating", true); tunnelMode.SelectedIndex = savedTunnelIdx; SetField("updating", false);
         SetField("unrestrictedWarned", false);
         SetField("publicHostConfigured", false);
@@ -185,7 +210,7 @@ internal static class ManagerTests
         int saveBtnFlips = 0, refreshBtnFlips = 0, logBoxFlips = 0;
         var saveDevicesButton = Field<Button>("saveDevicesBtn");
         var refreshButton = Field<Button>("refresh");
-        var publicLogControl = Field<ComboBox>("publicLogBox");
+        var publicLogControl = Field<CheckBox>("publicDetailedActivity");
         EventHandler countSave = delegate { saveBtnFlips++; };
         EventHandler countRefresh = delegate { refreshBtnFlips++; };
         EventHandler countLogBox = delegate { logBoxFlips++; };
@@ -223,6 +248,8 @@ internal static class ManagerTests
         overviewTab = Field<TabPage>("overviewTab");
         Check(Field<CheckBox>("connectOnOpen").Checked && !File.Exists(Started),"No saved profile should mean no launch.");
         tabs.SelectedTab = tunnelTab; Application.DoEvents();
+        Field<TextBox>("tunnel").Text = "  " + Field<string>("savedTunnel") + " ";
+        Check(!(bool)CallMethod("ProfileEdited"), "Surrounding whitespace in Tunnel ID falsely marked profile dirty.");
         Field<TextBox>("tunnel").Text = "tunnel_0123456789abcdef0123456789abcdef";
         Check(tunnelTab.Text == "Private Tunnel \u2022", "Private Tunnel dirty dot did not appear.");
         Field<TextBox>("key").Text = "disposable-local-test-value";
@@ -266,8 +293,10 @@ internal static class ManagerTests
         using (var sha = SHA256.Create())
             name = @"Local\PrivatePC-" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Root.ToLowerInvariant()))).Replace("-","");
         using (var lease = new Mutex(true,name)) {
-            var clock = Stopwatch.StartNew();
-            Until(() => clock.ElapsedMilliseconds >= 2500 && !Field<bool>("refreshing"),"Refresh stalled.");
+            for (int poll = 0; poll < 2; poll++) {
+                var stalePoll = (Task)CallMethod("RefreshStatus", false, false);
+                Until(() => stalePoll.IsCompleted && !Field<bool>("refreshing"),"Refresh stalled.");
+            }
             Check(!app.IsDisposed && requests == 0,"Stale log or older endpoint reported ready.");
             File.WriteAllText(newest,address);
             Until(() => requests > 0 && !Field<bool>("refreshing"),"No live health request.");
