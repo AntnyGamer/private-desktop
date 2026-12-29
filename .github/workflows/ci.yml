@@ -23,7 +23,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run check
       - name: Python syntax check
-        run: python -I -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in sorted(pathlib.Path('src').glob('*.py'))]"
+        run: python -I -c "import ast, pathlib; paths = sorted(pathlib.Path('src').glob('*.py')) + [pathlib.Path('plugin/build.py')]; [ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p)) for p in paths]"
       - name: PowerShell syntax check
         shell: pwsh
         run: |
@@ -52,6 +52,12 @@ jobs:
           ./.runtime/formats-env/Scripts/python.exe -m pip install --disable-pip-version-check -r src/formats-requirements.txt
           ./scripts/Install-Private-Desktop-Search.ps1
           ./scripts/Install-TunnelClient.ps1
+      - name: Install relay test dependencies
+        run: |
+          npm ci --prefix relay
+          npm install --prefix relay --no-save --package-lock=false esbuild@0.28.2 miniflare@5.20261217.1
+      - name: Run relay test suite
+        run: npm run test:relay
       - name: Run complete test suite
         run: npm test
       - name: Run Windows Manager tests

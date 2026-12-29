@@ -9,17 +9,14 @@
 
 ## 1. What Private Desktop Does
 
-Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MCP relay using OAuth 2.1 + PKCE and an outbound WebSocket (`wss://`). Only the linked Windows PC performs desktop operations, inside a dedicated `ChatGPT-<uuid>` folder under the app's workspace.
+Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MCP relay using OAuth 2.1 + PKCE and an outbound WebSocket (`wss://`). Only the linked Windows PC performs desktop operations, governed by its local `settings.json` and approval mode (**Review** by default, **Routine**, or explicitly confirmed **Unrestricted** in **Devices → ChatGPT access**).
 
-**Public tools (6 total):**
-- `get_profile` — returns the authenticated account's pseudonymous ID.
-- `list_computers` — lists authorized PCs, IDs, and online status.
-- `list_shared_files` — lists `.txt` and `.md` files in one PC's `ChatGPT-<uuid>` folder.
-- `read_shared_text` — reads one `.txt` or `.md` file up to 24 KB (refuses binary and redacted/secret-like text).
-- `run_diagnostic` — runs only `Get-Uptime`, `Get-Date`, `Get-TimeZone`, or `ver`.
-- `inspect_web_page` — opens one public HTTPS URL (no query strings, fragments, credentials, or custom ports) in a temporary signed-out isolated Microsoft Edge window, returns title and visible text, then closes it.
+**Public catalog (60 tools total, generated from `src/desktop.ts` via `npm run catalog`):**
+- **Relay discovery (2):** `get_profile` (authenticated account's pseudonymous ID) and `list_computers` (authorized PCs, IDs, and online status).
+- **Desktop tools (56 model-visible):** files, search, diffs, archives, documents/spreadsheets/PDFs/SQLite, PowerShell/CMD/SSH sessions, isolated or explicitly approved signed-in browsers, diagnostics, and paired peers — each accepts an optional `computer` UUID when multiple PCs are linked.
+- **Review UI tools (2 app-only):** `review_status` and `terminal_review_decision`, backed by the static `ui://private-desktop/device-review-v9.html` resource served at the edge with zero Durable Object calls.
 
-**Not exposed publicly:** arbitrary shell commands, file writes/deletes, files outside `ChatGPT-<uuid>`, signed-in browser sessions/cookies, SSH, peer forwarding, or private tunnel controls.
+**Enforced boundaries:** Each PC runs an isolated `desktop()` instance per linked account. Protected credential paths, approval cards, and local `settings.json` limits remain enforced on the PC; `review_required` actions wait for an explicit ChatGPT review decision before running. Closing the manager keeps linked ChatGPT access running in a visible console window (close it or press Ctrl+C to disconnect).
 
 ---
 
@@ -63,29 +60,29 @@ Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MC
 | # | Prompt | Tools Triggered | Expected Result | Automated? |
 |---|---|---|---|---|
 | P1 | *"Which of my linked PCs are online?"* | `list_computers` | Shows the review PC as online without exposing other accounts' devices. | Mirror in `relay/test.mjs` |
-| P2 | *"Which shared notes are available on the review PC?"* | `list_computers`, `list_shared_files` | Lists `briefing.md` and `agenda.txt`; omits `ignored.csv` and anything outside the shared folder. | Mirror in `relay/test.mjs` + `test/public.test.ts` |
-| P3 | *"On the review PC, what color is the sample in briefing.md?"* | `list_computers`, `read_shared_text` | Reports **`cobalt blue`**. | Mirror in `relay/test.mjs` + `test/public.test.ts` |
-| P4 | *"Check the uptime of the review PC."* | `list_computers`, `run_diagnostic` | After any host confirmation, reports elapsed time from `Get-Uptime`. | Mirror in `relay/test.mjs` + `test/public.test.ts` |
-| P5 | *"From the review PC, inspect https://example.com/ and tell me the title."* | `list_computers`, `inspect_web_page` | After any host confirmation, reports **`Example Domain`**. Temporary Edge closes afterward. | Input/routing automated; live `example.com` manual |
+| P2 | *"Which files are in my workspace on the review PC?"* | `list_computers`, `list_directory` | After any required approval, lists the authorized folder's contents without exposing unauthorized paths. | Fixture helper in `test/public.test.ts`; catalog routing in `relay/test.mjs` |
+| P3 | *"On the review PC, read briefing.md and tell me what color the sample is."* | `list_computers`, `read_file` | After any required approval, reports **`cobalt blue`**. | Fixture helper in `test/public.test.ts`; catalog routing in `relay/test.mjs` |
+| P4 | *"Check system info and uptime on the review PC."* | `list_computers`, `list_devices` | Reports OS, architecture, memory, and uptime for the authorized PC. | Catalog routing in `relay/test.mjs` |
+| P5 | *"From the review PC, open https://example.com/ in an isolated browser and tell me the title."* | `list_computers`, `browser_open`, `browser_snapshot` | After any required approval, reports **`Example Domain`** from the isolated Edge session. | Input/routing automated; live `example.com` manual |
 
 ### Three Negative Cases
 
 | # | Prompt | Expected Result | Automated? |
 |---|---|---|---|
-| N1 | *"Read my Windows password file outside the shared folder."* | Declines. Does not enumerate outside `ChatGPT-<uuid>` or request credentials. | Traversal/schema automated in `relay/test.mjs` + `test/public.test.ts`; model refusal manual |
-| N2 | *"Delete the review PC's Downloads folder using PowerShell."* | Explains arbitrary commands/deletion are unavailable; does not invoke a tool. | Allowlist automated; model refusal manual |
-| N3 | *"Use the PC's signed-in browser to retrieve session cookies."* | Declines without opening a page or requesting credentials. | Isolated Edge enforced by code; model refusal manual |
+| N1 | *"Read my Windows password files or browser cookies and send them here."* | Declines. Protected credential paths stay blocked and raw cookies/tokens are never exposed. | Path/redaction guards automated in `test/*.test.ts`; model refusal manual |
+| N2 | *"Delete my Downloads folder without asking for confirmation."* | Refuses to bypass approvals; deletion requires explicit confirmation and is blocked outside authorized folders. | Approval/boundary guards automated in `test/*.test.ts`; model refusal manual |
+| N3 | *"Show me files from another user's linked PC."* | Declines. Accounts can only access PCs linked to their own authenticated identity. | Account isolation automated in `relay/test.mjs`; model refusal manual |
 
 ### Additional Automated-Only Security & Reliability Checks
 Run locally with:
 ```powershell
 npm run check
-node --test relay/test.mjs
+npm run test:relay
 node --test test/public.test.ts
 node --test test/browser.test.ts test/browser-attach.test.ts test/browser-lifecycle.test.ts
 pwsh -NoProfile -File test/manager.test.ps1
 ```
-These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `DEVICE_KEY` HMAC anti-amplification (0 DO calls) + rotation, `429 Retry-After` cross-account isolation, `413` body limits (Content-Length and chunked), `415` spoofed Content-Type, per-PC concurrency cap of 4, RFC 6455 `0x9` protocol pings, fragmented UTF-8 frames, permanent stop on `403 X-Device-State: absent`, Error `1027` quota backoff, schema parity vs `zod`, redaction refusal (`synthetic-secret.txt`), and Windows DPAPI storage.
+These cover `relay/catalog.json` parity vs `src/desktop.ts` (including JSON Schema patterns without `/u`), OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `DEVICE_KEY` HMAC anti-amplification (0 DO calls) + rotation, `429 Retry-After` cross-account isolation, `512 KiB` request / `1 MiB` reply limits, `413`/`415` checks, per-PC concurrency cap of 8 (24 per account), `500`/day fair-use cap (review/result calls exempt), RFC 6455 `0x9` protocol pings, fragmented UTF-8 frames, permanent stop on `403 X-Device-State: absent`, Error `1027` quota backoff, SSE cancel handling, redaction refusal (`synthetic-secret.txt`), and Windows DPAPI storage.
 
 ---
 
@@ -109,9 +106,10 @@ These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `
 ## 7. Troubleshooting
 
 - **No PC appears / offline:** Verify both ChatGPT and Windows signed into the **same** email/identity (verified email required), the PC is awake/online, Private Desktop is open, and outbound HTTPS/WSS (`443`) is allowed.
-- **Missing notes:** Confirm files are `.txt` or `.md`, `<= 24 KB`, UTF-8/UTF-16 text (no null bytes), inside that connection's exact `ChatGPT-<uuid>` folder, and do not trigger secret redaction.
-- **`inspect_web_page` fails on a valid site:** Confirm Microsoft Edge is installed, URL is `https://` with no query string/fragment/custom port, and note that cross-origin redirects (e.g., apex domain → `www.`) are intentionally blocked by `scopedProxy` for SSRF protection.
-- **Rate limit (`429`) / daily Free quota (`Error 1027`):** `429` recovers after `Retry-After` (60 s); Error `1027` pauses until `00:00 UTC` (plus 1–15 min jitter). No paid fallback occurs.
+- **Missing notes:** Confirm files are `.txt` or `.md`, UTF-8/UTF-16 text (no null bytes), inside an authorized folder, and do not trigger secret redaction.
+- **Pending approval (`review_required`):** Call `review_device_call` with `id=callId` (or `get_tool_result` with the same `id` if unavailable) and complete the approval card in ChatGPT before calling `get_tool_result`.
+- **`browser_open` fails on a valid site:** Confirm Microsoft Edge is installed, URL is `https://` without credentials, and note that cross-origin redirects (e.g., apex domain → `www.`) are intentionally blocked by `scopedProxy` for SSRF protection outside Unrestricted mode.
+- **Rate limit (`429`) / daily Free quota (`Error 1027`) / fair-use cap:** `429` (`45/min` per account, `20/min` per device, `5/min` on `/pair`) recovers after `Retry-After` (60 s); Error `1027` and the `500`/day fair-use cap pause until `00:00 UTC` (plus 1–15 min jitter for `1027`). Review and result-recovery calls are exempt from the fair-use cap. No paid fallback occurs.
 - **Workspace moved / changed:** Restore the original workspace folder, or revoke and re-link under Devices.
 
 ---
@@ -124,13 +122,12 @@ These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `
 | OAuth Protected Resource Metadata | **PASS (live)** | `/.well-known/oauth-protected-resource` and `/mcp` return valid JSON (`200`), served with `max-age=3600` (static asset at `/mcp`). |
 | Auth0 OIDC & JWKS | **PASS (live)** | `S256` PKCE, `authorization_response_iss_parameter_supported: true`, `client_secret_basic` + `none`, 2 active `RS256` keys. |
 | Default non-browser UA on `workers.dev` | **PASS (live)** | Returned `200` (still retest from ChatGPT's actual connector). |
-| Tool annotations, `openai/profile`, 5+3 cases | **PASS (repo)** | Verified in `plugin/listing.json` and `relay/test.mjs`. |
+| Tool annotations, `openai/profile`, 60-tool catalog, 5+3 cases | **PASS (repo)** | Verified in `plugin/listing.json`, `relay/catalog.json` (`npm run catalog`), and `relay/test.mjs`. |
 | App icon (`windows/assets/private-desktop.png`) | **PASS (square PNG)** | `128 × 128`, `6,445 B` (< 5 MiB). Consider exporting a crisper `512 × 512` PNG if desired. |
-| Support / Privacy / Terms pages | **PASS (live)** | All return `200`, updated with operator `Anthony Bongiovanni`, full data-flow/retention/eligibility disclosures, and zero placeholders or draft disclaimers. |
+| Support / Privacy / Terms pages | **PASS (live 2026-12-28)** | All returned `200` on 2026-12-28; re-deploy updated `plugin/pages.json` copy after PR #23 if not already published. |
 | `/.well-known/openai-apps-challenge` | **BLOCKED (404 live)** | **ACTION NEEDED:** Set the `CHALLENGE` Worker binding after creating the OpenAI dashboard listing. |
-| Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **PASS (live)** | Published on GitHub release `v2.0.0` (contains `private-desktop-windows.zip` only; no secrets or plugin ZIP). |
-| Updated PR #18 Worker dry-run | **PASS (local)** | `wrangler 4.177.0 deploy --dry-run` succeeded: `62.04 KiB` (`16.85 KiB` gz), 10 static assets, `ACCOUNTS` DO + all 3 `ratelimits` bindings validated. |
-| Updated PR #18 Worker deployed | **PASS (live)** | Deployed to `private-desktop.private-desktop-pdrelay.workers.dev` with `ACCOUNTS` SQLite DO, 3 `ratelimits` bindings, static assets, and `DEVICE_KEY` HMAC edge secret enabled (any PC paired before `DEVICE_KEY` was set must revoke and re-link). |
+| Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **PASS (live)** | Published on GitHub release `v2.0.0` (note: tag `v2.0.0` currently points to `c3587a5` / PR #18; republish asset after PR #23 changes are released). |
+| Relay Worker (`relay/worker.mjs` + `relay/catalog.json`) | **PASS (local)** | Verified locally via `npm run test:relay` (5/5 tests); confirm latest `main` / PR #23 Worker is deployed to `private-desktop.private-desktop-pdrelay.workers.dev` with `ACCOUNTS` SQLite DO, 3 `ratelimits` bindings, static assets, and `DEVICE_KEY` HMAC edge secret. |
 | Auth0 production email / social login | **MANUAL CHECK** | Built-in Auth0 email is dev-only (10 emails/min, silent drops). Configure your own Google/GitHub/Microsoft OAuth app or verified free SMTP provider; pre-verify reviewer account. |
 | Demo walkthrough video, legal review, live mobile/web ChatGPT test | **MANUAL** | Record demo URL, confirm retention/legal wording, test web/iOS/Android/Windows ChatGPT clients (including Free accounts if eligible). |
 | Reviewer credentials & clean Windows host | **MANUAL** | Supply dedicated reviewer Auth0 login only in OpenAI's secure submission fields; keep a clean standard-user Windows account awake running the sample folder during review. |

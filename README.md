@@ -6,6 +6,17 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 For the separate pre-release ChatGPT directory build, see [public distribution and verification](docs/public.md). The normal private installation requires no new service.
 
+## Version 2.0.0
+
+- **Public remote MCP relay (pre-release):** Added an optional OAuth 2.1 + PKCE remote MCP relay (`relay/`, `plugin/`) and Windows account linking under **Devices → ChatGPT access** (`src/public-host.ts`, `src/public-link.ts`, `src/public-login.ts`, `src/public-tools.ts`). See [public distribution and verification](docs/public.md) and the [reviewer guide](docs/reviewer-guide.md). The normal private OpenAI tunnel workflow requires no new service.
+- **Full 60-tool public catalog:** Generated `relay/catalog.json` directly from `src/desktop.ts` via `npm run catalog` (`scripts/Export-Public-Catalog.ts`): 2 relay discovery tools (`get_profile`, `list_computers`), 56 model-visible desktop tools, and 2 app-only review tools (`review_status`, `terminal_review_decision`), plus the static review UI resource (`ui://private-desktop/device-review-v9.html`) served at the edge with zero Durable Object calls.
+- **Public host UX & hardening:** Added a **Review** / **Routine** / **Unrestricted** mode selector for linked ChatGPT access (Unrestricted requires explicit confirmation and applies to all linked accounts on that host), kept linked access running in a visible console window after closing the manager (close the console or press Ctrl+C to disconnect), styled the OAuth callback page, added RFC 6455 protocol ping keepalives, `DEVICE_KEY` HMAC edge gating, per-PoP rate limits (`45/min` account, `20/min` device, `5/min` `/pair`), `512 KiB` / `1 MiB` payload caps, `8` concurrent calls per PC (`24` per account), and a `500`/day fair-use cap (review and result-recovery calls exempt).
+- **Windows startup control:** Converted the **Enable startup** button into a **Run on Windows startup** checkbox and added reviewer fixture tooling (`scripts/Prepare-Reviewer-Environment.ps1`).
+
+## Version 1.4.2
+
+- Improved tunnel `/readyz` diagnostics (allowlisted failure reasons and two-miss transient tolerance), added single-use pre-warmed PowerShell standby launch, reused active matching `browser_attach` tabs, and sped up literal/unrestricted search and directory listings. See [CHANGELOG.md](docs/CHANGELOG.md) for `1.4.1` and `1.4.1.1` details.
+
 ## Version 1.4.0
 
 Refresh **Plugins → Private Desktop → Tools** after updating to pick up `file_job` and the revised tool options. The catalog now has 56 model-visible tools and two private review tools. Existing settings are preserved.
@@ -76,7 +87,7 @@ Refresh **Plugins → Private Desktop → Tools** in ChatGPT and update any save
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for previous releases.
 
-Setup and launch entry points are in the repository root; operational scripts are in `scripts/`, documentation in `docs/`, server code in `src/`, and the Windows app in `windows/`.
+Setup and launch entry points are in the repository root; operational scripts are in `scripts/`, documentation in `docs/`, server code in `src/`, tests in `test/`, and the Windows app in `windows/`. The separate public ChatGPT relay and plugin builder live in `relay/` and `plugin/` (excluded from Windows release packages).
 
 ## Usage notes
 
