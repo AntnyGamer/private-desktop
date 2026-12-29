@@ -151,7 +151,7 @@ Open **Private Desktop** from your desktop or Start menu and choose **Connect**.
 
 If Windows cannot load the connection status at startup, choose **Try again**. This reloads the manager without starting a connection. If a status check fails while connecting, the manager continues checking the existing attempt for up to a minute. It never repeats a tool call during recovery.
 
-The **Connection** tab groups connection and startup controls on one row when space permits. **Auto-connect** saves immediately and connects on app launch; hold **Shift** to skip it once. Disconnecting does not trigger another automatic connection. **Enable startup** / **Disable startup** controls future Windows sign-ins without stopping the current session. Disconnect before changing connection access settings.
+The **Connection** tab groups connection and startup controls on one row when space permits. **Auto-connect** saves immediately and connects on app launch; hold **Shift** to skip it once. Disconnecting does not trigger another automatic connection. **Run on Windows startup** controls future Windows sign-ins without stopping the current session. Disconnect before changing connection access settings.
 
 To rotate a key, create a restricted replacement in [OpenAI Platform](https://platform.openai.com/api-keys), paste it into the app locally, and choose **Save & connect**. This stops active work, updates the DPAPI-encrypted profile and reconnects. Never paste the key into chat. The manager checks the active local tunnel's readiness endpoint. To verify end-to-end connectivity, use a tool such as `get_config` in ChatGPT. TRUST always requires a separate manual, time-limited grant.
 
