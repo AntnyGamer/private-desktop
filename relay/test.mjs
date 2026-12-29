@@ -8,7 +8,7 @@ import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { commandFrame, inputs } from "../src/public-tools.ts";
-import { maintainLink, authorization } from "../src/public-link.ts";
+import { maintainLink, authorization, parseRetryAfter } from "../src/public-link.ts";
 
 test("OAuth, concurrent PCs, isolation, revocation and reconnect", { timeout: 30000 }, async t => {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
@@ -324,11 +324,44 @@ test("Hardening: HMAC gate, strict checks, rate limits, per-PC cap and metadata 
   const p1 = await (await mcpCall(tokB)).json();
   const p2 = await (await mcpCall(tokB)).json();
   assert.deepEqual(p1.result.structuredContent, p2.result.structuredContent);
+  // Unknown tool returns -32602; parseRetryAfter supports both numeric seconds and HTTP-date.
   const unknownTool = await (await fetch(origin + "/mcp", {
     method: "POST", headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "nope", arguments: {} } })
   })).json();
   assert.equal(unknownTool.error?.code, -32602);
+  assert.equal(parseRetryAfter(" 12 "), 12000);
+  const httpDateMs = parseRetryAfter(new Date(Date.now() + 30000).toUTCString());
+  assert.ok(httpDateMs >= 25000 && httpDateMs <= 35000, "Expected HTTP-date Retry-After ~30 s");
+  assert.equal(parseRetryAfter("not-a-date"), 0);
+
+  // Case-insensitive Accept: TEXT/EVENT-STREAM opens SSE and cancels cleanly on early close.
+  const sseRes = await fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + tokB, "Content-Type": "application/json", Accept: "TEXT/EVENT-STREAM" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "run_diagnostic", arguments: { computer: busyPc.id, command: "Get-Date" } } })
+  });
+  assert.equal(sseRes.headers.get("content-type"), "text/event-stream");
+  await sseRes.body.cancel();
+
+  // Escaped 24 KB-equivalent JSON reply (>128 KB, <192 KB) succeeds without closing socket with 1009.
+  const bigPc = await (await fetch(origin + "/pair", {
+    method: "POST", headers: { Authorization: "Bearer " + await jwt("esc", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Esc-PC" }
+  })).json();
+  const bigWs = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(bigPc) } });
+  await new Promise((resolve, reject) => { bigWs.onopen = resolve; bigWs.onerror = reject; });
+  bigWs.onmessage = ev => {
+    const req = JSON.parse(String(ev.data));
+    bigWs.send(JSON.stringify({ id: req.id, data: { text: "\u0001".repeat(24000) } }));
+  };
+  const escRes = await (await fetch(origin + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + await jwt("esc"), "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "read_shared_text", arguments: { computer: bigPc.id, name: "esc.txt" } } })
+  })).json();
+  assert.equal(escRes.result?.isError, undefined);
+  assert.equal(JSON.parse(escRes.result.content[0].text).text.length, 24000);
+  bigWs.close();
 
   // maintainLink stops permanently on 403 X-Device-State: absent (no zombie reconnect loop).
   const states = [];

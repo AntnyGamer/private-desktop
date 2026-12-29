@@ -65,9 +65,11 @@ export async function forwardToBridge(
   }
 
   if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => {});
     throw new PeerRpcError("peer_auth_failed", "The peer bridge rejected authentication.", 401);
   }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
     throw new PeerRpcError("peer_request_failed", "Peer bridge returned HTTP " + response.status + ".", 502);
   }
 

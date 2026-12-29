@@ -266,9 +266,10 @@ function setCachedAccount(cacheScope, key, account, jwtExpSec) {
 }
 
 function callWithKeepalive(promise) {
+  let keepalive;
   const stream = new ReadableStream({
     async start(controller) {
-      const keepalive = setInterval(() => {
+      keepalive = setInterval(() => {
         try { controller.enqueue(encoder.encode(": keepalive\n\n")); } catch {}
       }, 15000);
       try {
@@ -278,6 +279,9 @@ function callWithKeepalive(promise) {
         clearInterval(keepalive);
         try { controller.close(); } catch {}
       }
+    },
+    cancel() {
+      clearInterval(keepalive);
     }
   });
   return new Response(stream, {
@@ -334,7 +338,7 @@ async function handleMcp(request, account, room) {
       return rpcResult(id, error("Connection interrupted. Check the computer before retrying."));
     }
   };
-  const wantsSse = request.headers.get("Accept")?.includes("text/event-stream");
+  const wantsSse = request.headers.get("Accept")?.toLowerCase().includes("text/event-stream");
   if (wantsSse && (tool === "inspect_web_page" || tool === "run_diagnostic")) {
     return callWithKeepalive(invoke());
   }
@@ -534,7 +538,7 @@ export class Account {
     return new Response(null, { status: 101, webSocket: client });
   }
   webSocketMessage(ws, message) {
-    if (typeof message !== "string" || message.length > 128000) {
+    if (typeof message !== "string" || message.length > 196608) {
       this.disconnect(ws);
       return ws.close(1009);
     }

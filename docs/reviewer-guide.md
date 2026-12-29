@@ -2,7 +2,7 @@
 
 **Pre-release.** Use this guide to test Private Desktop safely with zero access to personal computers, files, accounts, or credentials. All automated checks run with synthetic fixtures at **\$0/month**.
 
-**Live relay checked (2026-12-28):** `https://private-desktop.bongi77.workers.dev`  
+**Live relay checked (2026-12-28):** `https://private-desktop.private-desktop-pdrelay.workers.dev`  
 **Auth0 issuer:** `https://dev-ztntd3pwpb523w61.us.auth0.com/`
 
 ---
@@ -130,7 +130,7 @@ These cover OAuth `401` (`aud`, `iss`, `scope`, `azp`, `exp`), malformed JWTs, `
 | `/.well-known/openai-apps-challenge` | **BLOCKED (404 live)** | **ACTION NEEDED:** Set the `CHALLENGE` Worker binding after creating the OpenAI dashboard listing. |
 | Windows download URL (`releases/latest/download/private-desktop-windows.zip`) | **PASS (live)** | Published on GitHub release `v2.0.0` (contains `private-desktop-windows.zip` only; no secrets or plugin ZIP). |
 | Updated PR #18 Worker dry-run | **PASS (local)** | `wrangler 4.177.0 deploy --dry-run` succeeded: `62.04 KiB` (`16.85 KiB` gz), 10 static assets, `ACCOUNTS` DO + all 3 `ratelimits` bindings validated. |
-| Updated PR #18 Worker deployed | **PASS (live)** | Deployed to `private-desktop.bongi77.workers.dev` with `ACCOUNTS` SQLite DO, 3 `ratelimits` bindings, static assets, and `DEVICE_KEY` HMAC edge secret enabled (any PC paired before `DEVICE_KEY` was set must revoke and re-link). |
+| Updated PR #18 Worker deployed | **PASS (live)** | Deployed to `private-desktop.private-desktop-pdrelay.workers.dev` with `ACCOUNTS` SQLite DO, 3 `ratelimits` bindings, static assets, and `DEVICE_KEY` HMAC edge secret enabled (any PC paired before `DEVICE_KEY` was set must revoke and re-link). |
 | Auth0 production email / social login | **MANUAL CHECK** | Built-in Auth0 email is dev-only (10 emails/min, silent drops). Configure your own Google/GitHub/Microsoft OAuth app or verified free SMTP provider; pre-verify reviewer account. |
 | Demo walkthrough video, legal review, live mobile/web ChatGPT test | **MANUAL** | Record demo URL, confirm retention/legal wording, test web/iOS/Android/Windows ChatGPT clients (including Free accounts if eligible). |
 | Reviewer credentials & clean Windows host | **MANUAL** | Supply dedicated reviewer Auth0 login only in OpenAI's secure submission fields; keep a clean standard-user Windows account awake running the sample folder during review. |
