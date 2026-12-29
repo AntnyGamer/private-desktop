@@ -1965,49 +1965,51 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     {
         bool loaded = !string.IsNullOrEmpty(root);
         bool ready = !busy && loaded && !statusUnavailable;
-        foreach (var button in actionButtons) {
-            if (button != saveDevicesBtn) button.Enabled = ready;
-        }
+        // Resolve final states before applying them, avoiding transient enabled states.
+        var buttonStates = actionButtons.ToDictionary(button => button, button => ready);
         refresh.Text = loaded ? "Refresh" : "Try again";
         refresh.AccessibleName = refresh.Text;
-        refresh.Enabled = !busy && !refreshing;
+        buttonStates[refresh] = !busy;
         bool idle = ready && !connecting.IsRunning && !running;
-        connect.Enabled = idle && valid; disconnect.Enabled = ready && managed;
+        buttonStates[connect] = idle && valid; buttonStates[disconnect] = ready && managed;
         startup.Enabled = ready && (autoStart || valid);
-        viewLog.Enabled = !busy && loaded && !string.IsNullOrEmpty(latestLog);
-        exportReportBtn.Enabled = !busy && loaded;
-        checkUpdates.Enabled = ready && !updateCheckRunning;
+        buttonStates[viewLog] = !busy && loaded && !string.IsNullOrEmpty(latestLog);
+        buttonStates[exportReportBtn] = !busy && loaded;
+        buttonStates[checkUpdates] = ready && !updateCheckRunning;
         checkUpdates.Text = updateCheckRunning ? "Checking…" : updateAvailable && !string.IsNullOrEmpty(latestVersion) ? "Update to v" + latestVersion : "Check for updates";
         checkUpdates.AccessibleName = checkUpdates.Text;
         rollbackUpdate.Visible = rollbackAvailable;
-        rollbackUpdate.Enabled = ready && rollbackAvailable && !updateCheckRunning;
+        buttonStates[rollbackUpdate] = ready && rollbackAvailable && !updateCheckRunning;
         rollbackUpdate.Text = !string.IsNullOrEmpty(rollbackVersion) ? "Rollback to v" + rollbackVersion : "Rollback";
         rollbackUpdate.AccessibleName = rollbackUpdate.Text;
-        saveProfile.Enabled = idle; saveReconnect.Enabled = idle || (ready && managed && !connecting.IsRunning);
-        saveSettings.Enabled = saveAdvanced.Enabled = ready && settings != null;
+        buttonStates[saveProfile] = idle; buttonStates[saveReconnect] = idle || (ready && managed && !connecting.IsRunning);
+        buttonStates[saveSettings] = buttonStates[saveAdvanced] = ready && settings != null;
         tabs.Enabled = !busy;
         tabs.TabPages[1].Enabled = tabs.TabPages[2].Enabled = loaded;
         tabs.TabPages[3].Enabled = loaded;
         devices.Enabled = !busy && loaded && originalDevices != null;
         bool devicesLoaded = ready && originalDevices != null;
-        pairCode.Enabled = pairBtn.Enabled = toggleSshBtn.Enabled = ready;
-        sshHostCombo.Enabled = sshNameBox.Enabled = sshInstallBox.Enabled = addSshBtn.Enabled = saveSshOfflineBtn.Enabled = ready;
+        pairCode.Enabled = buttonStates[pairBtn] = buttonStates[toggleSshBtn] = ready;
+        sshHostCombo.Enabled = sshNameBox.Enabled = sshInstallBox.Enabled = buttonStates[addSshBtn] = buttonStates[saveSshOfflineBtn] = ready;
         bool hasPublicAccount = publicIds.Length > 0;
-        publicSharedBtn.Enabled = ready && hasPublicAccount && publicHost != null && !string.IsNullOrEmpty(publicWorkspace);
-        publicRevokeBtn.Enabled = ready && hasPublicAccount && publicHost != null;
-        checkDevicesBtn.Enabled = devicesLoaded && devices.Rows.Count > 0;
-        saveDevicesBtn.Enabled = devicesLoaded && devicesEdited;
-        removeDeviceBtn.Enabled = devicesLoaded && devices.CurrentRow != null && !devices.CurrentRow.IsNewRow;
-        reloadDevicesBtn.Enabled = ready;
-        shareToggleBtn.Enabled = ready;
+        buttonStates[publicSharedBtn] = ready && hasPublicAccount && publicHost != null && !string.IsNullOrEmpty(publicWorkspace);
+        buttonStates[publicRevokeBtn] = ready && hasPublicAccount && publicHost != null;
+        buttonStates[checkDevicesBtn] = devicesLoaded && devices.Rows.Count > 0;
+        buttonStates[saveDevicesBtn] = devicesLoaded && devicesEdited;
+        buttonStates[removeDeviceBtn] = devicesLoaded && devices.CurrentRow != null && !devices.CurrentRow.IsNewRow;
+        buttonStates[reloadDevicesBtn] = ready;
+        buttonStates[shareToggleBtn] = ready;
         shareToggleBtn.Text = sharingRunning ? "Stop sharing" : "Start sharing";
         shareToggleBtn.AccessibleName = shareToggleBtn.Text;
-        newCodeBtn.Enabled = ready && sharingRunning;
-        copyCodeBtn.Enabled = ready && sharingRunning && sharingCodeBox.Text.Length > 0;
-        revokeControllersBtn.Enabled = ready && sharingRunning && sharingPairedCount > 0;
+        buttonStates[newCodeBtn] = ready && sharingRunning;
+        buttonStates[copyCodeBtn] = ready && sharingRunning && sharingCodeBox.Text.Length > 0;
+        buttonStates[revokeControllersBtn] = ready && sharingRunning && sharingPairedCount > 0;
         tunnel.Enabled = key.Enabled = mode.Enabled = loaded;
         connectOnOpen.Enabled = ready;
         detailedActivity.Enabled = ready;
+        foreach (var entry in buttonStates) {
+            if (entry.Key.Enabled != entry.Value) entry.Key.Enabled = entry.Value;
+        }
         UseWaitCursor = busy;
     }
     private void ShowError(string message)
@@ -2193,7 +2195,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         // Passive polling must not swallow a click or overwrite a newer action.
         int current = revision;
         if (reload) { busy = true; current = ++revision; UpdateButtons(); }
-        else { refreshing = true; refresh.Enabled = false; }
+        else { refreshing = true; }
         try {
             var req = Request("status");
             req["includeSettings"] = reload;
