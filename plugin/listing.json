@@ -1,7 +1,7 @@
 {
   "name": "private-desktop",
   "version": "1.0.0",
-  "description": "Read shared text, run Windows diagnostics and inspect public pages from a linked PC.",
+  "description": "Access shared notes, Windows diagnostics, and isolated public web checks from ChatGPT on web, mobile, or desktop.",
   "author": {
     "name": "Pending verification"
   },
@@ -9,8 +9,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Private Desktop",
-    "shortDescription": "Check a linked Windows PC",
-    "longDescription": "Find a shared note, check uptime or see how a public website loads from your own Windows PC. Choose among linked computers without setting them up again. Requires an awake x64 Windows PC running Private Desktop and a linked account. Each connection has a separate folder for non-sensitive text and Markdown files. Diagnostics are limited to time, time zone, uptime and Windows version. Pages open in temporary signed-out Microsoft Edge sessions. Requests and results pass through a relay. Do not share secrets, regulated data or personal health information.",
+    "shortDescription": "Connect your Windows PC to ChatGPT",
+    "longDescription": "Connect your own x64 Windows PC to ChatGPT on web, iPhone, Android, or Windows — no phone app needed. List which linked PCs are online, read shared .txt and .md notes from an isolated per-account folder, check basic Windows diagnostics (uptime, time, time zone, or Windows version), and inspect public HTTPS pages in a temporary signed-out Microsoft Edge window. Keep Private Desktop running on your PC (closing the app keeps a console window open so you can stay connected). Requests and results pass through a relay. Never share secrets, regulated data, or personal health information.",
     "developerName": "Pending verification",
     "category": "Productivity",
     "websiteURL": "https://desktop.invalid/",

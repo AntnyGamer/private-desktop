@@ -272,6 +272,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     // repeating process startup and script parsing on every request.
     private readonly System.Threading.SemaphoreSlim controllerLock = new System.Threading.SemaphoreSlim(1, 1);
     private Process controllerProcess, publicHost;
+    private string publicNodePath = "";
+    private bool publicHasPending;
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "ChatGPT connections", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private CardPanel publicCard;
     private Button publicSharedBtn, publicRevokeBtn;
@@ -279,6 +281,42 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private string publicWorkspace;
     private Label publicInfo;
     private const string PublicSetupHint = "Connect your ChatGPT account under Devices \u2192 ChatGPT access to get started.";
+
+    private void StopPublicConsole()
+    {
+        if (string.IsNullOrEmpty(root)) return;
+        string pidPath = Path.Combine(root, ".runtime", "public-console.json");
+        if (!File.Exists(pidPath)) return;
+        try {
+            var data = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(pidPath, Encoding.UTF8));
+            int pid;
+            if (data != null && data.ContainsKey("pid") && int.TryParse(TextValue(data, "pid"), out pid) && pid > 0) {
+                try {
+                    using (var p = Process.GetProcessById(pid)) {
+                        if (string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrEmpty(publicNodePath) &&
+                            string.Equals(p.MainModule.FileName, publicNodePath, StringComparison.OrdinalIgnoreCase)) {
+                            p.Kill();
+                            p.WaitForExit(1500);
+                        }
+                    }
+                } catch {}
+            }
+        } catch {}
+        try { File.Delete(pidPath); } catch {}
+    }
+    private void LaunchPublicConsole()
+    {
+        if (string.IsNullOrEmpty(publicNodePath) || string.IsNullOrEmpty(root)) return;
+        try {
+            var psi = new ProcessStartInfo(publicNodePath, "src/public-host.ts --console") {
+                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = false
+            };
+            psi.EnvironmentVariables.Remove("NODE_OPTIONS");
+            psi.EnvironmentVariables.Remove("NODE_PATH");
+            Process.Start(psi);
+        } catch {}
+    }
 
     private void PublicAction(string action)
     {
@@ -299,7 +337,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             return;
         }
         if (message.ContainsKey("confirm")) {
-            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can read its shared text folder, run time and version checks and visit public pages from this PC while Private Desktop is open. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
+            bool grant = Confirm("Link this PC to " + TextValue(message, "confirm") + "?\n\nAnyone connecting that account can read its shared text folder, run time and version checks and visit public pages from this PC while Private Desktop is running. Requests and results pass through the relay and ChatGPT. Never share secrets or sensitive data.");
             PublicAction(grant ? "approve" : "cancel");
             return;
         }
@@ -322,11 +360,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (accounts.SelectedIndex != nextIndex) accounts.SelectedIndex = nextIndex;
         accounts.Visible = publicIds.Length > 0;
         bool hasPending = TextValue(message, "pending") != "0";
+        publicHasPending = hasPending;
         publicInfo.Text = hasPending
-            ? "Access stopped locally. Keep this app open to finish revocation when online."
+            ? "Access stopped locally. Closing this window opens a console to finish revocation when online."
             : publicIds.Length == 0
                 ? "Connect ChatGPT to use Private Desktop. Click Link account to sign in, then authorize Private Desktop in ChatGPT with the same account."
-                : "Connected. Keep this app open while using ChatGPT. Each account has a separate shared folder.";
+                : "Connected. Closing this window keeps ChatGPT access running in a console window. Close the console or press Ctrl+C to disconnect.";
         if (publicIds.Length == 0 && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
             notice.Text = PublicSetupHint;
             notice.ForeColor = Accent;
@@ -339,6 +378,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private void StartPublicHost(string node)
     {
         if (node.Length == 0 || publicHost != null) return;
+        publicNodePath = node;
+        StopPublicConsole();
         publicCard.Visible = true;
         try {
             var proc = new Process { StartInfo = new ProcessStartInfo(node, "src/public-host.ts") {
@@ -353,6 +394,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                     if (proc != publicHost || controllerDisposed) return;
                     if (e.Data == null) {
                         publicHost = null;
+                        publicHasPending = false;
                         try { proc.Dispose(); } catch {}
                         publicIds = new string[0];
                         accounts.Visible = false;
@@ -1598,7 +1640,13 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         FormClosing += delegate(object sender, FormClosingEventArgs args) {
             if (busy) { args.Cancel = true; return; }
             if (!launchingUpdater && HasEdits() && !Confirm("Close without saving the changes?")) { args.Cancel = true; return; }
+            bool handOffConsole = !launchingUpdater && args.CloseReason == CloseReason.UserClosing &&
+                publicHost != null && (publicIds.Length > 0 || publicHasPending);
             revision++; key.Clear(); showKey.Checked = false; timer.Stop(); controllerDisposed = true; StopController(); StopActiveUpdater();
+            if (handOffConsole) {
+                StopPublicHost();
+                LaunchPublicConsole();
+            }
         };
         FormClosed += delegate { Application.RemoveMessageFilter(this); controllerDisposed = true; StopController(); StopActiveUpdater(); timer.Dispose(); };
         UpdateButtons();
