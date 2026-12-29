@@ -956,7 +956,7 @@ const statusSchema=z.strictObject({
   operationMayHaveRun:z.boolean().optional(),resultAvailable:z.boolean().optional(),expiresAt:z.string().optional(),note:z.string()
 });
 const proofSchema=z.string().regex(/^[\w-]{43}$/);
-const resourceMeta={ui:{prefersBorder:false,csp:{connectDomains:[],resourceDomains:[]}}};
+const resourceMeta={ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}}};
 const idSchema=z.strictObject({id:uuid.describe("The original callId from review_required.")});
 const statusInputSchema=z.strictObject({id:uuid,proof:proofSchema});
 const decisionInputSchema=z.strictObject({id:uuid,proof:proofSchema,choice:z.enum(["allow","deny"])});
