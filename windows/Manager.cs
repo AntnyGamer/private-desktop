@@ -26,7 +26,17 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int SetWindowLong(IntPtr window, int index, int value);
     [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
-    bool IMessageFilter.PreFilterMessage(ref Message m) { if (m.Msg == 0x020A || m.Msg == 0x020E || m.Msg == 0x0115 || m.Msg == 0x0114) { Control target = Control.FromHandle(m.HWnd); if (mode.DroppedDown && target != null && target != mode && !mode.Contains(target)) mode.DroppedDown = false; } return false; }
+    bool IMessageFilter.PreFilterMessage(ref Message m) {
+        if (m.Msg == 0x020A || m.Msg == 0x020E || m.Msg == 0x0115 || m.Msg == 0x0114) {
+            Control target = Control.FromHandle(m.HWnd);
+            if (target != null) {
+                foreach (var box in new[] { mode, publicModeBox, accounts, sshHostCombo }) {
+                    if (box != null && box.DroppedDown && target != box && !box.Contains(target)) box.DroppedDown = false;
+                }
+            }
+        }
+        return false;
+    }
     private const int WM_SETREDRAW = 0x000B;
     private const uint RDW_INVALIDATE = 0x0001;
     private const uint RDW_ALLCHILDREN = 0x0080;
@@ -331,7 +341,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private readonly ComboBox accounts = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 310, AccessibleName = "Linked ChatGPT accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private readonly ComboBox publicModeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, AccessibleName = "ChatGPT approval mode for all linked accounts", Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 5) };
     private bool syncingPublicMode;
-    private int lastPublicMode, publicModeSeq, ackedPublicModeSeq;
+    private int lastPublicMode, pendingPublicMode = -1, publicModeSeq, ackedPublicModeSeq;
     private CardPanel publicUnrestrictedBanner;
     private Button publicLinkBtn, publicSharedBtn, publicRevokeBtn;
     private string[] publicIds = new string[0];
@@ -395,19 +405,36 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         syncingPublicMode = true;
         try { publicModeBox.SelectedIndex = index; } finally { syncingPublicMode = false; }
     }
+    private void InvalidateTabLayout(TabPage page)
+    {
+        if (page == null) return;
+        if (tabs.SelectedTab == page) {
+            page.PerformLayout();
+            return;
+        }
+        BufferedTabs bt = tabs as BufferedTabs;
+        int idx = tabs.TabPages.IndexOf(page);
+        if (bt != null && idx >= 0) bt.InvalidatePageLayout(idx);
+    }
     private void UpdatePublicSummary()
     {
-        int selectedMode = publicModeBox.SelectedIndex >= 0 ? publicModeBox.SelectedIndex : lastPublicMode;
+        int selectedMode = publicModeBox.SelectedIndex >= 0 ? publicModeBox.SelectedIndex : (pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode);
         string modeName = PublicModeName(selectedMode);
+        bool chatGptChanged = false, overviewChanged = false;
         bool showBanner = publicHostConfigured && selectedMode == 2;
-        if (publicUnrestrictedBanner != null && publicUnrestrictedBanner.Visible != showBanner)
-            publicUnrestrictedBanner.Visible = showBanner;
-        if (publicUnrestrictedNote != null && publicUnrestrictedNote.Visible != showBanner)
-            publicUnrestrictedNote.Visible = showBanner;
-        SetText(publicModeSummary, PublicModeDescription(selectedMode));
+        if (publicUnrestrictedBanner != null && publicUnrestrictedBanner.Visible != showBanner) {
+            publicUnrestrictedBanner.Visible = showBanner; chatGptChanged = true;
+        }
+        if (publicUnrestrictedNote != null && publicUnrestrictedNote.Visible != showBanner) {
+            publicUnrestrictedNote.Visible = showBanner; chatGptChanged = true;
+        }
+        if (publicModeSummary.Text != PublicModeDescription(selectedMode)) {
+            publicModeSummary.Text = PublicModeDescription(selectedMode); chatGptChanged = true;
+        }
 
-        if (publicUnconfiguredTunnelBtn != null && publicUnconfiguredTunnelBtn.Visible == publicHostConfigured)
-            publicUnconfiguredTunnelBtn.Visible = !publicHostConfigured;
+        if (publicUnconfiguredTunnelBtn != null && publicUnconfiguredTunnelBtn.Visible == publicHostConfigured) {
+            publicUnconfiguredTunnelBtn.Visible = !publicHostConfigured; chatGptChanged = true;
+        }
 
         Color dot, halo, fg;
         string heading, summary, overviewDetail;
@@ -461,50 +488,63 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
 
         publicStatusDot.SetColors(dot, halo);
         overviewChatGptDot.SetColors(dot, halo);
-        SetText(publicStatusState, heading);
+        if (publicStatusState.Text != heading) { publicStatusState.Text = heading; chatGptChanged = true; }
         publicStatusState.ForeColor = fg;
-        SetText(overviewChatGptState, heading);
+        if (overviewChatGptState.Text != heading) { overviewChatGptState.Text = heading; overviewChanged = true; }
         overviewChatGptState.ForeColor = fg;
-        SetText(publicInfo, summary);
-        SetText(overviewChatGptDetail, overviewDetail);
+        if (publicInfo.Text != summary) { publicInfo.Text = summary; chatGptChanged = true; }
+        if (overviewChatGptDetail.Text != overviewDetail) { overviewChatGptDetail.Text = overviewDetail; overviewChanged = true; }
 
         bool hasAccounts = publicHostConfigured && !publicHostExited && publicIds.Length > 0;
-        accounts.Visible = hasAccounts;
-        publicEmptyLabel.Visible = !hasAccounts;
-        SetText(publicEmptyLabel, !publicHostConfigured
+        if (accounts.Visible != hasAccounts) { accounts.Visible = hasAccounts; chatGptChanged = true; }
+        if (publicEmptyLabel.Visible == hasAccounts) { publicEmptyLabel.Visible = !hasAccounts; chatGptChanged = true; }
+        string emptyText = !publicHostConfigured
             ? "Public ChatGPT relay linking is unavailable in this build."
             : publicHostExited
                 ? "ChatGPT access is stopped. Reopen Private Desktop to view linked accounts."
-                : "No ChatGPT accounts are linked to this computer yet.");
+                : publicHasPending
+                    ? "No active ChatGPT accounts. A pending revocation will finish when online."
+                    : "No ChatGPT accounts are linked to this computer yet.";
+        if (publicEmptyLabel.Text != emptyText) { publicEmptyLabel.Text = emptyText; chatGptChanged = true; }
 
         string selectedId = SelectedPublicId();
         bool showPath = hasAccounts && !string.IsNullOrEmpty(publicWorkspace) && !string.IsNullOrEmpty(selectedId);
-        publicSharedPathLabel.Visible = showPath;
-        if (showPath) SetText(publicSharedPathLabel, "Shared folder: " + Path.Combine(publicWorkspace, "ChatGPT-" + selectedId));
+        if (publicSharedPathLabel.Visible != showPath) { publicSharedPathLabel.Visible = showPath; chatGptChanged = true; }
+        if (showPath) {
+            string pathText = "Shared folder: " + Path.Combine(publicWorkspace, "ChatGPT-" + selectedId);
+            if (publicSharedPathLabel.Text != pathText) { publicSharedPathLabel.Text = pathText; chatGptChanged = true; }
+        }
 
         if (settingsApplyNote != null) {
             SetText(settingsApplyNote, publicHostConfigured
                 ? "Changes restart ChatGPT access immediately and apply to Private Tunnel on its next connection."
                 : "Access changes apply on the next Private Tunnel connection.");
         }
-        UpdateAppMetaSummary();
-        if (chatGptTab != null && tabs.SelectedTab == chatGptTab) chatGptTab.PerformLayout();
+        if (UpdateAppMetaSummary()) overviewChanged = true;
+        if (chatGptChanged) InvalidateTabLayout(chatGptTab);
+        if (overviewChanged) InvalidateTabLayout(overviewTab);
     }
     private void UpdateOverviewTunnelSummary()
     {
+        bool changed = false;
         overviewTunnelDot.SetColors(tunnelDotColor, tunnelHaloColor);
-        SetText(overviewTunnelState, "Private Tunnel: " + state.Text);
+        string tunnelHeading = "Private Tunnel: " + state.Text;
+        if (overviewTunnelState.Text != tunnelHeading) { overviewTunnelState.Text = tunnelHeading; changed = true; }
         overviewTunnelState.ForeColor = tunnelStateForeColor;
         string extra = string.IsNullOrEmpty(detail.Text) ? "Optional alternative using your own OpenAI tunnel." : detail.Text;
-        SetText(overviewTunnelDetail, extra);
-        UpdateAppMetaSummary();
+        if (overviewTunnelDetail.Text != extra) { overviewTunnelDetail.Text = extra; changed = true; }
+        if (UpdateAppMetaSummary()) changed = true;
+        if (changed) InvalidateTabLayout(overviewTab);
     }
-    private void UpdateAppMetaSummary()
+    private bool UpdateAppMetaSummary()
     {
         var parts = new List<string>();
         if (!string.IsNullOrEmpty(workspace.Text)) parts.Add("Workspace: " + workspace.Text);
         if (originalDevices != null) parts.Add("Remote devices: " + devices.Rows.Count);
-        SetText(overviewAppMeta, string.Join("   \u2022   ", parts.ToArray()));
+        string meta = string.Join("   \u2022   ", parts.ToArray());
+        if (overviewAppMeta.Text == meta) return false;
+        overviewAppMeta.Text = meta;
+        return true;
     }
     private void ResetPublicHostState(bool exited)
     {
@@ -514,6 +554,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicIds = new string[0];
         publicWorkspace = "";
         publicModeSeq = ackedPublicModeSeq = 0;
+        pendingPublicMode = -1;
         ApplyPublicModeSelection(lastPublicMode);
         UpdatePublicSummary();
         UpdateModeVisibility();
@@ -579,13 +620,14 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         if (msgSeq >= publicModeSeq) {
             if (msgSeq > ackedPublicModeSeq) ackedPublicModeSeq = msgSeq;
             lastPublicMode = targetMode;
+            pendingPublicMode = -1;
             ApplyPublicModeSelection(targetMode);
         }
         publicHasPending = TextValue(message, "pending") != "0";
-        if (publicIds.Length == 0 && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
+        if (publicIds.Length == 0 && !publicHasPending && !valid && !running && string.IsNullOrEmpty(notice.Text)) {
             notice.Text = PublicSetupHint;
             notice.ForeColor = Accent;
-        } else if ((publicIds.Length > 0 || valid || running) && notice.Text == PublicSetupHint) {
+        } else if ((publicIds.Length > 0 || publicHasPending || valid || running) && notice.Text == PublicSetupHint) {
             notice.Text = "";
             notice.ForeColor = Muted;
         }
@@ -593,20 +635,21 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateModeVisibility();
         UpdateButtons();
     }
-    private void StartPublicHost(string node)
+    private bool StartPublicHost(string node)
     {
         if (node.Length == 0) {
             publicHostConfigured = false;
             publicHostExited = false;
             UpdatePublicSummary();
             UpdateModeVisibility();
-            return;
+            return false;
         }
-        if (publicHost != null) return;
+        if (publicHost != null) return true;
         publicNodePath = node;
         publicHostConfigured = true;
         publicHostExited = false;
         publicModeSeq = ackedPublicModeSeq = 0;
+        pendingPublicMode = -1;
         StopPublicConsole();
         UpdatePublicSummary();
         UpdateModeVisibility();
@@ -633,10 +676,12 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             proc.Start();
             publicHost = proc;
             proc.BeginOutputReadLine();
+            return true;
         } catch {
             publicHost = null;
             ResetPublicHostState(true);
             SetText(publicInfo, "Cannot start ChatGPT access. Repair this installation.");
+            return false;
         }
     }
     private void StopPublicHost()
@@ -956,7 +1001,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 int w = TextRenderer.MeasureText(label, tf, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
                 if (w > widest) widest = w;
             }
-            int minW = widest + (int)Math.Round(24 * dpiScale);
+            int minW = widest + (int)Math.Round(30 * dpiScale);
             int availW = ClientSize.Width > 0 ? Math.Max(1, (ClientSize.Width - (int)Math.Round(8 * dpiScale)) / TabCount) : minW;
             int targetW = ClientSize.Width > 0
                 ? Math.Max(Math.Min(minW, availW), Math.Min((int)Math.Round(126 * dpiScale), availW))
@@ -1124,20 +1169,26 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 Color fg = hc
                     ? (active ? SystemColors.Highlight : !enabled ? SystemColors.GrayText : SystemColors.ControlText)
                     : (!enabled ? Color.FromArgb(148, 163, 184) : active ? Accent : Muted);
+                float dpiScale = Math.Max(1f, g.DpiX / 96f);
+                int dotSize = Math.Max(5, (int)Math.Round(6 * dpiScale));
+                int dotGap = Math.Max(3, (int)Math.Round(4 * dpiScale));
                 Font tf = UiFont(9.5f, active ? FontStyle.Bold : FontStyle.Regular);
-                Rectangle textRect = dirtyDot ? new Rectangle(r.X, r.Y, Math.Max(8, r.Width - 10), r.Height) : r;
-                TextRenderer.DrawText(g, text, tf, textRect, fg, CenteredText);
+                string displayText = dirtyDot && hc ? raw : text;
+                Rectangle textRect = dirtyDot && !hc ? new Rectangle(r.X, r.Y, Math.Max(8, r.Width - (dotSize + dotGap)), r.Height) : r;
+                TextRenderer.DrawText(g, displayText, tf, textRect, fg, CenteredText);
                 if (dirtyDot && !hc) {
-                    int width = Math.Min(textRect.Width, TextRenderer.MeasureText(g, text, tf, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width);
-                    int dotX = Math.Min(r.Right - 8, textRect.X + (textRect.Width + width) / 2 + 4);
-                    int dotY = r.Y + r.Height / 2 - 3;
+                    int width = Math.Min(textRect.Width, TextRenderer.MeasureText(g, displayText, tf, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width);
+                    int dotX = Math.Min(r.Right - dotSize - 1, textRect.X + (textRect.Width + width) / 2 + dotGap);
+                    int dotY = r.Y + (r.Height - dotSize) / 2;
                     using (var db = new SolidBrush(Color.FromArgb(217, 119, 6))) {
-                        g.FillEllipse(db, dotX, dotY, 6, 6);
+                        g.FillEllipse(db, dotX, dotY, dotSize, dotSize);
                     }
                 }
                 if (active && !hc) {
+                    int barInset = (int)Math.Round(18 * dpiScale);
+                    int barHeight = Math.Max(2, (int)Math.Round(3 * dpiScale));
                     using (var bar = new SolidBrush(Accent)) {
-                        g.FillRectangle(bar, r.X + 18, barBottom - 3, Math.Max(12, r.Width - 36), 3);
+                        g.FillRectangle(bar, r.X + barInset, barBottom - barHeight, Math.Max(12, r.Width - barInset * 2), barHeight);
                     }
                 }
                 if (active && Focused && ShowFocusCues) {
@@ -1541,8 +1592,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicLinkBtn = ButtonOf("Link account", () => PublicAction("add"), true);
         publicSharedBtn = ButtonOf("Shared folder", () => {
             string id = SelectedPublicId();
-            if (!string.IsNullOrEmpty(publicWorkspace) && !string.IsNullOrEmpty(id))
-                Open(Path.Combine(publicWorkspace, "ChatGPT-" + id));
+            if (string.IsNullOrEmpty(publicWorkspace) || string.IsNullOrEmpty(id)) return;
+            string folder = Path.Combine(publicWorkspace, "ChatGPT-" + id);
+            if (!Directory.Exists(folder)) { ShowError("The shared folder was not found on this PC."); return; }
+            Open(folder);
         });
         publicRevokeBtn = ButtonOf("Revoke", () => {
             int i = accounts.SelectedIndex;
@@ -1563,9 +1616,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         publicModeBox.SelectedIndexChanged += delegate {
             if (syncingPublicMode || publicHost == null || publicModeBox.SelectedIndex < 0) return;
             int chosen = publicModeBox.SelectedIndex;
+            int fallbackMode = pendingPublicMode >= 0 ? pendingPublicMode : lastPublicMode;
             if (chosen == lastPublicMode && publicModeSeq == ackedPublicModeSeq) return;
             if (chosen == 2 && !Confirm("Unrestricted mode disables local approval prompts, output reviews, and normal desktop access restrictions for ALL linked ChatGPT accounts on this computer \u2014 not just the selected account.\n\nAnyone with access to any linked ChatGPT account will have full access as your Windows user account. Continue?")) {
-                ApplyPublicModeSelection(lastPublicMode);
+                ApplyPublicModeSelection(fallbackMode);
                 UpdatePublicSummary();
                 UpdateModeVisibility();
                 return;
@@ -1573,8 +1627,10 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             int reqSeq = ++publicModeSeq;
             string modeName = chosen == 2 ? "unrestricted" : chosen == 1 ? "routine" : "review";
             if (!PublicAction("mode:" + modeName + ":" + reqSeq)) {
-                publicModeSeq = ackedPublicModeSeq;
-                ApplyPublicModeSelection(lastPublicMode);
+                publicModeSeq = Math.Max(ackedPublicModeSeq, reqSeq - 1);
+                ApplyPublicModeSelection(fallbackMode);
+            } else {
+                pendingPublicMode = chosen;
             }
             UpdatePublicSummary();
             UpdateModeVisibility();
@@ -2117,7 +2173,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         int noticeMax = Math.Max(380, ClientSize.Width - 52);
         Size noticeSize = new Size(noticeMax, 0);
         if (notice.MaximumSize != noticeSize) notice.MaximumSize = noticeSize;
-        int max = Math.Max(380, ClientSize.Width - 116);
+        int max = Math.Max(380, ClientSize.Width - 136);
         if (max == lastWrapWidth) return;
         lastWrapWidth = max;
         Size labelSize = new Size(max, 0);
@@ -2711,16 +2767,22 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         try {
             data = await Call(request);
             ApplyStatus(data, reload, action == "saveProfile");
+            bool publicRestarted = true;
             if (action == "saveSettings" && publicHostConfigured) {
                 StopPublicHost();
                 string node = TextValue(data, "publicNode");
                 if (string.IsNullOrEmpty(node)) node = publicNodePath;
-                StartPublicHost(node);
+                publicRestarted = StartPublicHost(node);
             }
-            notice.Text = action == "autoConnect" ? (connectOnOpen.Checked ? "Private Tunnel will connect the next time you open Private Desktop." : "Private Tunnel auto-connect is off.")
-                : action == "activityDisplay" ? (detailedActivity.Checked ? "Detailed Private Tunnel activity enabled." : "Compact Private Tunnel activity enabled.")
-                : action == "saveSettings" && running ? (publicHostConfigured ? "Saved. ChatGPT access restarted; reconnect Private Tunnel to apply." : "Saved. Disconnect and reconnect Private Tunnel to apply.")
-                : action == "stop" ? "Disconnected." : action == "start" ? "" : "Changes saved.";
+            if (action == "saveSettings" && publicHostConfigured && !publicRestarted) {
+                ShowError("Settings saved, but ChatGPT access could not restart. Reopen Private Desktop.");
+            } else {
+                notice.Text = action == "autoConnect" ? (connectOnOpen.Checked ? "Private Tunnel will connect the next time you open Private Desktop." : "Private Tunnel auto-connect is off.")
+                    : action == "activityDisplay" ? (detailedActivity.Checked ? "Detailed Private Tunnel activity enabled." : "Compact Private Tunnel activity enabled.")
+                    : action == "saveSettings" && running ? (publicHostConfigured ? "Saved. ChatGPT access restarted; reconnect Private Tunnel to apply." : "Saved. Disconnect and reconnect Private Tunnel to apply.")
+                    : action == "saveSettings" && publicHostConfigured ? "Saved. ChatGPT access restarted."
+                    : action == "stop" ? "Disconnected." : action == "start" ? "" : "Changes saved.";
+            }
         }
         catch (Exception ex) { ShowError(ex.Message); return; }
         finally { busy = false; UpdateButtons(); }
@@ -2730,7 +2792,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private async Task Run(string operation) { await Execute(Request(operation),false); }
     private async Task SaveProfile(bool reconnect)
     {
-        if (running && !Confirm("Disconnect the current connection, save the new profile and start it again? Active work will stop.")) return;
+        if (running && !Confirm("Disconnect the Private Tunnel, save the new profile and start it again? Active work on the Private Tunnel will stop.")) return;
         if (mode.SelectedIndex == 1 && !Confirm("Routine mode permits non-dangerous authorized actions without repeated approval. Dangerous, destructive, authenticated-session, and arbitrary shell operations require review in ChatGPT. Continue?")) return;
         var r = Request("saveProfile"); r["tunnel"] = tunnel.Text.Trim(); r["key"] = key.Text.Trim(); r["mode"] = mode.SelectedIndex == 2 ? "unrestricted" : mode.SelectedIndex == 1 ? "routine" : "review"; r["reconnect"] = reconnect;
         r["replaceRunning"] = reconnect && managed;
@@ -3178,7 +3240,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         }
         if (approved.Length > 0 && (!approved.SequenceEqual(Values(settings,"workspaceCommands")) ||
             workspace.Text.Trim() != TextValue(settings,"root") || !Lines(paths).SequenceEqual(Values(settings,"terminalPath"))) &&
-            !Confirm("Allow these exact commands and share their output without prompting on every connection? Anyone with tunnel access can run them. Scripts, programs and workspace files can change. Avoid commands that run editable code, accept input, expose secrets or modify important data.")) return;
+            !Confirm("Allow these exact commands and share their output without prompting in Routine mode? Anyone with access through ChatGPT or Private Tunnel can run them. Scripts, programs and workspace files can change. Avoid commands that run editable code, accept input, expose secrets or modify important data.")) return;
         c["workspaceCommands"] = approved;
         var shells = new List<string>(); if(ps.Checked) shells.Add("powershell"); if(cmd.Checked) shells.Add("cmd"); if(ssh.Checked) shells.Add("ssh");
         c["shells"] = shells.ToArray(); c["sessionMinutes"] = (int)minutes.Value; c["maxSessions"] = (int)sessions.Value;
@@ -3188,16 +3250,19 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         bool restrictionsActive = (publicHostConfigured && publicModeBox.SelectedIndex != 2) || mode.SelectedIndex != 2;
         if (restrictionsActive) {
             if (autoDelete.Checked && !Flag(settings,"autoDeleteVerifiedFiles"))
-                warning += "Anyone with access to this connection can permanently delete up to 32 writable files per call without review in Routine mode. Hash matching only checks file contents.\n\n";
+                warning += "Anyone with access to this PC in Routine mode can permanently delete up to 32 writable files per call without review. Hash matching only checks file contents.\n\n";
             bool wasAutoPreview = !settings.ContainsKey("autoPreviewAuthorizedFiles") || Flag(settings,"autoPreviewAuthorizedFiles");
             if (autoPreview.Checked && !wasAutoPreview)
                 warning += "Image and PDF page previews from authorized ordinary folders will be shared with ChatGPT without asking in Routine mode.\n\n";
             if (autoBrowser.Checked && !Flag(settings,"autoBrowserActions"))
                 warning += "After you approve a browser session for an HTTPS site, ordinary non-credential clicks and fills on that exact site will run without asking in Routine mode.\n\n";
             if (autoGitHub.Checked && !Flag(settings,"autoGitHubWrites"))
-                warning += "Anyone with tunnel access can use the signed-in GitHub CLI account to modify or delete repositories, files, branches, pull requests, and other supported GitHub resources without review. Changes can be irreversible; repository visibility may also change.\n\n";
+                warning += "Anyone with access to this PC in Routine mode can use the signed-in GitHub CLI account to modify or delete repositories, files, branches, pull requests, and other supported GitHub resources without review. Changes can be irreversible; repository visibility may also change.\n\n";
         }
-        if (!Confirm(warning + "Save these settings for the next connection?")) return;
+        string savePrompt = publicHostConfigured
+            ? "Save these settings now? (ChatGPT access restarts immediately; Private Tunnel applies on its next connection.)"
+            : "Save these settings for the next Private Tunnel connection?";
+        if (!Confirm(warning + savePrompt)) return;
         var r = Request("saveSettings"); r["settings"] = c; r["original"] = original;
         r["validator"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(Resource("settings-policy.ts")));
         await Execute(r,true);

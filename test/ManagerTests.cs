@@ -127,8 +127,14 @@ internal static class ManagerTests
             "Stale status reverted in-flight ChatGPT mode selection.");
         // Once seq #2 arrives with the persisted fallback mode (e.g. failed write), UI resyncs cleanly.
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\"],\"labels\":[\"alice@example.com (online)\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
-        Check(Field<ComboBox>("publicModeBox").SelectedIndex == 0 && Field<int>("lastPublicMode") == 0,
+        Check(Field<ComboBox>("publicModeBox").SelectedIndex == 0 && Field<int>("lastPublicMode") == 0 && Field<int>("pendingPublicMode") == -1,
             "Authoritative mode response did not resync ChatGPT mode dropdown.");
+        // Pending revocation with zero active accounts must not show the initial setup hint or misleading empty copy.
+        CallMethod("PublicMessage", "{\"ids\":[],\"labels\":[],\"pending\":1,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":2}");
+        Check(Field<Label>("publicStatusState").Text == "Pending revocation" &&
+            Field<Label>("publicEmptyLabel").Text.Contains("pending revocation") &&
+            Field<Label>("notice").Text != "Open the ChatGPT tab to link your ChatGPT account and get started.",
+            "Pending revocation with no active accounts showed misleading copy.");
         // Verify independent Settings visibility when only one connection is Unrestricted vs both.
         tabs.SelectedTab = settingsTab; Application.DoEvents();
         var restrictionsList = Field<System.Collections.Generic.List<Control>>("restrictionControls");
