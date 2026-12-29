@@ -9,7 +9,7 @@
 
 ## 1. What Private Desktop Does
 
-Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MCP relay using OAuth 2.1 + PKCE and an outbound WebSocket (`wss://`). Only the linked Windows PC performs desktop operations, governed by its local `settings.json` and approval mode (**Review** by default, **Routine**, or explicitly confirmed **Unrestricted** in **Devices → ChatGPT access**).
+Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MCP relay using OAuth 2.1 + PKCE and an outbound WebSocket (`wss://`). Only the linked Windows PC performs desktop operations, governed by its local `settings.json` and approval mode (**Review** by default, **Routine**, or explicitly confirmed **Unrestricted** on the **ChatGPT** tab, applying to **all linked ChatGPT accounts** on that computer independently of the **Private Tunnel** tab).
 
 **Public catalog (60 tools total, generated from `src/desktop.ts` via `npm run catalog`):**
 - **Relay discovery (2):** `get_profile` (authenticated account's pseudonymous ID) and `list_computers` (authorized PCs, IDs, and online status).
@@ -40,7 +40,7 @@ Private Desktop connects an authorized Windows x64 PC to ChatGPT via a remote MC
 
 ## 3. Authorize & Connect a Windows PC
 
-1. Open **Private Desktop**. It opens the **Devices → ChatGPT access** card when unconfigured for the private tunnel.
+1. Open **Private Desktop**. From **Overview**, click **Open ChatGPT** (or select the **ChatGPT** tab).
 2. Click **Link account**. Your browser opens Auth0 Universal Login (OAuth 2.1 + S256 PKCE, loopback callback `http://127.0.0.1:47833/callback`).
 3. Sign in with the dedicated reviewer account (verified email required). Confirm the displayed identity inside Private Desktop.
 4. Click **Shared folder** to open the new `Workspace\ChatGPT-<uuid>` folder.
@@ -88,7 +88,7 @@ These cover `relay/catalog.json` parity vs `src/desktop.ts` (including JSON Sche
 
 ## 5. Disconnect & Revoke Access
 
-1. In Private Desktop, go to **Devices → ChatGPT access**, select the account, and click **Revoke**. Local access stops immediately and any in-flight call aborts. Keep the app open until the pending count reaches `0` (offline removals retry with jittered backoff).
+1. In Private Desktop, open the **ChatGPT** tab, select the account, and click **Revoke**. Local access stops immediately and any in-flight call aborts. Keep the app open until the pending count reaches `0` (offline removals retry with jittered backoff).
 2. In ChatGPT, disconnect/remove the **Private Desktop** plugin. Disconnecting ChatGPT alone does **not** remove the Windows device grant.
 3. Optional cleanup: run `scripts/Prepare-Reviewer-Environment.ps1 -SharedFolder "<path>" -Reset` (shared files stay on disk until deleted).
 
@@ -110,7 +110,7 @@ These cover `relay/catalog.json` parity vs `src/desktop.ts` (including JSON Sche
 - **Pending approval (`review_required`):** Call `review_device_call` with `id=callId` (or `get_tool_result` with the same `id` if unavailable) and complete the approval card in ChatGPT before calling `get_tool_result`.
 - **`browser_open` fails on a valid site:** Confirm Microsoft Edge is installed, URL is `https://` without credentials, and note that cross-origin redirects (e.g., apex domain → `www.`) are intentionally blocked by `scopedProxy` for SSRF protection outside Unrestricted mode.
 - **Rate limit (`429`) / daily Free quota (`Error 1027`) / fair-use cap:** `429` (`45/min` per account, `20/min` per device, `5/min` on `/pair`) recovers after `Retry-After` (60 s); Error `1027` and the `500`/day fair-use cap pause until `00:00 UTC` (plus 1–15 min jitter for `1027`). Review and result-recovery calls are exempt from the fair-use cap. No paid fallback occurs.
-- **Workspace moved / changed:** Restore the original workspace folder, or revoke and re-link under Devices.
+- **Workspace moved / changed:** Restore the original workspace folder, or revoke and re-link on the **ChatGPT** tab.
 
 ---
 

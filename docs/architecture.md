@@ -6,7 +6,7 @@ Private Desktop runs an authenticated MCP bridge on a random loopback port. The 
 
 - **Root entry points** (`Setup-Private-Desktop.cmd`, `Start-Private-PC.cmd`, `Start-Private-PC-Peer.ps1`, `Start-Probe.ps1`) stay at the repository root because installers, updaters and scheduled tasks reference those paths directly.
 - **`src/`** — MCP server, local guards, file/format workers, browser automation, peer transports, public relay host (`public-host.ts`, `public-link.ts`, `public-login.ts`, `public-tools.ts`), review UI (`terminal-review.html`, `terminal-review.ts`), and `vendor/desktop-commander/`.
-- **`windows/`** — Native Windows manager (`Manager.cs`, `Manager.ps1`), helper (`Helper.cs`), and icons (`assets/`).
+- **`windows/`** — Native Windows manager (`Manager.cs`, `Manager.ps1`) with six tabs (**Overview**, **ChatGPT**, **Devices**, **Settings**, **Advanced**, **Private Tunnel**), helper (`Helper.cs`), and icons (`assets/`).
 - **`scripts/`** — Setup, update, build, check, runtime installer, catalog export (`Export-Public-Catalog.ts`), and reviewer fixture scripts, plus `lib/`, `launchers/`, and `startup/`.
 - **`test/`** — Node/TypeScript tests, `ManagerTests.cs`, and `manager.test.ps1`.
 - **`docs/`** — Architecture, changelog, public relay/reviewer guides, and `examples/` config templates.

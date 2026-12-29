@@ -18,3 +18,12 @@ export const requestFrame = z.strictObject({
 
 export type DesktopCall = z.infer<typeof callFrame>;
 export type RelayRequest = z.infer<typeof requestFrame>;
+export type PublicMode = "review" | "routine" | "unrestricted";
+
+const modeActionRe = /^mode:(review|routine|unrestricted)(?::([1-9][0-9]{0,8}))?$/;
+export function parsePublicModeAction(line: string): { mode: PublicMode; seq?: number } | null {
+  const match = modeActionRe.exec(line);
+  if (!match) return null;
+  const mode = match[1] as PublicMode;
+  return match[2] !== undefined ? { mode, seq: Number(match[2]) } : { mode };
+}
