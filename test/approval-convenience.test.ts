@@ -49,16 +49,11 @@ test("screenshot consent is opt-in, isolated to a single browser session, and re
   const origin="https://fixture.invalid";
   const manager=new BrowserSessions({origin,html:'<title>Approval fixture</title><h1>Ordinary page</h1><a href="/next">Next</a><a href="/private?token=sample">Query link</a><a href="/next#part">Fragment link</a><a href="https://example.com/">External</a>'});
   t.after(()=>manager.shutdown());
-  const signal=AbortSignal.timeout(30000);
-  const a=await manager.open(origin+"/",[],true,signal);
-  assert.equal(a.shareScreenshots,false);
-  assert.equal(manager.canShareScreenshot(a.browser),false);
-  await manager.close(a.browser);
-  const b=await manager.open(origin+"/",[],true,signal,true);
-  assert.equal(b.shareScreenshots,true);
-  assert.equal(manager.canShareScreenshot(b.browser),true);
-  assert.equal(manager.canShareScreenshot(a.browser),false);
-  const snap=await manager.snapshot(b.browser,0,8000,0,30,signal);
+  const signal=AbortSignal.timeout(60000);
+  const granted=await manager.open(origin+"/",[],true,signal,true);
+  assert.equal(granted.shareScreenshots,true);
+  assert.equal(manager.canShareScreenshot(granted.browser),true);
+  const snap=await manager.snapshot(granted.browser,0,8000,0,30,signal);
   const links=snap.elements as {label:string;navigationUrl?:string}[];
   assert.equal(links.find(x=>x.label==="Next")?.navigationUrl,origin+"/next");
   for(const label of ["Query link","Fragment link","External"]){
@@ -66,15 +61,16 @@ test("screenshot consent is opt-in, isolated to a single browser session, and re
     assert.ok(link,label);
     assert.equal(link.navigationUrl,undefined);
   }
-  await manager.navigate(b.browser,origin+"/next",signal);
-  assert.equal(manager.canShareScreenshot(b.browser),true);
-  await manager.screenshot(b.browser,signal);
-  const closed=await Promise.all([manager.close(b.browser),manager.close(b.browser)]);
+  await manager.navigate(granted.browser,origin+"/next",signal);
+  assert.equal(manager.canShareScreenshot(granted.browser),true);
+  await manager.screenshot(granted.browser,signal);
+  const closed=await Promise.all([manager.close(granted.browser),manager.close(granted.browser)]);
   assert.ok(closed.every(x=>x.closed));
-  assert.equal(manager.canShareScreenshot(b.browser),false);
-  const c=await manager.open(origin+"/",[],true,signal);
-  assert.equal(manager.canShareScreenshot(c.browser),false);
-  assert.equal(manager.canShareScreenshot(b.browser),false);
+  assert.equal(manager.canShareScreenshot(granted.browser),false);
+  const next=await manager.open(origin+"/",[],true,signal);
+  assert.equal(next.shareScreenshots,false);
+  assert.equal(manager.canShareScreenshot(next.browser),false);
+  assert.equal(manager.canShareScreenshot(granted.browser),false);
 });
 test("routine diagnostics and metadata/result recovery use no local dialog",async t=>{
   const events:string[]=[];
@@ -145,11 +141,16 @@ test("routine mode allows non-dangerous binary/tab-list/diagnostic operations wh
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 
   // Dangerous, destructive, authenticated-session, and opt-out calls must still wait for review.
+  const savedAutoDelete=policy.autoDeleteVerifiedFiles;
+  const savedWritable=policy.writable;
+  policy.writable=true;
+  policy.autoDeleteVerifiedFiles=false;
+  t.after(()=>{policy.writable=savedWritable;policy.autoDeleteVerifiedFiles=savedAutoDelete;});
   for(const [name,args] of [
     ["write_binary",{path:basename(dir)+"/prog.exe",base64:payload}],
     ["write_binary",{path:basename(dir)+"/disguised.bin",base64:Buffer.from([0x4d,0x5a,0x90,0x00]).toString("base64")}],
     ["write_binary",{path:basename(dir)+"/run.ps1",base64:Buffer.from("echo hi").toString("base64")}],
-    ...(policy.writable&&policy.autoDeleteVerifiedFiles?[]:[["delete_file",{path:rel,sha256:body(written).sha256}] as const]),
+    ["delete_file",{path:rel,sha256:body(written).sha256}],
     ["kill_process",{pid:process.pid,name:"node",started:"2026-01-01T00:00:00.000Z"}],
     ["set_config_value",{key:"maxSessions",value:16}],
     ["shutdown",{}],
@@ -227,9 +228,9 @@ test("unrestricted mode bypasses approvals, path/hidden/redaction blocks, and HT
 
   const savedWritable=policy.writable;
   const savedBlocked=policy.blockedTerms;
+  t.after(async()=>{policy.writable=savedWritable;policy.blockedTerms=savedBlocked;await rm(dir,{recursive:true,force:true});});
   policy.writable=false;
   policy.blockedTerms=["FORBIDDEN_TOKEN"];
-  t.after(async()=>{policy.writable=savedWritable;policy.blockedTerms=savedBlocked;await rm(dir,{recursive:true,force:true});});
 
   const events:string[]=[];
   const mockBrowser={contexts:()=>[],close:async()=>{},isConnected:()=>true} as any;

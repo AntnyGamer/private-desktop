@@ -51,7 +51,8 @@ export async function login(origin: string, issuer: string, client_id: string, o
   const code = Promise.withResolvers<string>();
   const server = createServer((req, res) => {
     if (!req.url?.startsWith("/callback?")) { res.writeHead(400).end(); return; }
-    const url = new URL(req.url, redirect_uri);
+    let url: URL;
+    try { url = new URL(req.url, redirect_uri); } catch { res.writeHead(400).end(); return; }
     const value = url.searchParams.get("code");
     if (req.method !== "GET" || req.headers.host !== "127.0.0.1:47833" ||
         url.origin + url.pathname !== redirect_uri || url.searchParams.get("state") !== state ||

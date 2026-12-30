@@ -129,14 +129,34 @@ internal static class ManagerTests
         CallMethod("UpdateButtons");
         Check(Field<Button>("publicConsoleBtn").Visible && Field<Button>("publicConsoleBtn").Enabled &&
             Field<Button>("publicConsoleBtn").Text == "Start console" &&
+            Field<Button>("publicDisconnectBtn").Visible && !Field<Button>("publicDisconnectBtn").Enabled &&
             Field<CheckBox>("autoCloseOnConsole").Visible,
-            "Stopped ChatGPT console did not offer an enabled Start console button.");
+            "Stopped ChatGPT console did not offer an enabled Start console button and disabled Disconnect button.");
         SetField("publicHostExited", false);
         SetField("publicHostConnected", true);
         CallMethod("PublicMessage", "{\"ids\":[\"11111111-1111-1111-1111-111111111111\",\"22222222-2222-2222-2222-222222222222\"],\"labels\":[\"alice@example.com (online)\",\"bob@example.com (offline)\"],\"folders\":[\"ChatGPT-aaaaaaaaaaaa\",\"ChatGPT-bbbbbbbbbbbb\"],\"pending\":0,\"workspace\":\"C:\\\\Work\",\"mode\":\"review\",\"modeSeq\":0,\"logLevel\":\"detailed\",\"logSeq\":0}");
         Check(Field<Button>("publicConsoleBtn").Text == "Restart console" &&
+            Field<Button>("publicDisconnectBtn").Enabled &&
             Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-aaaaaaaaaaaa"),
-            "Connected ChatGPT console did not show Restart console or deterministic shared folder.");
+            "Connected ChatGPT console did not show Restart console, enabled Disconnect, or deterministic shared folder.");
+        // Mutual exclusion UI: while ChatGPT tunnel is connected, Private Tunnel Connect & Save & connect are blocked.
+        Check(!Field<Button>("connect").Enabled && !Field<Button>("saveReconnect").Enabled &&
+            Field<Label>("overviewTunnelDetail").Text.Contains("ChatGPT tunnel is running"),
+            "Private Tunnel controls/status did not reflect active ChatGPT tunnel.");
+        // Mutual exclusion UI: while Private Tunnel is active and ChatGPT is disconnected, ChatGPT start/link are blocked.
+        SetField("publicHostConnected", false);
+        SetField("publicRunningFromStatus", false);
+        SetField("running", true);
+        CallMethod("UpdatePublicSummary");
+        CallMethod("UpdateButtons");
+        Check(!Field<Button>("publicConsoleBtn").Enabled && !Field<Button>("publicLinkBtn").Enabled &&
+            Field<Label>("publicStatusState").Text.Contains("private tunnel running") &&
+            Field<Label>("publicInfo").Text.Contains("private tunnel is running"),
+            "ChatGPT controls/status did not reflect active Private Tunnel.");
+        SetField("running", false);
+        SetField("publicHostConnected", true);
+        CallMethod("UpdatePublicSummary");
+        CallMethod("UpdateButtons");
         Field<ComboBox>("accounts").SelectedIndex = 1; Application.DoEvents();
         Check(Field<Label>("publicSharedPathLabel").Text.Contains("ChatGPT-bbbbbbbbbbbb"),
             "Switching linked account did not update deterministic shared folder path.");

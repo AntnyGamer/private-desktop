@@ -975,7 +975,7 @@ export class Reviews {
       c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
     const expiresAt=Math.min(deadline,Date.now()+reviewMs);
     const review={id,tool,phase,exact,expiresAt,proof:randomBytes(32).toString("base64url")};
-    const timer=setTimeout(()=>{void this.settle(id,"expired");},Math.max(0,expiresAt-Date.now()));
+    const timer=setTimeout(()=>{void this.settle(id,"expired").catch(()=>{});},Math.max(0,expiresAt-Date.now()));
     timer.unref();
     this.pending.set(id,{review,finish,timer});
     return message(this.summary(review));
@@ -1000,7 +1000,7 @@ export class Reviews {
     const item=this.pending.get(id);
     if(!item)return;
     if(Date.now()<item.review.expiresAt)return item.review;
-    void this.settle(id,"expired");
+    void this.settle(id,"expired").catch(()=>{});
   }
 
   register(server:McpServer,lookup:(id:string)=>Receipt|undefined,audit:(event:string)=>void){

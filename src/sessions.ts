@@ -23,7 +23,7 @@ type StandbyPowerShell={
   earlyStderr:string;
 };
 const standbyIdleMs=60_000;
-const standbyBootstrap="$__pd = [Console]::In.ReadLine(); if ($null -eq $__pd) { exit 0 }; $__cmd = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($__pd)); Remove-Variable __pd; $__sb = [scriptblock]::Create($__cmd + [char]10 + 'if (-not $?) { exit 1 }'); & $__sb";
+const standbyBootstrap="$__pd = [Console]::In.ReadLine(); if ($null -eq $__pd) { exit 0 }; $__cmd = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($__pd)); $__sb = [scriptblock]::Create($__cmd + [char]10 + 'if (-not $?) { exit 1 }'); Remove-Variable __pd,__cmd; & $__sb";
 function matchesStandby(s:StandbyPowerShell,cwd:string,hardened:boolean){
   return s.hardened===hardened&&s.cwd.toLowerCase()===cwd.toLowerCase();
 }
@@ -386,7 +386,8 @@ export class Sessions {
         for(const st of [s.streams.stdout,s.streams.stderr]){
           if(st.turn===maxTurn&&st.text){
             const k=detectPrompt(st.text);
-            if(k&&freshSlice.includes(st.text.slice(-Math.min(st.text.length,32)).trim()))return k;
+            const tail=st.text.slice(-Math.min(st.text.length,32)).trim();
+            if(k&&tail&&freshSlice.includes(tail))return k;
           }
         }
         return undefined;
@@ -451,6 +452,7 @@ export class Sessions {
       output=render();
     }
     const next=s.dropped+end;
+    const rawOutputLen=output.length;
     let filteredMeta:{matchedLines:number;totalLines:number}|undefined;
     if(options.filter!==undefined&&options.filter.length>0){
       const needle=options.filter.toLowerCase();
@@ -460,8 +462,8 @@ export class Sessions {
       output=kept.join("\n");
     }
     const waitedMs=Math.round(performance.now()-began);
-    if(!s.done&&output===""&&waitedMs>0)s.emptyReads++;
-    else if(output.length>0||s.done)s.emptyReads=0;
+    if(!s.done&&rawOutputLen===0&&waitedMs>0)s.emptyReads++;
+    else if(rawOutputLen>0||s.done)s.emptyReads=0;
     return {session:s.id,shell:s.mode,terminal:s.native?"native":"pipe",output,next,returnedFrom:s.dropped+from,availableFrom:s.dropped,availableUntil:s.dropped+s.text.length,more:next<s.dropped+s.text.length,
       ...(filteredMeta?{filtered:true,...filteredMeta}:{}),
       lost:Math.max(0,s.dropped-cursor),done:s.done,exit:s.status,

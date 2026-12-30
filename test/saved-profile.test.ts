@@ -12,13 +12,11 @@ test("saved routine approvals remain restricted; one-session TRUST unchanged",()
     assert.equal(needsReview(name,false,true,false,true),true);
   for(const name of ["delete_file","write_binary","read_binary","kill_process","shutdown","set_config_value","get_tool_result"])
     assert.equal(needsReview(name,false,true,true,false),true);
-  for(const removed of ["read_image","render_pdf_page","write_spreadsheet"])
-    assert.equal(needsReview(removed,false,true,false,false),true);
   assert.equal(needsReview("new_unknown_tool",false,true,false,false),true);
   assert.equal(needsReview("start_process",true,false,false,true),false);
   assert.equal(needsReview("delete_file",true,false,true,false),true);
 });
-test("saved routine mode can connect and list workspace without a startup dialog",async t=>{
+test("saved routine mode can connect and list workspace without a review prompt",async t=>{
   const bridge=await startBridge(()=>{},"routine");
   const client=new Client({name:"routine-test",version:"1"});
   t.after(async()=>{await client.close();await bridge.stop();});

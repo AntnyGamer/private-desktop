@@ -32,7 +32,7 @@ function CheckInstall($p){
   if(-not [IO.File]::Exists($node)){
     $rt=[IO.Path]::Combine($p,'.runtime')
     if([IO.Directory]::Exists($rt)){
-      $found=Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-*'|ForEach-Object{[IO.Path]::Combine($_.FullName,'node.exe')}|Where-Object{[IO.File]::Exists($_)}|Select-Object -First 1
+      $found=Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-v*'|Where-Object{$_.Name -match '^node-v\d+\.\d+\.\d+$'}|Sort-Object {[version]($_.Name.Substring(6))} -Descending|ForEach-Object{[IO.Path]::Combine($_.FullName,'node.exe')}|Where-Object{[IO.File]::Exists($_)}|Select-Object -First 1
       if($found){$node=$found}else{return $null}
     }else{return $null}
   }
@@ -211,6 +211,7 @@ function peerErrorMessage(code: string, name: string, transport: "ssh" | "direct
       ? "Connected over SSH to " + name + ", but the peer timed out responding."
       : name + " timed out responding. Check the target before retrying.";
   }
+  if (code === "busy") return name + " is busy handling other requests. Try again shortly.";
   if (code === "response_too_large") return "Device response exceeded the size limit.";
   return undefined;
 }
@@ -355,7 +356,8 @@ export async function detectRemoteInstall(
     reject("Connected over SSH to " + parsed.displayHost + ", but Private Desktop wasn't found in common locations. Enter its installation folder manually or run Setup on that PC.");
   }
   const safePath = /^[A-Za-z]:\/[A-Za-z0-9._ ()+@,\u00C0-\u024F/-]+$/;
-  if (!safePath.test(info.install) || !safePath.test(info.node) || info.install.includes("..") || info.node.includes("..")) {
+  const hasTraversal = (p: string) => p.split("/").includes("..");
+  if (!safePath.test(info.install) || !safePath.test(info.node) || hasTraversal(info.install) || hasTraversal(info.node)) {
     reject("Detected remote Private Desktop path on " + parsed.displayHost + " contains unsupported characters. Enter the folder manually.");
   }
   const result = {
@@ -511,7 +513,9 @@ export class PeerReview {
     const { id, proof, exact, phase, expiresAt } = review;
     if (typeof exact !== "string" || !Number.isFinite(expiresAt) || !["request", "output"].includes(phase) ||
         typeof id !== "string" || typeof proof !== "string") reject("Invalid peer review.");
-    this.preview = { device: peer.id, peerRequest: JSON.parse(exact) };
+    let parsedExact: unknown;
+    try { parsedExact = JSON.parse(exact); } catch { reject("Invalid peer review."); }
+    this.preview = { device: peer.id, peerRequest: parsedExact };
     this.phase = phase;
     this.expiresAt = expiresAt;
     this.decide = async (choice, signal) => {
@@ -520,8 +524,9 @@ export class PeerReview {
       if (answer._meta?.review) return new PeerReview(peer, answer._meta.review);
       if (answer.structuredContent?.status !== "completed") reject("Peer did not complete this request. Check its status before retrying.");
       const result = await exchange(peer.id, { tool: "get_tool_result", args: { id } }, signal, peer);
-      const receipt = JSON.parse(result.content[0].text);
-      if (!receipt.resultAvailable || receipt.id !== id) reject("Peer result no longer available.");
+      let receipt: any;
+      try { receipt = JSON.parse(result.content[0].text); } catch { reject("Peer returned an invalid review receipt."); }
+      if (!receipt?.resultAvailable || receipt.id !== id) reject("Peer result no longer available.");
       return peerOutput(peer.id, {
         ...result,
         _meta: { call_id: id, status: receipt.status, stage: receipt.stage, elapsed_ms: receipt.elapsedMs },

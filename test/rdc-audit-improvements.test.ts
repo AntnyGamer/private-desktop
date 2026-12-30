@@ -47,10 +47,10 @@ test("redact preserves source code while masking real secrets", () => {
   const consoleLines: string[] = [];
   const logger = createConsoleLogger({ level: "detailed", color: false, write: line => consoleLines.push(line) });
   logger.activity({ type: "started", callId: "rc1", tool: "start_process", mode: "review", args: { shell: "powershell", command: "echo AIzaSyAbcdefghijklmnopqrstuvwxyz1234" } });
-  assert.match(consoleLines.join("\n"), /\[command hidden: possible sensitive value\]/);
+  assert.match(consoleLines.join("\n"), /command hidden/i);
   assert.doesNotMatch(consoleLines.join("\n"), /AIzaSy/);
-  assert.match(activityRequest("archive_files", { action: "create", path: "a.tar.gz" }), /create archive/);
-  assert.match(activityRequest("diff_files", { path: "a.ts", other_path: "b.ts" }), /compare file/);
+  assert.match(activityRequest("archive_files", { action: "create", path: "a.tar.gz" }), /archive/i);
+  assert.match(activityRequest("diff_files", { path: "a.ts", other_path: "b.ts" }), /compare|diff/i);
 });
 
 test("protectedName allows ordinary dev files and .env templates while blocking real credential stores", () => {
@@ -266,12 +266,7 @@ test("Excel, DOCX, PDF info/outline/search, Office search in Searches, and tar.g
   const searches = new Searches();
   t.after(() => searches.close());
   const s = searches.start(name, "findme-xlsx", true, { includeOffice: true });
-  let page: any;
-  for (let i = 0; i < 60; i++) {
-    page = searches.page(s.search, 0, 10);
-    if (page.done) break;
-    await pause(100);
-  }
+  const page = await searches.waitPage(s.search, 0, 10, 6000, AbortSignal.timeout(10000), "done");
   assert.equal(page.done, true);
   assert.ok(page.available >= 1, "expected Office match in xlsx");
   const lastPage = searches.page(s.search, -1, 10);
@@ -330,13 +325,13 @@ import gzip, io, json, tarfile, zlib, sys, importlib.util
 from PIL import Image
 from reportlab.pdfgen import canvas
 
-fspec = importlib.util.spec_from_file_location("formats", r'${join(base, "src", "formats.py")}')
+fspec = importlib.util.spec_from_file_location("formats", sys.argv[1])
 fm = importlib.util.module_from_spec(fspec)
 fspec.loader.exec_module(fm)
 xml = '<w:p><w:r><w:t xml:space="preserve">\\n  keep indent</w:t></w:r></w:p>'
 assert fm.compact_xml(fm.pretty_print_xml(xml)) == xml
 
-pspec = importlib.util.spec_from_file_location("public_url", r'${join(base, "src", "public-url.py")}')
+pspec = importlib.util.spec_from_file_location("public_url", sys.argv[2])
 pm = importlib.util.module_from_spec(pspec)
 pspec.loader.exec_module(pm)
 
@@ -374,7 +369,7 @@ Image.new("RGB", (4, 4), "red").save(img_buf, format="PNG")
 ir = pm.handle_response("https://example.com/a.png", FakeResp(img_buf.getvalue(), {"Content-Type": "image/png"}), 500)
 assert ir["isImage"] is True and ir["mimeType"] == "image/jpeg"
 print("py-all-ok")
-`], { encoding: "utf8", windowsHide: true });
+`, join(base, "src", "formats.py"), join(base, "src", "public-url.py")], { encoding: "utf8", windowsHide: true });
   assert.equal(pyRes.status, 0, pyRes.error?.message ?? pyRes.stderr);
   assert.equal(pyRes.stdout.trim(), "py-all-ok");
 

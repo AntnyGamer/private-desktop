@@ -1,4 +1,75 @@
 #Requires -Version 7.2
+$script:PrivateBlockedByChatGptMessage = 'The private tunnel cannot start while the ChatGPT tunnel is running. Disconnect the ChatGPT tunnel first.'
+$script:ChatGptBlockedByPrivateMessage = 'The ChatGPT tunnel cannot start while the private tunnel is running. Disconnect the private tunnel first.'
+
+function Get-PrivateDesktopHash([string]$installRoot) {
+    $norm = [IO.Path]::GetFullPath($installRoot).TrimEnd('\').ToLowerInvariant()
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($norm)))
+}
+function Test-NamedMutexHeld([string]$name) {
+    $m = [Threading.Mutex]::new($false, $name)
+    try {
+        try { $free = $m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $free = $true }
+        if ($free) { try { $m.ReleaseMutex() } catch {}; return $false }
+        return $true
+    } finally { $m.Dispose() }
+}
+function Get-HelperProcessesByRole([string]$installRoot, [string]$role = 'host') {
+    $hostPath = Join-Path ([IO.Path]::GetFullPath($installRoot).TrimEnd('\')) '.runtime\PrivatePC-v2.exe'
+    $procs = @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    if (-not $procs.Count) { return @() }
+    $cmdById = @{}
+    try {
+        foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name = 'PrivatePC-v2.exe'" -ErrorAction Stop)) {
+            $cmdById[[int]$row.ProcessId] = [string]$row.CommandLine
+        }
+    } catch {}
+    $rolePattern = '(?i)^\s+' + [regex]::Escape($role) + '(?:\s|$)'
+    $fallbackPattern = '(?i)^(?:"[^"]*"|\S+)\s+' + [regex]::Escape($role) + '(?:\s|$)'
+    @($procs | Where-Object {
+        if ($_.PSObject.Properties['HasExited'] -and $_.HasExited) { return $false }
+        $procId = if ($_.PSObject.Properties['Id'] -and $null -ne $_.Id) { [int]$_.Id } else { $null }
+        $rawCmd = if ($null -ne $procId -and $cmdById.ContainsKey($procId)) { $cmdById[$procId] } else { $null }
+        if ($null -ne $rawCmd) {
+            $cmd = $rawCmd.Trim()
+            $exePrefix = if ($cmd.StartsWith('"' + $hostPath + '"', [StringComparison]::OrdinalIgnoreCase)) {
+                $cmd.Substring($hostPath.Length + 2)
+            } elseif ($cmd.StartsWith($hostPath, [StringComparison]::OrdinalIgnoreCase)) {
+                $cmd.Substring($hostPath.Length)
+            } else { $null }
+            if ($null -ne $exePrefix) { $exePrefix -match $rolePattern }
+            else { $cmd -match $fallbackPattern }
+        } else {
+            # Conservative match only for host helpers when command line cannot be inspected.
+            $role -eq 'host'
+        }
+    })
+}
+function Test-ChatGptTunnelActive([string]$installRoot) {
+    $hash = Get-PrivateDesktopHash $installRoot
+    if (Test-NamedMutexHeld "Local\PrivatePC-public-$hash") { return $true }
+    if (@(Get-HelperProcessesByRole $installRoot 'public').Count -gt 0) { return $true }
+    $statePath = Join-Path ([IO.Path]::GetFullPath($installRoot).TrimEnd('\')) '.runtime\public-console.dpapi'
+    if ([IO.File]::Exists($statePath) -and -not (Test-ReparsePath $statePath)) {
+        try {
+            $cipher = [IO.File]::ReadAllText($statePath).Trim()
+            if ($cipher.Length -gt 0 -and $cipher.Length -le 16384) {
+                $secure = $cipher | ConvertTo-SecureString
+                try { $meta = ([Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json -ErrorAction Stop) } finally { $secure.Dispose() }
+                $nodePid = [int]$meta.pid
+                if ($nodePid -gt 0) {
+                    $proc = Get-Process -Id $nodePid -ErrorAction SilentlyContinue
+                    if ($proc -and -not $proc.HasExited -and $proc.ProcessName -ieq 'node') {
+                        $expectedNode = Resolve-RuntimeNodeExe $installRoot
+                        if (-not $expectedNode -or -not $proc.Path -or $proc.Path -ieq $expectedNode) { return $true }
+                    }
+                }
+            }
+        } catch {}
+    }
+    return $false
+}
+
 function Get-DesktopUpdateAsset($assets, [bool]$publicBuild) {
     $assets | Where-Object {
         if ($publicBuild) { $_.name -eq 'private-desktop-windows.zip' }

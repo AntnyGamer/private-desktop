@@ -298,7 +298,6 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
     const markAlive = () => {
       awaitingPong = false;
       last = Date.now();
-      delay = 3000;
       schedulePing();
     };
 
@@ -351,6 +350,8 @@ export async function maintainLink(origin: string, link: Credential, stop: Abort
             active.add(id);
             try { reply = await perform(frame, limit); } catch { /* no local paths/errors over the wire */ }
             finally { active.delete(id); }
+          } else {
+            reply = { isError: true, content: [{ type: "text", text: "Computer busy. Wait for active requests to finish." }] };
           }
         } finally {
           clearTimeout(callTimer);

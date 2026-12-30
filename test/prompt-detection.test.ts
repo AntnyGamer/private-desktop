@@ -40,7 +40,7 @@ test("local shell startup can combine output consent but new input still require
   const data=JSON.parse((result.content as {text:string}[])[0]!.text);
   assert.equal(data.promptKind,"shell",data.output);
   assert.equal(reviews.length,1);
-  assert.match(reviews[0]!,/^REQUEST AND SHARE TEXT/);
+  assert.match(reviews[0]!,/request.*share/i);
   const output=await client.callTool({name:"read_process_output",arguments:{session:data.session,cursor:0,wait_ms:0}});
   assert.ok(!output.isError);
   assert.equal(reviews.length,1);

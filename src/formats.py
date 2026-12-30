@@ -464,7 +464,9 @@ def archive_request(a):
                     if info.flag_bits & 1 or (extracting and (info.external_attr >> 16) & 0o170000 == 0o120000):
                         raise ValueError("Encrypted or linked archive entry refused.")
                 else:
-                    name, size, folder = info.name.replace("\\", "/"), info.size, info.isdir()
+                    name, size, folder = info.name, info.size, info.isdir()
+                    if "\\" in name:
+                        raise ValueError("Unsafe archive entry.")
                     if not (folder or info.isfile()) or info.issym() or info.islnk() or info.isdev() or info.isfifo():
                         raise ValueError("Unsupported archive entry.")
                 validate(name, size)
@@ -829,13 +831,18 @@ def run(a):
                     rows_out = [[fmt_val(v) for v in row] for row in sheet.iter_rows(min_row=top,max_row=bottom,min_col=left,max_col=right,values_only=True)] if top<=bottom else []
                     return {"sheets": book.sheetnames, "sheet": sheet.title, "totalRows": sheet.max_row or 0, "totalColumns": sheet.max_column or 0, "rows": rows_out}
                 rows = a["rows"]
+                allow_formulas = bool(a.get("allow_formulas", False))
+                def safe_cell(val):
+                    if isinstance(val, str) and val.startswith("=") and not allow_formulas:
+                        raise ValueError("Formulas are disabled unless allow_formulas=true.")
+                    return val
                 if cell_range is None:
                     for row in sheet.iter_rows():
                         for cell in row:
                             cell.value = None
                     for y, row in enumerate(rows, 1):
                         for x, value in enumerate(row, 1):
-                            sheet.cell(y, x).value = value
+                            sheet.cell(y, x).value = safe_cell(value)
                 else:
                     left, top, right, bottom = spreadsheet_range(cell_range, 16384, 1048576)
                     expected_rows, expected_cols = bottom - top + 1, right - left + 1
@@ -844,7 +851,7 @@ def run(a):
                         raise ValueError(f"Content ({len(rows)}x{actual_cols}) overflows range {cell_range} ({expected_rows}x{expected_cols}). Nothing was written.")
                     for y, row in enumerate(rows, top):
                         for x, value in enumerate(row, left):
-                            sheet.cell(y, x).value = value
+                            sheet.cell(y, x).value = safe_cell(value)
                 book.save(out)
             finally:
                 book.close()

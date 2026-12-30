@@ -4,6 +4,8 @@ from urllib.parse import urlsplit, urljoin
 
 def allowed_ip(value):
     address = ipaddress.ip_address(value)
+    if address.version == 6 and address not in ipaddress.IPv6Network("2000::/3"):
+        return False
     return address.is_global and not address.is_multicast and not address.is_reserved and not address.is_unspecified and not address.is_loopback and not address.is_link_local and not getattr(address, "ipv4_mapped", None)
 
 def read_body_bounded(stream, encoding, limit, max_compressed_bytes=8*1024*1024):
@@ -88,19 +90,29 @@ def handle_response(url, response, max_bytes):
         data, truncated = read_body_bounded(response, encoding, 8 * 1024 * 1024)
         if truncated:
             raise ValueError("Remote image exceeded size limit.")
+        import warnings
         from PIL import Image
-        with Image.open(io.BytesIO(data)) as img:
-            orig_w, orig_h = img.size
-            rgb = img.convert("RGB")
-            rgb.thumbnail((1200, 1200))
-            pw, ph = rgb.size
-            for q in (75, 50, 30):
-                buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=q, optimize=True)
-                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                if len(b64) <= 115000:
-                    return {"url": url, "status": response.status, "contentType": content_type, "isImage": True, "mimeType": "image/jpeg", "width": orig_w, "height": orig_h, "previewWidth": pw, "previewHeight": ph, "image": b64}
-            raise ValueError("Image preview exceeds limit.")
+        Image.MAX_IMAGE_PIXELS = 30_000_000
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as img:
+                orig_w, orig_h = img.size
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    rgb = bg
+                else:
+                    rgb = img.convert("RGB")
+                rgb.thumbnail((1200, 1200))
+                pw, ph = rgb.size
+                for q in (75, 50, 30):
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                    if len(b64) <= 115000:
+                        return {"url": url, "status": response.status, "contentType": content_type, "isImage": True, "mimeType": "image/jpeg", "width": orig_w, "height": orig_h, "previewWidth": pw, "previewHeight": ph, "image": b64}
+                raise ValueError("Image preview exceeds limit.")
     raise ValueError("Only text, JSON, XML, PDF, and image responses are supported.")
 
 def read_url(url, max_bytes, unrestricted=False):
@@ -132,8 +144,8 @@ def read_url(url, max_bytes, unrestricted=False):
                 conn.close()
         if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
             raise ValueError("Public HTTPS URL only")
-        hostname=parsed.hostname.encode("idna").decode("ascii")
-        if hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home.arpa",".test",".lan",".invalid")):
+        hostname=parsed.hostname.encode("idna").decode("ascii").rstrip(".")
+        if not hostname or hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home.arpa",".test",".lan",".invalid")):
             raise ValueError("Local host refused")
         addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
         if not addresses or not all(allowed_ip(a[4][0]) for a in addresses):

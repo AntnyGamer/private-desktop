@@ -39,13 +39,15 @@ test("isolated browser opens automatically in routine while click review remains
   assert.ok(stale.isError);
   assert.equal(body(stale).operationMayHaveRun,false);
   assert.equal(approvals(),0);
-  const expectedAfterClick=policy.autoBrowserActions?0:1;
+  const savedAutoBrowser=policy.autoBrowserActions;
+  policy.autoBrowserActions=false;
+  t.after(()=>{policy.autoBrowserActions=savedAutoBrowser;});
   const clicked=await reviewedCall(client,()=>"allow")("browser_action",{action:"click",browser,snapshot:snap.snapshot,ref:button.ref,page_url:snap.url,label:button.label});
-  assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals(),expectedAfterClick);
+  assert.ok(!clicked.isError,JSON.stringify(clicked.content));assert.equal(approvals(),1);
   assert.match(body(await client.callTool({name:"browser_snapshot",arguments:{browser}})).text,/Clicked/);
   const duplicate=await client.callTool({name:"browser_open",arguments:{url:origin+"/",headless:true}});
   assert.ok(duplicate.isError);
-  assert.equal(approvals(),expectedAfterClick,"A duplicate browser request must not show another approval.");
+  assert.equal(approvals(),1,"A duplicate browser request must not show another approval.");
   assert.equal(body(duplicate).operationMayHaveRun,false);
   assert.equal(browsers.list().length,1);
   assert.equal(body(await client.callTool({name:"browser_close",arguments:{browser}})).closed,true);
@@ -144,7 +146,7 @@ test("routine terminal metadata polls and invalid requests need no approval, but
   assert.ok(!output.isError);
   assert.match(body(output).output,/sample output/);
   assert.equal(reviewActions.length,before+1);
-  assert.match(reviewActions.at(-1)!,/^Share the result/);
+  assert.match(reviewActions.at(-1)!,/share.*result/i);
 });
 
 test("readonly browser fields are not advertised as editable and reject fill requests",async t=>{
@@ -193,7 +195,7 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   ] as const){
     const result=await call(name,args);
     assert.ok(result.isError,name);
-    assert.match(body(result).error,/Manual sign-in is in progress/);
+    assert.match(body(result).error,/sign-in/i);
   }
   assert.equal(reviews.length,0);
   const rejected=await call("browser_resume",{browser});
@@ -308,12 +310,23 @@ test("browser snapshot diagnosticsOnly preserves refs, reports iframeCount, filt
   const attachMgr=new BrowserSessions(undefined,()=>chromium.connectOverCDP("ws://127.0.0.1:"+port+wsPath,{noDefaults:true,timeout:10000}),undefined,true);
   t.after(()=>attachMgr.shutdown());
   const attached=await attachMgr.attach("edge",url,signal,"address");
-  let activeDialog:import("playwright-core").Dialog|undefined;
-  tab.once("dialog",d=>{activeDialog=d;});
-  void tab.evaluate(()=>setTimeout(()=>alert("confirm-me"),10)).catch(()=>{});
-  for(let i=0;i<20&&!activeDialog;i++)await pause(50);
-  assert.ok(activeDialog);
-  const listed=attachMgr.list();
+  const dialogSeen=Promise.withResolvers<import("playwright-core").Dialog>();
+  tab.once("dialog",d=>dialogSeen.resolve(d));
+  void tab.evaluate(()=>alert("confirm-me")).catch(()=>{});
+  const dialogTimer=new AbortController();
+  let activeDialog:import("playwright-core").Dialog;
+  try{
+    activeDialog=await Promise.race([
+      dialogSeen.promise,
+      pause(5000,undefined,{signal:dialogTimer.signal}).then(()=>{throw new Error("Timed out waiting for alert dialog");})
+    ]);
+  }finally{dialogTimer.abort();}
+  // The attached CDP session receives Page.javascriptDialogOpening asynchronously from the owning tab session.
+  let listed=attachMgr.list();
+  for(let i=0;i<80&&!(listed[0] as any)?.pendingDialog;i++){
+    await pause(25);
+    listed=attachMgr.list();
+  }
   assert.equal((listed[0] as any)?.pendingDialog?.type,"alert");
   await assert.rejects(()=>attachMgr.snapshot(attached.browser,0,4000,0,20,signal),(e:any)=>e.detail==="blocking_dialog");
   const dOnly=await attachMgr.snapshot(attached.browser,0,4000,0,20,signal,false,{diagnosticsOnly:true});

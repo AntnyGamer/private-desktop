@@ -122,7 +122,8 @@ async function main() {
 
     const suggestedName = nameInput || (probe?.hostname ? suggestDeviceName(probe.hostname) : suggestDeviceName(host));
     const resolvedHost = probe?.host ?? host;
-    const resolvedInstall = probe?.install ?? (installInput ? installInput.replaceAll("\\", "/").replace(/\/+$/, "") : "");
+    // Persist install only when explicitly supplied so auto-detected peers stay upgrade-safe.
+    const explicitInstall = installInput ? installInput.replaceAll("\\", "/").replace(/\/+$/, "") : "";
 
     const existing = await peers();
     const id = generateDeviceId(suggestedName, existing.map(p => p.id));
@@ -130,7 +131,7 @@ async function main() {
       id,
       name: suggestedName,
       host: resolvedHost,
-      ...(resolvedInstall ? { install: resolvedInstall } : {})
+      ...(explicitInstall ? { install: explicitInstall } : {})
     };
     const updated = await savePeers([...existing, entry]);
     return {

@@ -1,5 +1,5 @@
 // This process runs as the authenticated SSH user on the target PC.
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { descriptor, unprotect } from "./peer.ts";
 import { forwardToBridge, PEER_MAX_REQUEST_BYTES, peerRpcSchema, PeerRpcError } from "./peer-rpc.ts";
 import { z } from "zod";
@@ -28,8 +28,13 @@ try {
 
   let rawDescriptor: string;
   try {
+    const st = await lstat(descriptor);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 32768) {
+      throw new PeerRpcError("peer_auth_failed", "Peer endpoint file is invalid.");
+    }
     rawDescriptor = await readFile(descriptor, "utf8");
   } catch (err: any) {
+    if (err instanceof PeerRpcError) throw err;
     if (err?.code === "ENOENT") {
       throw new PeerRpcError("peer_not_running", "Peer launcher is not running on this PC.");
     }

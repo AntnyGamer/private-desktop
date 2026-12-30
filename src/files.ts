@@ -397,7 +397,7 @@ export async function readBatch(paths:string[],signal:AbortSignal,partial:boolea
   for(const [i,path] of paths.entries()){
     try{
       const p=file(path,!read);
-      const dir=p===root?root:dirname(p);
+      const dir=(p===root?root:dirname(p)).toLowerCase();
       const group=entries.get(dir)??[];
       group.push({p,path,i});entries.set(dir,group);
     }catch(e){failure(i,e);}
@@ -611,7 +611,7 @@ async function writeTempAndCommit(target:string,data:Buffer,expectedStamp:string
 const encodeMoveLine=(p:string,to:string,directory:boolean)=>
   (directory?"1":"0")+"|"+Buffer.from(p,"utf8").toString("base64")+"|"+Buffer.from(to,"utf8").toString("base64")+"\n";
 function batchMover(signal?:AbortSignal):{move:Mover;close:()=>void}{
-  const child=spawn(helper,["move-stream"],{windowsHide:true,signal});
+  const child=spawn(helper,["move-stream"],{windowsHide:true,env,signal});
   const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
   child.stderr.resume();child.stdin.on("error",()=>{});child.on("error",()=>{});
   return {
@@ -633,7 +633,11 @@ function batchMover(signal?:AbortSignal):{move:Mover;close:()=>void}{
     },
     close:()=>{
       try{child.stdin.end();}catch{}
-      try{if(child.exitCode===null&&child.signalCode===null&&!child.stdin.writable)child.kill();}catch{}
+      if(child.exitCode===null&&child.signalCode===null){
+        const killTimer=setTimeout(()=>{try{if(child.exitCode===null&&child.signalCode===null)child.kill();}catch{}},1500);
+        killTimer.unref();
+        child.once("exit",()=>clearTimeout(killTimer));
+      }
     }
   };
 }
@@ -771,7 +775,10 @@ export async function browse(path:string, query:string|undefined, contents:boole
         };
         for await (const entry of await opendir(dir,{bufferSize:128})) {
           signal.throwIfAborted();
-          if (++scanned>50000 || Date.now()>deadline) {truncated=true;return true;}
+          if (++scanned>50000 || Date.now()>deadline) {
+            if(await drainEntries())return true;
+            truncated=true;return true;
+          }
           if (entry.isSymbolicLink()) {skipped++;continue;}
           if (entry.isDirectory() && excluded.has(entry.name.toLowerCase())) continue;
           if (!contents && !needle && unrestricted && entry.isFile() && seen < offset) { seen++; continue; }
@@ -1170,13 +1177,14 @@ export async function replaceInFiles(opts:ReplaceInFilesOptions,signal:AbortSign
     },signal);
   }
   const stats:ScanStats={scanned:0,skipped:0,oversize:0};
-  const jsOnlyRegex=useRegex&&/\(\?<[=!]|\\[1-9]|\(\?[=!]/.test(opts.query);
+  const jsOnlyRegex=useRegex&&/\(\?<[=!]|\\[1-9]|\\k<|\(\?[=!]/.test(opts.query);
   const candidatePaths:string[]=[];
   const seenCandidates=new Set<string>();
   const scanCap=jsOnlyRegex?Math.min(500,maxFiles*10):maxFiles;
-  const complete=await scanMatches(opts.path,jsOnlyRegex?".":opts.query,!jsOnlyRegex,signal,stats,{
+  const complete=await scanMatches(opts.path,jsOnlyRegex?"\\A":opts.query,true,signal,stats,{
     extensions:opts.extensions,globs:opts.globs,excludeGlobs:opts.exclude_globs,excludeDirectories:opts.exclude_directories,
-    caseSensitive,regex:useRegex,includeHidden:opts.include_hidden,maxFileMiB:opts.max_file_mib??2
+    caseSensitive,regex:useRegex,includeHidden:opts.include_hidden,maxFileMiB:opts.max_file_mib??2,
+    ...(jsOnlyRegex?{alternatives:[]}:{})
   },row=>{
     const hitPath=(row as {path?:string}).path;
     if(typeof hitPath!=="string")return true;
@@ -1274,7 +1282,7 @@ export function computeUnifiedDiff(textA:string,textB:string,labelA:string,label
   const midA=linesA.slice(prefix,linesA.length-suffix);
   const midB=linesB.slice(prefix,linesB.length-suffix);
   if(midA.length===0&&midB.length===0){
-    return {changed:true,lineEndingOnly:true,added:0,removed:0,truncated:false,diff:""};
+    return {changed:true,lineEndingOnly:textA.replace(/\r\n/g,"\n")===textB.replace(/\r\n/g,"\n")&&textA!==textB,added:0,removed:0,truncated:false,diff:""};
   }
   let ops:DiffOp[]|null=myersDiff(midA,midB,prefix,2000);
   let truncated=false,cellTruncated=false;
@@ -1437,7 +1445,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
   const needles=[query,...(filters.alternatives??[])];
   const maxMatches=(filters.resultLimit??maxSearchLimit)+1;
   const explicitTarget=Boolean(filters.extensions?.length||filters.globs?.length);
-  const wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>documentExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
+  let wantDocs=contents&&Boolean(filters.officeSearch)&&(filters.includeOffice===true||Boolean(filters.extensions?.some(e=>documentExtensions.has(e.toLowerCase())))||Boolean(filters.globs?.some(g=>/\.(?:xlsx?|xlsm|docx|pdf)\b/i.test(g))));
   const requestedMiB=filters.maxFileMiB??defaultSearchMiB;
   const officeCap=Math.min(requestedMiB,policy.editMiB)*1024*1024;
   const docCap=(ext:string)=>ext===".pdf"?Math.min(requestedMiB,Math.max(policy.editMiB,32))*1024*1024:officeCap;
@@ -1575,22 +1583,44 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
       return true;
     }
     if(hasLineBreakNeedle){
-      if(matchAt(text)<0)return true;
-      let lineNumber=1;
-      const before:string[]=[];
-      for(let pos=0;pos<text.length;){
-        if(lineNumber%4096===0){await yieldIO();signal.throwIfAborted();}
-        const nl=text.indexOf("\n",pos),end=nl<0?text.length:nl;
-        const line=text.slice(pos,end).replace(/\r$/,"");
-        const at=matchAt(line);
-        if(at>=0){
-          const start=Math.max(0,at-100);
-          if(!onMatch({path:name,line:lineNumber,column:at+1,text:line.slice(start,start+350),snippetStartColumn:start+1,
-            ...(context?{before:[...before],after:collectAfter(text,nl,context)}:{})}))return false;
+      const alts=filters.alternatives??[];
+      const needles=[query,...alts];
+      const ciRx=filters.caseSensitive?undefined:new RegExp(needles.map(escapeRegex).join("|"),"giu");
+      const findNext=(startPos:number):number=>{
+        if(ciRx){
+          ciRx.lastIndex=startPos;
+          const m=ciRx.exec(text);
+          return m?m.index:-1;
         }
-        if(context){before.push(line.slice(0,350));if(before.length>context)before.shift();}
-        if(nl<0)break;
-        pos=nl+1;lineNumber++;
+        let best=-1;
+        for(const n of needles){
+          const idx=text.indexOf(n,startPos);
+          if(idx>=0&&(best<0||idx<best))best=idx;
+        }
+        return best;
+      };
+      let pos=0,lineNumber=1,lineStart=0;
+      while(pos<text.length){
+        const hit=findNext(pos);
+        if(hit<0)break;
+        let scan=lineStart;
+        while(scan<hit){
+          const nl=text.indexOf("\n",scan);
+          if(nl<0||nl>=hit)break;
+          lineNumber++;
+          lineStart=nl+1;
+          scan=lineStart;
+        }
+        if(lineNumber%4096===0){await yieldIO();signal.throwIfAborted();}
+        const nl=text.indexOf("\n",lineStart),end=nl<0?text.length:nl;
+        const line=text.slice(lineStart,end).replace(/\r$/,"");
+        const col=hit-lineStart;
+        const start=Math.max(0,col-100);
+        if(!onMatch({path:name,line:lineNumber,column:col+1,text:line.slice(start,start+350),snippetStartColumn:start+1,
+          ...(context?{before:collectBefore(text,lineStart,context),after:collectAfter(text,nl,context)}:{})}))return false;
+        const nextNl=text.indexOf("\n",hit);
+        if(nextNl<0)break;
+        pos=nextNl+1;
       }
       return true;
     }
@@ -1837,11 +1867,13 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
       if(meta.isDoc)return {kind:"office",name:item.name,b:data,officeExt:meta.ext};
       return classifyContentBuffer(item.name,data);
     }finally{
-      await h.close();
-      if(reserved){
-        budget.used-=reserved;
-        const wake=budget.waiters.splice(0);
-        for(const fn of wake)fn();
+      try{await h.close();}
+      finally{
+        if(reserved){
+          budget.used-=reserved;
+          const wake=budget.waiters.splice(0);
+          for(const fn of wake)fn();
+        }
       }
     }
   };
@@ -1945,6 +1977,7 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
     if(!initialStat.isDirectory()){
       if(!initialStat.isFile())reject("Search path must be a regular file or directory.");
       if(!contents)reject("Search path is a file, not a directory. Set in_content=true to search inside it.");
+      if(filters.officeSearch&&documentExtensions.has(extname(initial).toLowerCase()))wantDocs=true;
       stats.scanned=1;
       const completed=await reader.use(dirname(initial),async()=>{
         if(!await drainContentQueue([{p:initial,name:workspacePath(initial)}]))return false;
@@ -2010,14 +2043,14 @@ export async function scanMatches(path:string,query:string,contents:boolean,sign
               contentQueue.push({p,name});
               if(contentDue() && !await drainContent())return false;
             }
-          } catch(e) {if(signal.aborted) throw e;stats.skipped++;}
+          } catch(e) {if(signal.aborted) throw e;noteSkip(stats,classifySkip(e));}
         }
         if((!unrestrictedScan||contentDue())&&!await drainContent())return false;
         return flushNames();
       }).catch(e=>{
         if(signal.aborted||dir===initial||!canSkipDirectory(e))throw e;
         pendingNames.length=0;
-        stats.skipped++;
+        noteSkip(stats,classifySkip(e));
         return true;
       });
       if(!completed)return false;

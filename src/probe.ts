@@ -89,7 +89,7 @@ export async function createProbe(audit: Audit) {
       } catch {
         audit("cleanup.file_skipped");
       } finally {
-        await slot.handle.close();
+        await slot.handle.close().catch(() => {});
       }
     }
     if (await sameDirectory()) await rmdir(directory).catch(() => audit("cleanup.directory_skipped"));

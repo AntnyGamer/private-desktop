@@ -311,6 +311,9 @@ function Wait-ForProcessExit([int]$pidToWait, [long]$ticksToWait) {
     } catch [ArgumentException] {}
 }
 function Stop-InstallationProcesses {
+    if (Test-ChatGptTunnelActive $installRoot) {
+        throw 'Disconnect the ChatGPT tunnel before updating.'
+    }
     $task = Get-OwnScheduledTask
     $wasRunning = [bool]($task -and $task.State -in @('Running','Queued'))
     if ($wasRunning) {
@@ -490,11 +493,12 @@ try {
         Write-Journal 'rolled_back' $restoredVer 'Manual rollback completed.'
         if (Test-Path -LiteralPath $lastErrorPath) { Remove-Item -LiteralPath $lastErrorPath -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $checkCachePath) { Remove-Item -LiteralPath $checkCachePath -Force -ErrorAction SilentlyContinue }
-        if ($wasRunning -or $Reconnect) {
+        $reconnected = $false
+        if (($wasRunning -or $Reconnect) -and -not (Test-ChatGptTunnelActive $installRoot)) {
             $t = Get-OwnScheduledTask
-            if ($t -and $t.State -ne 'Disabled') { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
+            if ($t -and $t.State -ne 'Disabled') { Start-ScheduledTask -TaskName $taskName -TaskPath '\'; $reconnected = $true }
         }
-        Write-Result ([pscustomobject]@{ ok=$true; action='rollback'; version=$restoredVer; reconnected=($wasRunning -or $Reconnect) })
+        Write-Result ([pscustomobject]@{ ok=$true; action='rollback'; version=$restoredVer; reconnected=$reconnected })
         Start-ManagerIfRequested
         return
     }
@@ -542,11 +546,12 @@ try {
                 Remove-Item -LiteralPath $manifest.stageDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             if (Test-Path -LiteralPath $checkCachePath) { Remove-Item -LiteralPath $checkCachePath -Force -ErrorAction SilentlyContinue }
-            if ($wasRunning -or $Reconnect) {
+            $reconnected = $false
+            if (($wasRunning -or $Reconnect) -and -not (Test-ChatGptTunnelActive $installRoot)) {
                 $t = Get-OwnScheduledTask
-                if ($t -and $t.State -ne 'Disabled') { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
+                if ($t -and $t.State -ne 'Disabled') { Start-ScheduledTask -TaskName $taskName -TaskPath '\'; $reconnected = $true }
             }
-            Write-Result ([pscustomobject]@{ ok=$true; action='update'; previousVersion=$prevVer; version=$targetVer; reconnected=($wasRunning -or $Reconnect) })
+            Write-Result ([pscustomobject]@{ ok=$true; action='update'; previousVersion=$prevVer; version=$targetVer; reconnected=$reconnected })
             Start-ManagerIfRequested
             return
         } catch {
@@ -566,7 +571,7 @@ try {
                 Write-Journal 'failed' $targetVer "Update failed before modifying files: $errMsg"
                 Write-AtomicFile $lastErrorPath "Update to v$targetVer failed before modifying files: $errMsg"
             }
-            if ($wasRunning -or $Reconnect) {
+            if (($wasRunning -or $Reconnect) -and -not (Test-ChatGptTunnelActive $installRoot)) {
                 $t = Get-OwnScheduledTask
                 if ($t -and $t.State -ne 'Disabled') { Start-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue }
             }

@@ -20,7 +20,9 @@ export async function runPipeResult(program:string,args:string[],input:string|Bu
     let size=0,errSize=0,overflow=false,spawnError:NodeJS.ErrnoException|undefined;
     child.stdout.on("data",(chunk:Buffer)=>{
       size+=chunk.length;
-      if(size>max){overflow=true;child.kill();}
+      if(size>max){
+        if(!overflow){overflow=true;child.kill();}
+      }
       else if(!overflow)chunks.push(chunk);
     });
     child.stderr.on("data",(chunk:Buffer)=>{

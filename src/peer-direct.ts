@@ -489,7 +489,7 @@ export async function pairDirectPeer(
       };
     } catch (err) {
       if (err instanceof DirectPeerError) {
-        if (err.fatal) throw err;
+        if (err.fatal || !err.preSend) throw err;
         lastError = err;
         continue;
       }
@@ -611,9 +611,13 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
   const controlSecretHash = sha256Base64Url(controlSecret);
   let controllers = await options.loadControllers();
   let controllerWrites: Promise<void> = Promise.resolve();
-  const persistControllers = () => {
-    const snapshot = controllers.map(c => ({ ...c }));
-    const next = controllerWrites.then(() => options.saveControllers(snapshot));
+  const mutateControllers = (update: (current: PairedControllerRecord[]) => PairedControllerRecord[]) => {
+    const next = controllerWrites.then(async () => {
+      const updated = update(controllers);
+      if (updated === controllers) return;
+      await options.saveControllers(updated.map(c => ({ ...c })));
+      controllers = updated;
+    });
     controllerWrites = next.catch(() => {});
     return next;
   };
@@ -684,23 +688,32 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         return;
       }
       const raw = await readBody(req, 16_384);
-      const body = raw.trim() ? JSON.parse(raw) : {};
+      if (stopped) {
+        sendJson(res, 503, { code: "peer_stopping", error: "Peer is shutting down." });
+        return;
+      }
+      let body: any;
+      try {
+        body = raw.trim() ? JSON.parse(raw) : {};
+      } catch {
+        sendJson(res, 400, { code: "invalid_request", error: "Invalid JSON control payload." });
+        return;
+      }
       if (url === "/control/status") {
         sendJson(res, 200, getStatus());
         return;
       }
       if (url === "/control/new-code") {
-        const next = issuePairingCode();
-        sendJson(res, 200, { ...getStatus(), ...next });
+        issuePairingCode();
+        sendJson(res, 200, getStatus());
         return;
       }
       if (url === "/control/revoke") {
-        if (body?.all === true) {
-          controllers = [];
-        } else if (typeof body?.controllerId === "string") {
-          controllers = controllers.filter(c => c.id !== body.controllerId);
-        }
-        await persistControllers();
+        await mutateControllers(current => body?.all === true
+          ? []
+          : typeof body?.controllerId === "string"
+            ? current.filter(c => c.id !== body.controllerId)
+            : current);
         sendJson(res, 200, getStatus());
         return;
       }
@@ -721,6 +734,10 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
       }
       const pairing = activePairing;
       const raw = await readBody(req, 4096);
+      if (stopped) {
+        sendJson(res, 503, { code: "peer_stopping", error: "Peer is shutting down." });
+        return;
+      }
       if (activePairing !== pairing || Date.now() >= pairing.expiresAt) {
         sendJson(res, 410, { code: "pairing_expired", error: "Pairing code expired or already used." });
         return;
@@ -743,6 +760,10 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         sendJson(res, 401, { code: "pairing_rejected", error: "Invalid pairing code." });
         return;
       }
+      if (controllers.length >= 32) {
+        sendJson(res, 409, { code: "controller_limit", error: "Controller capacity reached." });
+        return;
+      }
       // Consume immediately so every pairing code is strictly single-use.
       activePairing = undefined;
       const controllerId = randomBytes(12).toString("base64url");
@@ -753,12 +774,15 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
         tokenHash: sha256Base64Url(token),
         pairedAt: new Date().toISOString()
       };
-      if (controllers.length >= 32) {
+      let capacityHit = false;
+      await mutateControllers(current => {
+        if (current.length >= 32) { capacityHit = true; return current; }
+        return [...current, record];
+      });
+      if (capacityHit) {
         sendJson(res, 409, { code: "controller_limit", error: "Controller capacity reached." });
         return;
       }
-      controllers.push(record);
-      await persistControllers();
       sendJson(res, 200, {
         version: options.version,
         name: options.deviceName,
@@ -787,8 +811,9 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
       const now = Date.now();
       if (now - lastTouchWrite > 60_000) {
         lastTouchWrite = now;
-        matched.lastSeenAt = new Date(now).toISOString();
-        void persistControllers().catch(() => {});
+        const stamp = new Date(now).toISOString();
+        const touchId = matched.id;
+        void mutateControllers(current => current.map(c => c.id === touchId ? { ...c, lastSeenAt: stamp } : c)).catch(() => {});
       }
       const raw = await readBody(req, PEER_MAX_REQUEST_BYTES);
       let rpcReq;
@@ -855,10 +880,20 @@ export async function startDirectPeerServer(options: DirectServerOptions): Promi
     if (closing) return closing;
     stopped = true;
     activePairing = undefined;
-    closing = new Promise<void>(resolve => {
-      server.close(() => resolve());
+    closing = (async () => {
+      const closed = new Promise<void>(resolve => { server.close(() => resolve()); });
+      await controllerWrites.catch(() => {});
+      // Let completed control/pair responses flush before closing remaining keep-alive sockets.
+      await new Promise<void>(resolve => setImmediate(resolve));
       server.closeAllConnections?.();
-    });
+      await closed;
+      let pendingWrites = controllerWrites;
+      while (true) {
+        await pendingWrites.catch(() => {});
+        if (pendingWrites === controllerWrites) break;
+        pendingWrites = controllerWrites;
+      }
+    })();
     return closing;
   };
 

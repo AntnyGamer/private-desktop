@@ -4,18 +4,29 @@ $ErrorActionPreference = 'Stop'
 if (($Unattended -and ($ManualReview -or $TrustedSession -or $UnrestrictedSession)) -or ($ManualReview -and ($TrustedSession -or $UnrestrictedSession)) -or ($TrustedSession -and $UnrestrictedSession)){throw 'Choose one launch mode.'}
 if (($TrustedSession -or $UnrestrictedSession) -and -not $Desktop){throw 'Trusted and unrestricted sessions are available only for the desktop launcher.'}
 if ($Unattended -and -not $Desktop) {throw 'Unattended mode is for the reviewed desktop only.'}
-$installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
+. (Join-Path $PSScriptRoot 'scripts\lib\Common.ps1')
+$installRoot=[IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
+$installHash=Get-PrivateDesktopHash $installRoot
+$gate=[Threading.Mutex]::new($false,"Local\PrivatePC-tunnel-gate-$installHash")
 $mutex=[Threading.Mutex]::new($false,"Local\PrivatePC-$installHash")
 $acquired=$false
 $previousEncoding=[Console]::OutputEncoding
 try {
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
-if(-not $acquired){throw 'This installation already has a launcher running.'}
-$hostPath=Join-Path $PSScriptRoot '.runtime\PrivatePC-v2.exe'
+$gateHeld=$false
+try {
+    try{$gateHeld=$gate.WaitOne(5000)}catch [Threading.AbandonedMutexException]{$gateHeld=$true}
+    if(-not $gateHeld){throw 'Another tunnel startup is already in progress. Try again in a moment.'}
+    if(Test-ChatGptTunnelActive $installRoot){throw $script:PrivateBlockedByChatGptMessage}
+    try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
+    if(-not $acquired){throw 'This installation already has a launcher running.'}
+} finally {
+    if($gateHeld){try{$gate.ReleaseMutex()}catch{}}
+    $gate.Dispose()
+}
 $until=[DateTime]::UtcNow.AddSeconds(5)
 do {
-    $remaining=@(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
+    $remaining=@(Get-HelperProcessesByRole $installRoot 'host')
     if($remaining.Count){Start-Sleep -Milliseconds 200}
 } while($remaining.Count -and [DateTime]::UtcNow -lt $until)
 if($remaining.Count){throw 'Previous Private Desktop helper is still running. Close its launcher before reconnecting.'}
@@ -81,7 +92,6 @@ if ($Desktop) {
     $info.ArgumentList.Add([string]$PID)
     $info.ArgumentList.Add([string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks))
 } else {
-    . (Join-Path $PSScriptRoot 'scripts\lib\Common.ps1')
     $info.FileName = Resolve-RuntimeNodeExe $PSScriptRoot
     if (-not $info.FileName) { throw 'Private Node.js runtime unavailable. Run Setup-Private-Desktop.cmd to repair.' }
     $info.ArgumentList.Add('src/start.ts')

@@ -52,7 +52,9 @@ test("PDF reading and rendering support a document larger than the default edit 
   const {execFile}=await import("node:child_process");
   const {promisify}=await import("node:util");
   const {stat}=await import("node:fs/promises");
-  const {base,env}=await import("../src/local.ts");
+  const {base,env,policy}=await import("../src/local.ts");
+  const pdfReadFloor=Math.max(policy.editMiB,32)*1024*1024;
+  const targetBytes=policy.editMiB<32?Math.min((policy.editMiB+1)*1024*1024,pdfReadFloor-65536):9*1024*1024;
   const folder="large-pdf-"+randomUUID(),path=folder+"/large.pdf",absolute=join(root,path);
   await mkdir(join(root,folder));
   t.after(()=>rm(join(root,folder),{recursive:true,force:true}));
@@ -63,12 +65,13 @@ test("PDF reading and rendering support a document larger than the default edit 
     "w=PdfWriter()",
     "p=w.add_blank_page(width=612,height=792)",
     "stream=DecodedStreamObject()",
-    "stream.set_data(b'%'+b'a'* (9*1024*1024)+b'\\n')",
+    "stream.set_data(b'%'+b'a'*int(sys.argv[2])+b'\\n')",
     "p[NameObject('/Contents')]=w._add_object(stream)",
     "w.write(sys.argv[1])"
   ].join("\n");
-  await promisify(execFile)(join(base,".runtime","formats-env","Scripts","python.exe"),["-I","-c",script,absolute],{env,windowsHide:true,timeout:15000});
-  assert.ok((await stat(absolute)).size>8*1024*1024);
+  await promisify(execFile)(join(base,".runtime","formats-env","Scripts","python.exe"),["-I","-c",script,absolute,String(targetBytes)],{env,windowsHide:true,timeout:30000});
+  const pdfSize=(await stat(absolute)).size;
+  assert.ok(pdfSize>(policy.editMiB<32?policy.editMiB:8)*1024*1024);
   const signal=AbortSignal.timeout(30000);
   const result=await formatOp(path,"pdf","read",{offset:0,limit:1},signal) as {total:number;pages:{noExtractableText:boolean}[]};
   assert.equal(result.total,1);

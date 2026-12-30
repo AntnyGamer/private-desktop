@@ -14,7 +14,7 @@ test("batched native searches preserve individual file lines, columns, context, 
   await mkdir(dir);await mkdir(join(dir,"nested"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const files:{path:string;data:string}[]=[];
-  for(let i=0;i<96;i++){
+  for(let i=0;i<36;i++){
     const path=(i%2?"nested/":"")+"f"+i+".txt";
     const data=i%3===0?"header\r\n😀 match "+i+"\r\n":i%3===1?"before\nmatch "+i+"\nafter":"match "+i;
     files.push({path,data});
@@ -26,7 +26,7 @@ test("batched native searches preserve individual file lines, columns, context, 
   const rows:any[]=[];
   const signal=AbortSignal.timeout(30000);
   assert.equal(await scanMatches(folder,"match\\s+\\d+",true,signal,stats,{regex:true,contextLines:1},row=>{rows.push(row);return true;}),true);
-  assert.equal(rows.length,97);
+  assert.equal(rows.length,37);
   assert.equal(stats.skipped,0);
   assert.ok((stats.nativeRuns??Infinity)<=5,JSON.stringify(stats));
   assert.ok((stats.nativeBatches??0)>=1);

@@ -71,3 +71,4 @@ rl.on("line",line=>{
 });
 rl.on("close",()=>{if(!ended)fail();});
 process.stdin.on("error",fail);
+process.stdout.on("error",fail);
