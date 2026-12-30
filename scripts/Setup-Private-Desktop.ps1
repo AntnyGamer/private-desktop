@@ -14,10 +14,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot 'lib\Common.ps1')
 $installRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run setup as a standard, non-elevated Windows user.'
-}
+$identity = Assert-StandardUser 'Run setup as a standard, non-elevated Windows user.'
 if (-not [Environment]::Is64BitProcess -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::X64) {
     throw 'Private Desktop currently requires x64 Windows and x64 PowerShell 7.2 or newer.'
 }

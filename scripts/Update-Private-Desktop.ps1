@@ -448,9 +448,7 @@ function Start-ManagerIfRequested {
     }
 }
 
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run updates as a standard, non-elevated Windows user.'
-}
+$null = Assert-StandardUser 'Run updates as a standard, non-elevated Windows user.'
 
 if ($CheckOnly) {
     $info = Get-UpdateInfo (-not $Force)

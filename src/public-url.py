@@ -115,6 +115,28 @@ def handle_response(url, response, max_bytes):
                 raise ValueError("Image preview exceeds limit.")
     raise ValueError("Only text, JSON, XML, PDF, and image responses are supported.")
 
+def fetch_once(conn, url, parsed, max_bytes, accept, unrestricted):
+    try:
+        target=(parsed.path or "/")+("?" + parsed.query if parsed.query else "")
+        conn.request("GET",target,headers={"Accept":accept,"Accept-Encoding":"gzip, deflate, identity","User-Agent":"PrivatePC/2"})
+        with conn.getresponse() as response:
+            if response.status in (301,302,303,307,308):
+                location=response.getheader("Location")
+                if not location: raise ValueError("Invalid redirect")
+                return urljoin(url,location), None
+            if unrestricted:
+                content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
+                encoding=response.getheader("Content-Encoding","").lower().strip()
+                if content_type=="application/pdf" or content_type.startswith("image/"):
+                    return None, handle_response(url,response,max_bytes)
+                data,truncated=read_body_bounded(response,encoding,max_bytes)
+                return None, {"url":url,"status":response.status,"contentType":content_type,"truncated":truncated,"text":data.decode("utf-8",errors="replace")}
+            if not (200 <= response.status < 300):
+                raise ValueError(f"HTTP {response.status} response.")
+            return None, handle_response(url, response, max_bytes)
+    finally:
+        conn.close()
+
 def read_url(url, max_bytes, unrestricted=False):
     for _ in range(10 if unrestricted else 4):
         parsed=urlsplit(url)
@@ -125,72 +147,48 @@ def read_url(url, max_bytes, unrestricted=False):
             port=parsed.port or (443 if parsed.scheme=="https" else 80)
             conn=(http.client.HTTPSConnection(hostname,port,timeout=15,context=ssl._create_unverified_context())
                   if parsed.scheme=="https" else http.client.HTTPConnection(hostname,port,timeout=15))
-            try:
-                target=(parsed.path or "/")+("?" + parsed.query if parsed.query else "")
-                conn.request("GET",target,headers={"Accept":"*/*","Accept-Encoding":"gzip, deflate, identity","User-Agent":"PrivatePC/2"})
-                with conn.getresponse() as response:
-                    if response.status in (301,302,303,307,308):
-                        location=response.getheader("Location")
-                        if not location: raise ValueError("Invalid redirect")
-                        url=urljoin(url,location)
-                        continue
-                    content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
-                    encoding=response.getheader("Content-Encoding","").lower().strip()
-                    if content_type=="application/pdf" or content_type.startswith("image/"):
-                        return handle_response(url,response,max_bytes)
-                    data,truncated=read_body_bounded(response,encoding,max_bytes)
-                    return {"url":url,"status":response.status,"contentType":content_type,"truncated":truncated,"text":data.decode("utf-8",errors="replace")}
-            finally:
-                conn.close()
-        if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
-            raise ValueError("Public HTTPS URL only")
-        hostname=parsed.hostname.encode("idna").decode("ascii").rstrip(".")
-        if not hostname or hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home",".home.arpa",".test",".lan",".invalid")):
-            raise ValueError("Local host refused")
-        addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
-        if not addresses or not all(allowed_ip(a[4][0]) for a in addresses):
-            raise ValueError("Nonpublic destination refused")
-        # Pin checked public IPs (preferring IPv4 on dual-stack hosts) and fall back across up to 4 unique addresses; TLS still authenticates the requested hostname.
-        seen_addr = set()
-        ordered = []
-        for candidate in [a for a in addresses if a[0] == socket.AF_INET] + [a for a in addresses if a[0] != socket.AF_INET]:
-            key = (candidate[0], candidate[4][0], candidate[4][1])
-            if key in seen_addr:
-                continue
-            seen_addr.add(key)
-            ordered.append(candidate)
-            if len(ordered) >= 4:
-                break
-        class PinnedHTTPS(http.client.HTTPSConnection):
-            def connect(self):
-                last_err = None
-                for addr in ordered:
-                    sock = socket.socket(addr[0], addr[1], addr[2])
-                    sock.settimeout(5)
-                    try:
-                        sock.connect(addr[4])
-                        self.sock = self._context.wrap_socket(sock, server_hostname=hostname)
-                        self.sock.settimeout(10)
-                        return
-                    except BaseException as err:
-                        sock.close()
-                        last_err = err
-                raise last_err if last_err is not None else OSError("Upstream connection failed")
-        conn=PinnedHTTPS(hostname,443,timeout=10,context=ssl.create_default_context())
-        try:
-            target=(parsed.path or "/")+("?" + parsed.query if parsed.query else "")
-            conn.request("GET",target,headers={"Accept":"text/*, application/json, application/xml, application/pdf, image/*","Accept-Encoding":"gzip, deflate, identity","User-Agent":"PrivatePC/2"})
-            with conn.getresponse() as response:
-                if response.status in (301,302,303,307,308):
-                    location=response.getheader("Location")
-                    if not location: raise ValueError("Invalid redirect")
-                    url=urljoin(url,location)
+            next_url, result = fetch_once(conn, url, parsed, max_bytes, "*/*", True)
+        else:
+            if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
+                raise ValueError("Public HTTPS URL only")
+            hostname=parsed.hostname.encode("idna").decode("ascii").rstrip(".")
+            if not hostname or hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home",".home.arpa",".test",".lan",".invalid")):
+                raise ValueError("Local host refused")
+            addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
+            if not addresses or not all(allowed_ip(a[4][0]) for a in addresses):
+                raise ValueError("Nonpublic destination refused")
+            # Pin checked public IPs (preferring IPv4 on dual-stack hosts) and fall back across up to 4 unique addresses; TLS still authenticates the requested hostname.
+            seen_addr = set()
+            ordered = []
+            for candidate in [a for a in addresses if a[0] == socket.AF_INET] + [a for a in addresses if a[0] != socket.AF_INET]:
+                key = (candidate[0], candidate[4][0], candidate[4][1])
+                if key in seen_addr:
                     continue
-                if not (200 <= response.status < 300):
-                    raise ValueError(f"HTTP {response.status} response.")
-                return handle_response(url, response, max_bytes)
-        finally:
-            conn.close()
+                seen_addr.add(key)
+                ordered.append(candidate)
+                if len(ordered) >= 4:
+                    break
+            class PinnedHTTPS(http.client.HTTPSConnection):
+                def connect(self):
+                    last_err = None
+                    for addr in ordered:
+                        sock = socket.socket(addr[0], addr[1], addr[2])
+                        sock.settimeout(5)
+                        try:
+                            sock.connect(addr[4])
+                            self.sock = self._context.wrap_socket(sock, server_hostname=hostname)
+                            self.sock.settimeout(10)
+                            return
+                        except BaseException as err:
+                            sock.close()
+                            last_err = err
+                    raise last_err if last_err is not None else OSError("Upstream connection failed")
+            conn=PinnedHTTPS(hostname,443,timeout=10,context=ssl.create_default_context())
+            next_url, result = fetch_once(conn, url, parsed, max_bytes, "text/*, application/json, application/xml, application/pdf, image/*", False)
+        if next_url is not None:
+            url = next_url
+            continue
+        return result
     raise ValueError("Redirect limit")
 if __name__=="__main__":
     try:

@@ -210,6 +210,13 @@ function Resolve-RuntimeNodeExe([string]$installRoot, [switch]$PinnedOnly) {
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
         Select-Object -First 1
 }
+function Assert-StandardUser([string]$message = 'Run as a standard user.') {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ([Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw $message
+    }
+    return $id
+}
 function Assert-OwnTaskStrict([object]$check, [string]$repairHint = 'Rerun Setup-Private-Desktop.ps1 -Repair to recover the stale task.') {
     switch ($check.Status) {
         'unknown_owner' { throw 'Cannot confirm task ownership; no action taken.' }

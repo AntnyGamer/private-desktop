@@ -5,8 +5,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'lib\Common.ps1')
 $installRoot = [IO.Path]::GetFullPath((Split-Path -Parent (Split-Path -Parent $PSScriptRoot))).TrimEnd('\')
 $exe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
+$identity=Assert-StandardUser
 $taskName='Private PC - reviewed connection'
 $keyPath=Join-Path $installRoot '.runtime\connection-profile.dpapi'
 $oldPath=Join-Path $installRoot '.runtime\unattended-key.dpapi'

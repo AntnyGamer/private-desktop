@@ -8,8 +8,7 @@ $taskName='Private PC - reviewed connection'
 $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 $script=Join-Path $installRoot 'Start-Probe.ps1'
 $arguments='-NoLogo -NoProfile -File "'+$script+'" -Desktop -Unattended'
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
+$identity=Assert-StandardUser
 if(-not $Action){
     $Action=Read-Host 'Choose Status, Start, Stop, Restart, or EnableStartup'
     if($Action -notin @('Status','Start','Stop','Restart','EnableStartup')){return}

@@ -2,11 +2,8 @@
 [CmdletBinding()]
 param([switch]$CreateShortcuts,[switch]$UpdateStaleShortcuts,[switch]$Force)
 $ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Build Private Desktop as your normal, non-elevated Windows user.'
-}
 . (Join-Path $PSScriptRoot 'lib\Common.ps1')
+$null = Assert-StandardUser 'Build Private Desktop as your normal, non-elevated Windows user.'
 $root = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $root '.runtime'
 New-Item -Path $runtime -ItemType Directory -Force | Out-Null

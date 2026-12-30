@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {mkdir,rm,copyFile,writeFile,readFile,mkdtemp,symlink} from "node:fs/promises";
+import {mkdir,rm,readdir,copyFile,writeFile,readFile,mkdtemp,symlink} from "node:fs/promises";
 import {join} from "node:path";
 import {homedir} from "node:os";
 import {pathToFileURL} from "node:url";
@@ -17,11 +17,9 @@ test("configured drives and aliases allow ordinary absolute paths but protect se
   const zodLink=join(app,"node_modules","zod");
   await symlink(join(base,"node_modules","zod"),zodLink,"junction");
   t.after(async()=>{await rm(zodLink,{force:true}).catch(()=>{});await rm(dir,{recursive:true,force:true});});
-  await copyFile(join(base,"src","local.ts"),join(app,"src","local.ts"));
-  await copyFile(join(base,"src","redact.ts"),join(app,"src","redact.ts"));
-  await copyFile(join(base,"src","env.ts"),join(app,"src","env.ts"));
-  await copyFile(join(base,"src","settings-policy.ts"),join(app,"src","settings-policy.ts"));
-  await copyFile(join(base,"src","runtime-config.ts"),join(app,"src","runtime-config.ts"));
+  for(const name of await readdir(join(base,"src"))){
+    if(name.endsWith(".ts"))await copyFile(join(base,"src",name),join(app,"src",name));
+  }
   const drive=dir[0]!.toUpperCase();
   await writeFile(join(app,"settings.json"),JSON.stringify({...policy,root:"Workspace",ordinaryDrives:[drive],additionalRoots:{extra}}));
   const m=await import(pathToFileURL(join(app,"src","local.ts")).href);
