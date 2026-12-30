@@ -11,7 +11,7 @@ import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import { base, root, file, helper, closeGuardPool } from "./local.ts";
 import { desktop } from "./desktop.ts";
-import { protect, unprotect, atomicWriteText } from "./peer.ts";
+import { protect, readProtectedJson, atomicWriteText } from "./peer.ts";
 import { createConsoleLogger, readBoundedPreference, readLogLevelPreference, shouldUseColor } from "./presentation.ts";
 import { publicConsolePipeName, startPublicControlPipe, type PublicControlServer } from "./public-control.ts";
 import { authorization, credential, maintainLink, msUntilUtcMidnight, parseRetryAfter, quotaExhaustedRe, userAgent } from "./public-link.ts";
@@ -79,8 +79,7 @@ const consoleLogger = createConsoleLogger({
 
 let links: Link[] = [];
 try {
-  const encrypted = await readFile(store, "utf8");
-  links = z.array(record).max(12).parse(JSON.parse(await unprotect(encrypted, AbortSignal.timeout(5000))));
+  links = z.array(record).max(12).parse(await readProtectedJson(store, AbortSignal.timeout(5000)));
 } catch (e: any) {
   if (e?.code !== "ENOENT") throw e;
 }

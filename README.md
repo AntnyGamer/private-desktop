@@ -6,6 +6,11 @@ Private Desktop is a local Windows MCP server connected to a private OpenAI tunn
 
 For the separate pre-release ChatGPT directory build, see [public distribution and verification](docs/public.md). The normal private installation requires no new service.
 
+## Version 2.0.2
+
+- **Storage optimizations:** Extended `Optimize-FormatsVenv` to safely prune unreferenced `reportlab\graphics`, `reportlab\fonts`, `PIL\_imagingft*.pyd`, and `PIL\_imagingcms*.pyd` (~6.0 MB saved per install), and extended `Optimize-NodeModules` on pure-ESM runtime-only installs to prune redundant sibling `*.cjs` files and unreferenced `zod\v3` (~2.8 MB saved).
+- **Shared helpers & consolidation:** Extracted `windows/Shared.cs` (install hash, manager instance suffix, mutex helpers, conflict messages) for `Helper.cs` and `Manager.cs`; added `Invoke-CscBuild`, `Assert-OwnTaskStrict`, and `Stop-TaskAndWait` in `scripts/lib/Common.ps1`; reused `Get-PrivateDesktopHash` in `Start-Private-PC-Peer.ps1`; fixed lexicographic `node-v*` sorting across `Common.ps1`, `Manager.ps1`, `Helper.cs`, and `runtime-config.ts`; added `readProtectedJson` in `src/peer.ts` (also hardening `public-host.ts` `chatgpt.dpapi` reads), `sha256Base64Url` in `src/runtime-config.ts`, and `readBoundedUtf8` in `src/peer-rpc.ts`; aligned `.home` blocking in `src/public-url.py`.
+
 ## Version 2.0.1
 
 - **Tunnel mutual exclusion:** Enforced single-tunnel operation per installation across `Helper.cs` (exit codes `10`/`11`), `Start-Probe.ps1` (with role-filtered helper checks), `Manager.ps1`, `Manager.cs`, `Manage-Private-Desktop.ps1`, `Setup-Private-Desktop.ps1`, and `Update-Private-Desktop.ps1` without silently disconnecting an active tunnel. Added a **ChatGPT → Disconnect** button, avoided auto-launching an idle empty ChatGPT console when zero accounts are linked, and restarted ChatGPT on settings save only when connected.

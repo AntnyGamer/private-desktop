@@ -145,7 +145,7 @@ def read_url(url, max_bytes, unrestricted=False):
         if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or not parsed.hostname or parsed.fragment:
             raise ValueError("Public HTTPS URL only")
         hostname=parsed.hostname.encode("idna").decode("ascii").rstrip(".")
-        if not hostname or hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home.arpa",".test",".lan",".invalid")):
+        if not hostname or hostname.lower()=="localhost" or hostname.lower().endswith((".local",".localhost",".internal",".home",".home.arpa",".test",".lan",".invalid")):
             raise ValueError("Local host refused")
         addresses=socket.getaddrinfo(hostname,443,type=socket.SOCK_STREAM)
         if not addresses or not all(allowed_ip(a[4][0]) for a in addresses):

@@ -606,7 +606,8 @@ function Get-RuntimeNodeExe {
     $rt = Join-Path $root '.runtime'
     if ([IO.Directory]::Exists($rt)) {
         $cand = Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
+            Where-Object { $_.Name -match '^node-v\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]($_.Name.Substring(6)) } -Descending |
             ForEach-Object { Join-Path $_.FullName 'node.exe' } |
             Where-Object { [IO.File]::Exists($_) } |
             Select-Object -First 1

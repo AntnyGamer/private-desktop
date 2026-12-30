@@ -395,8 +395,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private volatile bool autoCloseEligible;
     private readonly bool keepOpenOnLaunch;
     private int publicOnlineCount;
-    private const string PublicBlockedMessage = "The ChatGPT tunnel cannot start while the private tunnel is running. Disconnect the private tunnel first.";
-    private const string PrivateBlockedMessage = "The private tunnel cannot start while the ChatGPT tunnel is running. Disconnect the ChatGPT tunnel first.";
+    private const string PublicBlockedMessage = PrivateDesktopShared.MsgChatGptBlocked;
+    private const string PrivateBlockedMessage = PrivateDesktopShared.MsgPrivateBlocked;
     private bool PrivateTunnelActive { get { return running || managed || connecting.IsRunning; } }
     private bool ChatGptTunnelActive { get { return publicHostConnected || publicHostStarting || publicRunningFromStatus; } }
     private static readonly object[] ApprovalModeItems = new object[] {
@@ -1071,12 +1071,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         });
         return true;
     }
-    private static string InstallHashHex(string installPath)
-    {
-        string norm = Path.GetFullPath(installPath).TrimEnd('\\').ToLowerInvariant();
-        using (var sha = System.Security.Cryptography.SHA256.Create())
-            return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(norm))).Replace("-", "");
-    }
     private async Task<bool> StopPublicHostAsync()
     {
         int oldPid = publicConsolePid;
@@ -1100,18 +1094,11 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                     }
                 } catch {}
             } else if (nodeDone && !string.IsNullOrEmpty(installRoot)) {
-                string mutexName = "Local\\PrivatePC-public-" + InstallHashHex(installRoot);
+                string mutexName = "Local\\PrivatePC-public-" + PrivateDesktopShared.InstallHashHex(installRoot);
                 var deadline = DateTime.UtcNow.AddSeconds(6);
                 while (DateTime.UtcNow < deadline) {
                     try {
-                        using (var m = new System.Threading.Mutex(false, mutexName)) {
-                            bool got = false;
-                            try { got = m.WaitOne(0); } catch (System.Threading.AbandonedMutexException) { got = true; }
-                            if (got) {
-                                try { m.ReleaseMutex(); } catch {}
-                                break;
-                            }
-                        }
+                        if (!PrivateDesktopShared.IsMutexHeld(mutexName)) break;
                     } catch { break; }
                     System.Threading.Thread.Sleep(150);
                 }
@@ -3808,9 +3795,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     [STAThread] private static void Main(string[] args)
     {
         bool keepOpen = args != null && args.Any(a => string.Equals(a, "--keep-open", StringComparison.OrdinalIgnoreCase));
-        string suffix;
-        using (var sha = System.Security.Cryptography.SHA256.Create())
-            suffix = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Application.ExecutablePath.ToUpperInvariant()))).Replace('/', '_');
+        string suffix = PrivateDesktopShared.ManagerInstanceSuffix(Application.ExecutablePath);
         string name = @"Local\PrivateDesktopManager-" + suffix;
         bool first;
         using (var signal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, name + "-show"))

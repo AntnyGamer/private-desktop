@@ -17,13 +17,7 @@ if(-not $Action){
 $task=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if($task){
     $check=Test-OwnTaskStrict $task $installRoot $identity $exe
-    switch($check.Status){
-        'unknown_owner' { throw 'Cannot confirm task ownership; no action taken.' }
-        'other_user' { throw 'Task belongs to a different user; no action taken.' }
-        'other_live' { throw "Task belongs to another live installation at: $($check.OtherDir). No action taken." }
-        'other_stale' { throw "Task points to a missing installation folder: $($check.OtherDir). Rerun setup with -Repair to recover the stale task." }
-        'invalid' { throw 'Task does not match Private Desktop security requirements; no action taken.' }
-    }
+    Assert-OwnTaskStrict $check 'Rerun setup with -Repair to recover the stale task.'
 }
 if($Action -eq 'EnableStartup'){
     if($task){Write-Host 'Automatic startup is already registered.';return}
@@ -47,10 +41,7 @@ if($Action -in @('Start','Restart') -and (Test-ChatGptTunnelActive $installRoot)
 if($Action -in @('Stop','Restart') -and $task.State -in @('Running','Queued')){
     if((Read-Host 'Type STOP to disconnect this task and stop its active work') -cne 'STOP'){return}
     if($Action -eq 'Restart' -and (Test-ChatGptTunnelActive $installRoot)){throw $script:PrivateBlockedByChatGptMessage}
-    Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
-    $deadline=(Get-Date).AddSeconds(15)
-    do {Start-Sleep -Milliseconds 250;$task=Get-ScheduledTask -TaskName $taskName -TaskPath '\'} while($task.State -in @('Running','Queued') -and (Get-Date) -lt $deadline)
-    if($task.State -in @('Running','Queued')){throw 'Task is still running; no second launch attempted.'}
+    $task=Stop-TaskAndWait $taskName 15 'Task is still running; no second launch attempted.'
 }
 if($Action -in @('Start','Restart') -and $task.State -notin @('Running','Queued')){
     if(Test-ChatGptTunnelActive $installRoot){throw $script:PrivateBlockedByChatGptMessage}

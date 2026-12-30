@@ -19,13 +19,8 @@ if(Get-ScheduledTask -TaskName 'Private PC - reviewed peer' -TaskPath '\' -Error
 $existingTask=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if($existingTask){
     $check=Test-OwnTaskStrict $existingTask $installRoot $identity $exe
-    switch($check.Status){
-        'unknown_owner' { throw 'Cannot confirm existing startup task ownership.' }
-        'other_user' { throw 'A startup task with this name already belongs to another user.' }
-        'other_live' { throw "A startup task already exists for another live installation at: $($check.OtherDir)" }
-        'other_stale' { throw "A stale startup task points to a missing folder: $($check.OtherDir). Run scripts/Setup-Private-Desktop.ps1 -Repair to clean it up." }
-        default { throw 'Disable the existing startup task first.' }
-    }
+    Assert-OwnTaskStrict $check 'Run scripts/Setup-Private-Desktop.ps1 -Repair to clean it up.'
+    throw 'Disable the existing startup task first.'
 }
 function Register-PrivateStartup {
     $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'

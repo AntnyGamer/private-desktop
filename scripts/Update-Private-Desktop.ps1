@@ -318,15 +318,7 @@ function Stop-InstallationProcesses {
     $wasRunning = [bool]($task -and $task.State -in @('Running','Queued'))
     if ($wasRunning) {
         Write-Host 'Stopping active Private Desktop connection for update...'
-        Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
-        $until = [DateTime]::UtcNow.AddSeconds(15)
-        do {
-            Start-Sleep -Milliseconds 250
-            $task = Get-OwnScheduledTask
-        } while ($task -and $task.State -in @('Running','Queued') -and [DateTime]::UtcNow -lt $until)
-        if ($task -and $task.State -in @('Running','Queued')) {
-            throw 'The active Private Desktop connection did not stop in time.'
-        }
+        $task = Stop-TaskAndWait $taskName 15 'The active Private Desktop connection did not stop in time.'
     }
     $until = [DateTime]::UtcNow.AddSeconds(12)
     do {

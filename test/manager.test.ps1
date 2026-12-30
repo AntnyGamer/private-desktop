@@ -187,7 +187,7 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
             # Compiled Helper.cs must enforce mutexes directly (exit codes 10 and 11).
             $cscHelper = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
             $helperExe = Join-Path $dir '.runtime\PrivatePC-v2.exe'
-            & $cscHelper /nologo /target:exe /platform:x64 /optimize+ /r:System.Security.dll "/out:$helperExe" "$base\windows\Helper.cs"
+            & $cscHelper /nologo /target:exe /platform:x64 /optimize+ /r:System.Security.dll "/out:$helperExe" "$base\windows\Helper.cs" "$base\windows\Shared.cs"
             if ($LASTEXITCODE) { throw 'Helper.cs compilation failed during test.' }
             $pubMutex2 = [Threading.Mutex]::new($true, "Local\PrivatePC-public-$digest")
             try {
@@ -222,7 +222,7 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         } finally { $env:PRIVATE_MANAGER_FIXTURE = $oldFix }
     }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"
+    & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$base\windows\Shared.cs" "$PSScriptRoot\ManagerTests.cs"
     if ($LASTEXITCODE) { throw 'Manager test compilation failed.' }
     if($isAdmin){
         Write-Host 'Skipped WinForms UI checks: Private Desktop intentionally refuses elevated sessions.'

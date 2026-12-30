@@ -120,9 +120,7 @@ class Helper {
     // breakaway for child terminal processes.
     static bool FocusExistingManager(string app) {
         try {
-            string suffix;
-            using (var sha = System.Security.Cryptography.SHA256.Create())
-                suffix = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(app).ToUpperInvariant()))).Replace('/', '_');
+            string suffix = PrivateDesktopShared.ManagerInstanceSuffix(Path.GetFullPath(app));
             using (var existing = System.Threading.EventWaitHandle.OpenExisting(@"Local\PrivateDesktopManager-" + suffix + "-show")) {
                 existing.Set();
                 return true;
@@ -419,7 +417,7 @@ class Helper {
         if (File.Exists(preferred)) return preferred;
         try {
             var dirs = Directory.GetDirectories(runtimeDir, "node-v*");
-            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+            Array.Sort(dirs, (a, b) => PrivateDesktopShared.ParseNodeDirVersion(a).CompareTo(PrivateDesktopShared.ParseNodeDirVersion(b)));
             for (int i = dirs.Length - 1; i >= 0; i--) {
                 string candidate = Path.Combine(dirs[i], "node.exe");
                 if (File.Exists(candidate)) return candidate;
@@ -427,26 +425,16 @@ class Helper {
         } catch {}
         return preferred;
     }
-    const string MsgChatGptBlocked = "The ChatGPT tunnel cannot start while the private tunnel is running. Disconnect the private tunnel first.";
-    const string MsgPrivateBlocked = "The private tunnel cannot start while the ChatGPT tunnel is running. Disconnect the ChatGPT tunnel first.";
+    const string MsgChatGptBlocked = PrivateDesktopShared.MsgChatGptBlocked;
+    const string MsgPrivateBlocked = PrivateDesktopShared.MsgPrivateBlocked;
     static string ComputeInstallHash() {
-        string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..")).TrimEnd('\\');
-        using (var sha = System.Security.Cryptography.SHA256.Create())
-            return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "");
+        return PrivateDesktopShared.InstallHashHex(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
     }
     static bool TryWaitMutex(System.Threading.Mutex mutex, int timeoutMs) {
-        try { return mutex.WaitOne(timeoutMs); }
-        catch (System.Threading.AbandonedMutexException) { return true; }
+        return PrivateDesktopShared.TryWaitMutex(mutex, timeoutMs);
     }
     static bool IsMutexHeld(string name) {
-        using (var probe = new System.Threading.Mutex(false, name)) {
-            bool acquired = TryWaitMutex(probe, 0);
-            if (acquired) {
-                try { probe.ReleaseMutex(); } catch {}
-                return false;
-            }
-            return true;
-        }
+        return PrivateDesktopShared.IsMutexHeld(name);
     }
     // Atomically enforce mutual exclusion between the Private Tunnel ("host") and
     // ChatGPT relay console ("public") using a short-lived coordination gate.
