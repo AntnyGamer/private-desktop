@@ -1,7 +1,6 @@
 // Local stdin-JSON / stdout-JSON bridge invoked by Manager.ps1 so device pairing,
 // SSH auto-detection, status checks, and peer sharing share the exact TypeScript
 // implementation without duplicating crypto or error classification in PowerShell.
-import { lstat, readFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import {
   controlDescriptor,
@@ -9,10 +8,11 @@ import {
   peerRequest,
   peers,
   probeSshPeer,
+  readProtectedJson,
   savePeers,
-  savePeerToken,
-  unprotect
+  savePeerToken
 } from "./peer.ts";
+import { readBoundedUtf8 } from "./peer-rpc.ts";
 import {
   callLocalPeerControl,
   classifyDirectError,
@@ -30,23 +30,12 @@ import {
 } from "./peer-policy.ts";
 
 async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buf.length;
-    if (size > 524_288) throw new Error("Request too large.");
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks, size).toString("utf8");
+  return readBoundedUtf8(process.stdin, 524_288, () => new Error("Request too large."));
 }
 
 async function readControl(signal: AbortSignal): Promise<LocalControlDescriptor | undefined> {
   try {
-    const st = await lstat(controlDescriptor);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > 32768) return undefined;
-    const raw = await unprotect((await readFile(controlDescriptor, "utf8")).trim(), signal);
-    const parsed = JSON.parse(raw);
+    const parsed = await readProtectedJson<any>(controlDescriptor, signal);
     if (typeof parsed?.port === "number" && typeof parsed?.certPin === "string" && typeof parsed?.secret === "string") {
       return parsed as LocalControlDescriptor;
     }

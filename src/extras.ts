@@ -1,75 +1,46 @@
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import {EventEmitter,once} from "node:events";
 import { promisify } from "node:util";
 import { readFile, writeFile, unlink, lstat, statfs, opendir, mkdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, extname, dirname, relative, isAbsolute, basename } from "node:path";
 import { hostname, platform, arch, totalmem, freemem, uptime } from "node:os";
-import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry, setChildRef } from "./local.ts";
+import { base, env, helper, policy, reject, file, guard, Refusal, isUnrestricted, renameWithRetry } from "./local.ts";
 import { resolvePowerShell } from "./env.ts";
 import { binary, copyResolved, putBinary, makeTree, scanMatches, maxSearchLimit, documentExtensions, imageExtensions, type ScanStats } from "./files.ts";
 import { formatsPythonPath, sha256Hex } from "./runtime-config.ts";
 import { policySchema } from "./settings-policy.ts";
-import { runPipeResult } from "./process.ts";
+import { createIdleChildPool, runPipeResult, type PooledChild } from "./process.ts";
 
 const cap=policy.editMiB*1024*1024;
 const maxResponseBytes=Math.ceil(Math.max(cap,128*1024*1024)*4/3)+512000;
 const python=formatsPythonPath(base);
 const formatWorkerScript=join(base,"src","formats.py");
-const maxIdleFormatWorkers=2;
-const formatIdleMs=300_000;
 const formatRecycleCalls=200;
 const formatRecyclePayloadBytes=8*1024*1024;
-type FormatWorker={
-  child:ChildProcessWithoutNullStreams;
-  dead:boolean;
+type FormatWorker=PooledChild&{
   calls:number;
   buffer:Buffer;
-  timer?:ReturnType<typeof setTimeout>;
 };
-const idleFormatWorkers:FormatWorker[]=[];
-let formatPoolGen=0;
-function destroyFormatWorker(worker:FormatWorker){
-  worker.dead=true;
-  if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
-  try{worker.child.stdin.end();}catch{}
-  try{if(worker.child.exitCode===null&&worker.child.signalCode===null)worker.child.kill();}catch{}
-}
-function acquireFormatWorker():FormatWorker{
-  while(idleFormatWorkers.length){
-    const worker=idleFormatWorkers.pop()!;
-    if(worker.timer){clearTimeout(worker.timer);worker.timer=undefined;}
-    if(!worker.dead&&worker.child.exitCode===null&&worker.child.signalCode===null&&worker.child.stdin.writable){
-      setChildRef(worker.child,true);
-      return worker;
-    }
-    destroyFormatWorker(worker);
+const formatPool=createIdleChildPool<FormatWorker>({
+  maxIdle:2,
+  idleMs:300_000,
+  spawnWorker:()=>{
+    const child=spawn(python,["-I",formatWorkerScript,"--serve"],{cwd:base,env,windowsHide:true});
+    return {child,dead:false,calls:0,buffer:Buffer.alloc(0)};
   }
-  const child=spawn(python,["-I",formatWorkerScript,"--serve"],{cwd:base,env,windowsHide:true});
-  const worker:FormatWorker={child,dead:false,calls:0,buffer:Buffer.alloc(0)};
-  child.stderr.resume();
-  child.stdin.on("error",()=>{worker.dead=true;});
-  child.on("error",()=>{worker.dead=true;});
-  child.once("exit",()=>{worker.dead=true;});
-  return worker;
-}
-function releaseFormatWorker(worker:FormatWorker,recycle:boolean){
-  if(recycle||worker.dead||worker.calls>=formatRecycleCalls||idleFormatWorkers.length>=maxIdleFormatWorkers||worker.child.exitCode!==null||worker.child.signalCode!==null||!worker.child.stdin.writable||worker.buffer.length>0){
+});
+const destroyFormatWorker=formatPool.destroy;
+const acquireFormatWorker=formatPool.acquire;
+function releaseFormatWorker(worker:FormatWorker,recycle:boolean,gen:number){
+  if(recycle||worker.calls>=formatRecycleCalls||worker.buffer.length>0){
     destroyFormatWorker(worker);
     return;
   }
-  worker.timer=setTimeout(()=>{
-    const idx=idleFormatWorkers.indexOf(worker);
-    if(idx>=0)idleFormatWorkers.splice(idx,1);
-    destroyFormatWorker(worker);
-  },formatIdleMs);
-  worker.timer.unref();
-  setChildRef(worker.child,false);
-  idleFormatWorkers.push(worker);
+  formatPool.park(worker,gen);
 }
 export function closeFormatWorkers(){
-  formatPoolGen++;
-  for(const worker of idleFormatWorkers.splice(0))destroyFormatWorker(worker);
+  formatPool.closeAll();
 }
 async function runFormatWorker(payload:object,signal:AbortSignal,timeoutMs=45000){
   signal.throwIfAborted();
@@ -77,7 +48,7 @@ async function runFormatWorker(payload:object,signal:AbortSignal,timeoutMs=45000
   const timeout=AbortSignal.timeout(timeoutMs);
   const timeoutMessage="Document processing timed out after "+timeoutMs/1000+" seconds.";
   const combined=AbortSignal.any([signal,timeout]);
-  const gen=formatPoolGen;
+  const gen=formatPool.generation();
   const worker=acquireFormatWorker();
   let recycle=encoded.length>formatRecyclePayloadBytes;
   let failed=false;
@@ -149,7 +120,7 @@ async function runFormatWorker(payload:object,signal:AbortSignal,timeoutMs=45000
     if(e instanceof Refusal)throw e;
     reject("Document processing failed or exceeded limits. Check dependencies and file format.");
   }finally{
-    releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted||formatPoolGen!==gen);
+    releaseFormatWorker(worker,recycle||failed||signal.aborted||timeout.aborted,gen);
   }
 }
 export async function downscaleImage(buffer:Buffer,signal:AbortSignal,maxDimension=1200,previewFormat:"jpeg"|"png"="jpeg"){

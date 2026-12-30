@@ -34,6 +34,22 @@ export class PeerRpcError extends Error {
 export const PEER_MAX_REQUEST_BYTES = 480_000;
 export const PEER_MAX_RESPONSE_BYTES = 950_000;
 
+export async function readBoundedUtf8(
+  stream: AsyncIterable<string | Buffer | Uint8Array>,
+  maxBytes: number,
+  onOverflow: () => Error
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > maxBytes) throw onOverflow();
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, size).toString("utf8");
+}
+
 export async function forwardToBridge(
   endpoint: LoopbackBridgeEndpoint,
   req: PeerRpcRequest,

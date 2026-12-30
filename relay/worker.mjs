@@ -207,7 +207,7 @@ async function handleMcp(request, account, room) {
     const protocolVersion = supportedVersions.has(requested) ? requested : latestVersion;
     return rawJson(rpcResult(id, {
       protocolVersion, capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: "private-desktop", version: "2.0.1" }, instructions
+      serverInfo: { name: "private-desktop", version: "2.0.2" }, instructions
     }));
   }
   if (method === "ping") return rawJson(rpcResult(id, {}));

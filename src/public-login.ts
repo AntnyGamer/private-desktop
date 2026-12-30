@@ -1,8 +1,8 @@
 import { createServer } from "node:http";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { z } from "zod";
-import { sha256Hex } from "./runtime-config.ts";
+import { sha256Base64Url, sha256Hex } from "./runtime-config.ts";
 
 function callbackPage(ok: boolean) {
   const title = ok ? "Return to Private Desktop" : "Sign-in cancelled";
@@ -42,7 +42,7 @@ p{margin:0;color:var(--muted);font-size:.96rem}
 export async function login(origin: string, issuer: string, client_id: string, open: (url: string) => void) {
   const state = randomBytes(32).toString("base64url");
   const code_verifier = randomBytes(32).toString("base64url");
-  const code_challenge = createHash("sha256").update(code_verifier).digest("base64url");
+  const code_challenge = sha256Base64Url(code_verifier);
   const redirect_uri = "http://127.0.0.1:47833/callback";
   const abort = new AbortController();
   const timeout = setTimeout(() => abort.abort(new DOMException("Login timed out", "TimeoutError")), 180000);

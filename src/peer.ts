@@ -146,20 +146,25 @@ export async function savePeerToken(id: string, data: { controllerId: string; to
   await atomicWriteText(peerAuthPath(id), cipher);
 }
 
+export async function readProtectedJson<T = unknown>(filePath: string, signal: AbortSignal, maxBytes = 32768): Promise<T> {
+  const st = await lstat(filePath);
+  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) {
+    throw new Error("Invalid credential file.");
+  }
+  const cipher = await readFile(filePath, "utf8");
+  return JSON.parse(await unprotect(cipher.trim(), signal)) as T;
+}
+
 export async function loadPeerToken(id: string, signal: AbortSignal): Promise<{ controllerId: string; token: string; pairedAt?: string }> {
-  const path = peerAuthPath(id);
-  let cipher: string;
+  let parsed: any;
   try {
-    const st = await lstat(path);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > 32768) throw new Error("Invalid credential file.");
-    cipher = await readFile(path, "utf8");
+    parsed = await readProtectedJson(peerAuthPath(id), signal);
   } catch (e: any) {
     if (e?.code === "ENOENT") {
       throw new Error("Pairing credentials are missing for this device. Pair it again on the Devices tab.");
     }
     throw e;
   }
-  const parsed = JSON.parse(await unprotect(cipher.trim(), signal));
   if (typeof parsed?.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(parsed.token)) {
     throw new Error("Stored pairing credentials could not be read. Pair this device again on the Devices tab.");
   }

@@ -1,10 +1,10 @@
 #Requires -Version 7.2
 param([switch]$Unattended,[switch]$Trusted,[switch]$Routine,[switch]$SshOnly)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'scripts\lib\Common.ps1')
 if($Trusted -and $Routine){throw 'Choose either -Trusted or -Routine, not both.'}
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
-$installHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant())))
+$identity=Assert-StandardUser
+$installHash=Get-PrivateDesktopHash $PSScriptRoot
 $mutex=[Threading.Mutex]::new($false,"Local\PrivatePC-peer-$installHash")
 $acquired=$false
 $previousEncoding=[Console]::OutputEncoding

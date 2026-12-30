@@ -11,8 +11,8 @@ import {
   descriptor,
   identityDescriptor,
   protect,
-  serverConfigPath,
-  unprotect
+  readProtectedJson,
+  serverConfigPath
 } from "./peer.ts";
 import {
   DEFAULT_DIRECT_PORT,
@@ -44,7 +44,7 @@ async function openExclusiveDescriptor() {
     if (!st.isFile() || st.isSymbolicLink() || st.size > 32768) throw e;
     let alive = false;
     try {
-      const data = JSON.parse(await unprotect(await readFile(descriptor, "utf8"), AbortSignal.timeout(3000)));
+      const data = await readProtectedJson<{ url?: unknown }>(descriptor, AbortSignal.timeout(3000));
       const port = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/mcp$/.exec(String(data?.url ?? ""))?.[1];
       if (port && Number(port) <= 65535) alive = await isLoopbackListening(Number(port));
     } catch { alive = false; }
@@ -59,11 +59,7 @@ async function openExclusiveDescriptor() {
 
 async function loadOrCreateIdentity(): Promise<PeerIdentity> {
   try {
-    const st = await lstat(identityDescriptor);
-    if (st.isFile() && !st.isSymbolicLink() && st.size <= 32768) {
-      const raw = await unprotect((await readFile(identityDescriptor, "utf8")).trim(), AbortSignal.timeout(5000));
-      return verifyIdentity(JSON.parse(raw));
-    }
+    return verifyIdentity(await readProtectedJson(identityDescriptor, AbortSignal.timeout(5000)));
   } catch (e: any) {
     if (e?.code !== "ENOENT") {
       // Regenerate corrupt or unreadable state, but fail closed on symlinks.

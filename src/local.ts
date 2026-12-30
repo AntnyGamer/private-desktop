@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { lstat, rename } from "node:fs/promises";
@@ -9,6 +9,8 @@ import { backupCorruptSettings, blocked, validateSettings } from "./settings-pol
 import { buildRestrictedPath, buildTerminalEnv, getBaseSystemEnv } from "./env.ts";
 import { helperExePath, ripgrepDirPath } from "./runtime-config.ts";
 import { redactText } from "./redact.ts";
+import { createIdleChildPool, setChildRef, type PooledChild } from "./process.ts";
+export { setChildRef };
 
 const unrestrictedContext = new AsyncLocalStorage<boolean>();
 export function isUnrestricted(): boolean {
@@ -79,48 +81,20 @@ export async function renameWithRetry(from: string, to: string, budgetMs = 4000)
   }
 }
 const options = { windowsHide: true, env, cwd: resolve(base) };
-type GuardWorker = {
-  child: ChildProcessWithoutNullStreams;
+type GuardWorker = PooledChild & {
   lines: AsyncIterator<string>;
-  dead: boolean;
-  timer?: ReturnType<typeof setTimeout>;
 };
-const idleGuards: GuardWorker[] = [];
-const maxIdleGuards = 4;
-const guardIdleMs = 120_000;
-let guardPoolGen = 0;
-export function setChildRef(child: ChildProcessWithoutNullStreams, active: boolean) {
-  const fn = active ? "ref" : "unref";
-  child[fn]();
-  for (const stream of [child.stdin, child.stdout, child.stderr]) {
-    (stream as { ref?: () => void; unref?: () => void })[fn]?.();
+const guardPool = createIdleChildPool<GuardWorker>({
+  maxIdle: 4,
+  idleMs: 120_000,
+  spawnWorker: () => {
+    const child = spawn(helper, ["guard-stream"], options);
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+    return { child, lines, dead: false };
   }
-}
-function destroyGuard(worker: GuardWorker) {
-  worker.dead = true;
-  if (worker.timer) { clearTimeout(worker.timer); worker.timer = undefined; }
-  try { worker.child.stdin.end(); } catch {}
-  try { if (worker.child.exitCode === null && worker.child.signalCode === null) worker.child.kill(); } catch {}
-}
-function acquireGuard(): GuardWorker {
-  while (idleGuards.length) {
-    const worker = idleGuards.pop()!;
-    if (worker.timer) { clearTimeout(worker.timer); worker.timer = undefined; }
-    if (!worker.dead && worker.child.exitCode === null && worker.child.signalCode === null && worker.child.stdin.writable) {
-      setChildRef(worker.child, true);
-      return worker;
-    }
-    destroyGuard(worker);
-  }
-  const child = spawn(helper, ["guard-stream"], options);
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
-  const worker: GuardWorker = { child, lines, dead: false };
-  child.stderr.resume();
-  child.stdin.on("error", () => { worker.dead = true; });
-  child.on("error", () => { worker.dead = true; });
-  child.once("exit", () => { worker.dead = true; });
-  return worker;
-}
+});
+const destroyGuard = guardPool.destroy;
+const acquireGuard = guardPool.acquire;
 async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal, timeoutMs = 5000): Promise<string> {
   signal?.throwIfAborted();
   if (worker.dead || worker.child.exitCode !== null || worker.child.signalCode !== null || !worker.child.stdin.writable) {
@@ -147,14 +121,14 @@ async function sendGuard(worker: GuardWorker, line: string, signal?: AbortSignal
   }
 }
 async function releaseGuard(worker: GuardWorker) {
-  const gen = guardPoolGen;
-  if (worker.dead || idleGuards.length >= maxIdleGuards || worker.child.exitCode !== null || worker.child.signalCode !== null || !worker.child.stdin.writable) {
+  const gen = guardPool.generation();
+  if (!guardPool.canPark(worker, gen)) {
     destroyGuard(worker);
     return;
   }
   try {
     const reply = await sendGuard(worker, "", undefined, 1500);
-    if (reply !== "released" || worker.dead || guardPoolGen !== gen || idleGuards.length >= maxIdleGuards) {
+    if (reply !== "released" || !guardPool.canPark(worker, gen)) {
       destroyGuard(worker);
       return;
     }
@@ -162,18 +136,10 @@ async function releaseGuard(worker: GuardWorker) {
     destroyGuard(worker);
     return;
   }
-  worker.timer = setTimeout(() => {
-    const idx = idleGuards.indexOf(worker);
-    if (idx >= 0) idleGuards.splice(idx, 1);
-    destroyGuard(worker);
-  }, guardIdleMs);
-  worker.timer.unref();
-  setChildRef(worker.child, false);
-  idleGuards.push(worker);
+  guardPool.park(worker, gen);
 }
 export function closeGuardPool() {
-  guardPoolGen++;
-  for (const worker of idleGuards.splice(0)) destroyGuard(worker);
+  guardPool.closeAll();
 }
 // Reuse pooled guard helpers across directory steps without retaining a tree of
 // open handles or passing raw filesystem paths to ripgrep.

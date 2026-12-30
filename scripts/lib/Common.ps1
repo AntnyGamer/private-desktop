@@ -204,10 +204,83 @@ function Resolve-RuntimeNodeExe([string]$installRoot, [switch]$PinnedOnly) {
     if ($preferred -and (Test-Path -LiteralPath $preferred -PathType Leaf)) { return $preferred }
     $runtimeDir = Join-Path $installRoot '.runtime'
     return Get-ChildItem -LiteralPath $runtimeDir -Directory -Filter 'node-v*' -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
+        Where-Object { $_.Name -match '^node-v\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]($_.Name.Substring(6)) } -Descending |
         ForEach-Object { Join-Path $_.FullName 'node.exe' } |
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
         Select-Object -First 1
+}
+function Assert-StandardUser([string]$message = 'Run as a standard user.') {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ([Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw $message
+    }
+    return $id
+}
+function Assert-OwnTaskStrict([object]$check, [string]$repairHint = 'Rerun Setup-Private-Desktop.ps1 -Repair to recover the stale task.') {
+    switch ($check.Status) {
+        'unknown_owner' { throw 'Cannot confirm task ownership; no action taken.' }
+        'other_user' { throw 'Task belongs to a different user; no action taken.' }
+        'other_live' { throw "Task belongs to another live installation at: $($check.OtherDir). No action taken." }
+        'other_stale' { throw "Task points to a missing installation folder: $($check.OtherDir). $repairHint" }
+        'invalid' { throw 'Task does not match Private Desktop security requirements; no action taken.' }
+    }
+}
+function Stop-TaskAndWait([string]$taskName, [int]$timeoutSeconds = 15, [string]$timeoutMessage = 'Task is still running; no second launch attempted.') {
+    Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
+    do {
+        Start-Sleep -Milliseconds 250
+        $t = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    } while ($t -and $t.State -in @('Running','Queued') -and [DateTime]::UtcNow -lt $deadline)
+    if ($t -and $t.State -in @('Running','Queued')) { throw $timeoutMessage }
+    return $t
+}
+function Invoke-CscBuild {
+    param(
+        [Parameter(Mandatory)][string]$Target,
+        [Parameter(Mandatory)][string]$Marker,
+        [Parameter(Mandatory)][string[]]$HashPaths,
+        [Parameter(Mandatory)][string]$TempDir,
+        [Parameter(Mandatory)][string]$TempPrefix,
+        [Parameter(Mandatory)][string[]]$CscArgs,
+        [string]$Label = 'binary',
+        [switch]$Force
+    )
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $cscInfo = [IO.FileInfo]::new($csc)
+    $hashParts = foreach ($p in $HashPaths) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash }
+    $hashParts += "$($cscInfo.Length):$($cscInfo.LastWriteTimeUtc.Ticks)"
+    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($hashParts -join '|'))))
+    if (-not $Force -and (Test-Path -LiteralPath $Target -PathType Leaf) -and [IO.File]::Exists($Marker) -and ([IO.File]::ReadAllText($Marker).Trim() -ceq $fingerprint)) {
+        Write-Host "$Label is already up to date."
+        return $false
+    }
+    Get-ChildItem -LiteralPath $TempDir -File -Filter "$TempPrefix*.exe" -ErrorAction SilentlyContinue | Where-Object {
+        $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-15)
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
+    $temp = Join-Path $TempDir ($TempPrefix + [Guid]::NewGuid().ToString('N') + '.exe')
+    try {
+        & $csc ('/out:' + $temp) @CscArgs
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temp -PathType Leaf)) {
+            throw "Could not compile $Label."
+        }
+        $moved = $false
+        for ($attempt = 1; $attempt -le 6 -and -not $moved; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $Target) { [IO.File]::Move($temp, $Target, $true) } else { [IO.File]::Move($temp, $Target) }
+                $moved = $true
+            } catch [IO.IOException] {
+                if ($attempt -eq 6) { throw "Could not replace $Label because it is in use. Close the Private Desktop window and retry." }
+                Start-Sleep -Milliseconds (250 * $attempt)
+            }
+        }
+        [IO.File]::WriteAllText($Marker, $fingerprint)
+        Write-Host "Built $Label."
+        return $true
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
 }
 function Remove-SupersededRuntimeDirs([string]$installRoot) {
     $runtime = Join-Path $installRoot '.runtime'
@@ -583,6 +656,41 @@ function Optimize-NodeModules([string]$installRoot, [switch]$OmitTypes) {
             if ((Test-Path -LiteralPath $typesDir -PathType Container) -and -not (Test-ReparsePath $typesDir)) {
                 Remove-Item -LiteralPath $typesDir -Recurse -Force -ErrorAction SilentlyContinue
             }
+            # Remove redundant sibling .cjs files inside pure-ESM packages when exports resolve import targets
+            # exclusively outside .cjs and no .mjs/.js file in the package references .cjs.
+            if ($pkg['type'] -ceq 'module') {
+                $impTargets = @(Get-PackageImportTargets $pkg | ForEach-Object { $_.Replace('\', '/') -replace '^\./', '' })
+                $hasNonCjsTarget = $false
+                $impUsesCjs = $false
+                foreach ($t in $impTargets) {
+                    if ($t -match '\.cjs$') { $impUsesCjs = $true; break }
+                    if (-not $t.Contains('*') -and [IO.File]::Exists((Join-Path $dir ($t.Replace('/', '\'))))) { $hasNonCjsTarget = $true }
+                }
+                if ($hasNonCjsTarget -and -not $impUsesCjs) {
+                    $esmFiles = @(Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.mjs','.js') -and -not (Test-ReparsePath $_.FullName) })
+                    $refsCjs = $esmFiles.Count -gt 0 -and [bool](Select-String -LiteralPath $esmFiles.FullName -Pattern '\.cjs\b' -Quiet -ErrorAction SilentlyContinue)
+                    if (-not $refsCjs) {
+                        Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.cjs' -ErrorAction SilentlyContinue | Where-Object {
+                            -not (Test-ReparsePath $_.FullName)
+                        } | Remove-Item -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+    }
+    # Prune zod/v3 legacy compat directory on runtime-only installs when nothing in src/ or sibling packages imports it.
+    if ($OmitTypes) {
+        $zodV3 = Join-Path $nodeModules 'zod\v3'
+        if ((Test-Path -LiteralPath $zodV3 -PathType Container) -and -not (Test-ReparsePath $zodV3)) {
+            $srcTs = @(Get-ChildItem -LiteralPath (Join-Path $installRoot 'src') -File -Filter '*.ts' -ErrorAction SilentlyContinue)
+            $sibJs = @(Get-ChildItem -LiteralPath $nodeModules -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+                $_.Extension -in @('.js','.mjs','.cjs') -and -not $_.FullName.StartsWith((Join-Path $nodeModules 'zod') + '\', [StringComparison]::OrdinalIgnoreCase) -and -not (Test-ReparsePath $_.FullName)
+            })
+            $scanList = @($srcTs.FullName) + @($sibJs.FullName)
+            $v3Used = $scanList.Count -gt 0 -and [bool](Select-String -LiteralPath $scanList -Pattern 'zod/v3' -Quiet -ErrorAction SilentlyContinue)
+            if (-not $v3Used) {
+                Remove-Item -LiteralPath $zodV3 -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -784,6 +892,39 @@ function Optimize-FormatsVenv([string]$installRoot, [switch]$KeepPip, [switch]$S
     Get-ChildItem -LiteralPath $sitePackages -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
         $_.Extension -in @('.h', '.pxi', '.pyx') -and -not (Test-ReparsePath $_.FullName)
     } | Remove-Item -Force -ErrorAction SilentlyContinue
+    # Prune unused reportlab.graphics, reportlab.fonts, and optional PIL codec/font extensions when unreferenced.
+    $srcPyFiles = @(Get-ChildItem -LiteralPath (Join-Path $installRoot 'src') -File -Filter '*.py' -ErrorAction SilentlyContinue)
+    $rlDir = Join-Path $sitePackages 'reportlab'
+    if ((Test-Path -LiteralPath (Join-Path $rlDir 'platypus') -PathType Container) -and -not (Test-ReparsePath $rlDir)) {
+        $rlGraphics = Join-Path $rlDir 'graphics'
+        if ((Test-Path -LiteralPath $rlGraphics -PathType Container) -and -not (Test-ReparsePath $rlGraphics)) {
+            $rlCheck = @($srcPyFiles.FullName)
+            foreach ($sub in @('platypus','pdfgen','pdfbase')) {
+                $sp = Join-Path $rlDir $sub
+                if (Test-Path -LiteralPath $sp -PathType Container) {
+                    $rlCheck += @(Get-ChildItem -LiteralPath $sp -Recurse -File -Filter '*.py' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                }
+            }
+            $gfxUsed = $rlCheck.Count -gt 0 -and [bool](Select-String -LiteralPath $rlCheck -Pattern 'reportlab\.graphics|from\s+reportlab\s+import\s+.*\bgraphics\b' -Quiet -ErrorAction SilentlyContinue)
+            if (-not $gfxUsed) { Remove-Item -LiteralPath $rlGraphics -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        $rlFonts = Join-Path $rlDir 'fonts'
+        if ((Test-Path -LiteralPath $rlFonts -PathType Container) -and -not (Test-ReparsePath $rlFonts) -and
+            [IO.File]::Exists((Join-Path $rlDir 'pdfbase\_fontdata.py'))) {
+            $fontsUsed = $srcPyFiles.Count -gt 0 -and [bool](Select-String -LiteralPath $srcPyFiles.FullName -Pattern 'TTFont|DarkGarden|Vera|reportlab\.fonts|from\s+reportlab\s+import\s+.*\bfonts\b' -Quiet -ErrorAction SilentlyContinue)
+            if (-not $fontsUsed) { Remove-Item -LiteralPath $rlFonts -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    $pilDir = Join-Path $sitePackages 'PIL'
+    if ((Test-Path -LiteralPath $pilDir -PathType Container) -and -not (Test-ReparsePath $pilDir) -and
+        @(Get-ChildItem -LiteralPath $pilDir -File -Filter '_imaging.*.pyd' -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (-not ($srcPyFiles.Count -gt 0 -and [bool](Select-String -LiteralPath $srcPyFiles.FullName -Pattern '\b(ImageFont|ImageDraw|truetype)\b' -Quiet -ErrorAction SilentlyContinue))) {
+            Get-ChildItem -LiteralPath $pilDir -File -Filter '_imagingft*.pyd' -ErrorAction SilentlyContinue | Where-Object { -not (Test-ReparsePath $_.FullName) } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        if (-not ($srcPyFiles.Count -gt 0 -and [bool](Select-String -LiteralPath $srcPyFiles.FullName -Pattern '\bImageCms\b' -Quiet -ErrorAction SilentlyContinue))) {
+            Get-ChildItem -LiteralPath $pilDir -File -Filter '_imagingcms*.pyd' -ErrorAction SilentlyContinue | Where-Object { -not (Test-ReparsePath $_.FullName) } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    }
     $pipDir = Join-Path $sitePackages 'pip'
     if (Test-Path -LiteralPath $pipDir -PathType Container) {
         $canUninstallPip = $false
