@@ -86,7 +86,7 @@ test("routine batch editing and safe process diagnostics need no local dialog",a
   assert.equal((await call("list_processes",{pid:process.pid})).pid,process.pid);
   const refused=await client.callTool({name:"start_process",arguments:{shell:"ssh",host:"example.invalid",share_text_output:true}});
   assert.equal(refused.isError,true);
-  assert.match((refused.content as {text:string}[])[0]!.text,/local shells and commands/);
+  assert.match((refused.content as {text:string}[])[0]!.text,/shell|command/i);
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 });
 

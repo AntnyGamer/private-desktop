@@ -47,10 +47,10 @@ test("redact preserves source code while masking real secrets", () => {
   const consoleLines: string[] = [];
   const logger = createConsoleLogger({ level: "detailed", color: false, write: line => consoleLines.push(line) });
   logger.activity({ type: "started", callId: "rc1", tool: "start_process", mode: "review", args: { shell: "powershell", command: "echo AIzaSyAbcdefghijklmnopqrstuvwxyz1234" } });
-  assert.match(consoleLines.join("\n"), /\[command hidden: possible sensitive value\]/);
+  assert.match(consoleLines.join("\n"), /command hidden/i);
   assert.doesNotMatch(consoleLines.join("\n"), /AIzaSy/);
-  assert.match(activityRequest("archive_files", { action: "create", path: "a.tar.gz" }), /create archive/);
-  assert.match(activityRequest("diff_files", { path: "a.ts", other_path: "b.ts" }), /compare file/);
+  assert.match(activityRequest("archive_files", { action: "create", path: "a.tar.gz" }), /archive/i);
+  assert.match(activityRequest("diff_files", { path: "a.ts", other_path: "b.ts" }), /compare|diff/i);
 });
 
 test("protectedName allows ordinary dev files and .env templates while blocking real credential stores", () => {

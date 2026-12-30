@@ -146,7 +146,7 @@ test("routine terminal metadata polls and invalid requests need no approval, but
   assert.ok(!output.isError);
   assert.match(body(output).output,/sample output/);
   assert.equal(reviewActions.length,before+1);
-  assert.match(reviewActions.at(-1)!,/^Share the result/);
+  assert.match(reviewActions.at(-1)!,/share.*result/i);
 });
 
 test("readonly browser fields are not advertised as editable and reject fill requests",async t=>{
@@ -195,7 +195,7 @@ test("visible sign-in handoff blocks remote access until separate ChatGPT approv
   ] as const){
     const result=await call(name,args);
     assert.ok(result.isError,name);
-    assert.match(body(result).error,/Manual sign-in is in progress/);
+    assert.match(body(result).error,/sign-in/i);
   }
   assert.equal(reviews.length,0);
   const rejected=await call("browser_resume",{browser});

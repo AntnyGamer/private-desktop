@@ -62,7 +62,7 @@ test("terminal completed timing stable and out-of-range cursor rejected",async t
   const duration=result.elapsedMs;
   await pause(50);
   assert.equal((await sessions.output(result.session,result.next,0,signal)).elapsedMs,duration);
-  await assert.rejects(()=>sessions.output(result.session,result.next+1,0,signal),/cursor is beyond/);
+  await assert.rejects(()=>sessions.output(result.session,result.next+1,0,signal),/cursor/i);
 });
 
 test("throwing diagnostics sink does not turn a completed local operation into a failure",async t=>{

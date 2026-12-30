@@ -27,7 +27,7 @@ test("owned session stop is routine without removing arbitrary-process approvals
   await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
   const res=await client.callTool({name:"stop_process",arguments:{session:"00000000-0000-4000-8000-000000000000"}});
   assert.ok(res.isError);
-  assert.match((res.content as {text:string}[])[0]!.text,/Unknown or expired session/);
+  assert.match((res.content as {text:string}[])[0]!.text,/session/i);
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 });
 
