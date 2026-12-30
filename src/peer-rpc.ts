@@ -76,15 +76,23 @@ export async function forwardToBridge(
   const reader = response.body!.getReader();
   let size = 0;
   const chunks: Uint8Array[] = [];
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > PEER_MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new PeerRpcError("response_too_large", "Peer response exceeded the size limit.", 502);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > PEER_MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new PeerRpcError("response_too_large", "Peer response exceeded the size limit.", 502);
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch (err: any) {
+    if (err instanceof PeerRpcError) throw err;
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      throw new PeerRpcError("peer_timeout", "Peer bridge timed out waiting for a response.", 504);
+    }
+    throw new PeerRpcError("invalid_response", "Peer bridge connection interrupted while reading response.", 502);
   }
 
   let result: any;

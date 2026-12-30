@@ -325,6 +325,9 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
     method: "POST", headers: { Authorization: "Bearer " + await jwt("busy", { scope: "desktop:pair", azp: "pc" }), "X-Computer-Name": "Busy-PC" }
   })).json();
   const ws = new WebSocket(origin.replace("http:", "ws:") + "/connect", { headers: { Authorization: authorization(busyPc) } });
+  let receivedOnWs = 0;
+  const eightArrived = Promise.withResolvers();
+  ws.onmessage = () => { if (++receivedOnWs === 8) eightArrived.resolve(); };
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   const tokBusy = await jwt("busy");
   const callFile = () => fetch(origin + "/mcp", {
@@ -333,7 +336,10 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_directory", arguments: {} } })
   }).then(r => r.text());
   const inFlight = Array.from({ length: 8 }, () => callFile());
-  await sleep(200);
+  const eightTimer = new AbortController();
+  try {
+    await Promise.race([eightArrived.promise, sleep(3000, undefined, { signal: eightTimer.signal }).then(() => assert.fail("Expected 8 frames on WebSocket"))]);
+  } finally { eightTimer.abort(); }
   const ninth = await callFile();
   assert.match(ninth, /Computer busy/);
   ws.send("{not-json");
@@ -353,10 +359,15 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   assert.equal(absentRes.status, 403);
   assert.equal(absentRes.headers.get("X-Device-State"), "absent");
   const states = [];
-  await Promise.race([
-    maintainLink(origin, pc, stop.signal, async () => ({}), up => states.push(up)),
-    sleep(3000).then(() => assert.fail("maintainLink did not stop after 403 X-Device-State: absent"))
-  ]);
+  const absentTimeout = new AbortController();
+  try {
+    await Promise.race([
+      maintainLink(origin, pc, stop.signal, async () => ({}), up => states.push(up)),
+      sleep(3000, undefined, { signal: absentTimeout.signal }).then(() => assert.fail("maintainLink did not stop after 403 X-Device-State: absent"))
+    ]);
+  } finally {
+    absentTimeout.abort();
+  }
   assert.deepEqual(states, [false]);
 });
 
@@ -489,11 +500,13 @@ test("RFC 6455 client handles Retry-After, fragmented UTF-8 frames and interleav
   t.after(() => { stop.abort(); server.close(); });
   const origin = `http://127.0.0.1:${server.address().port}`;
   const t0 = Date.now();
+  const dupGate = Promise.withResolvers();
   const link = maintainLink(origin, pc, stop.signal, async req => {
-    if (req.call.args.path === "dup") await sleep(150);
+    if (req.call.args.path === "dup") await dupGate.promise;
     return { content: [{ type: "text", text: JSON.stringify({ ok: true, path: req.call.args.path }) }] };
   }, () => {});
   const reply = await replySeen.promise;
+  dupGate.resolve();
   assert.equal(attempt, 2, "Stale or duplicate frame should not trigger a reconnect");
   assert.ok(Date.now() - t0 >= 650, "Expected Retry-After delay");
   assert.equal(gotPong, true);

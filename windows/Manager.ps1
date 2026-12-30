@@ -1,4 +1,4 @@
-if ($PSVersionTable.PSVersion -lt [version]'7.2') { throw 'PowerShell 7.2 or newer is required. Please upgrade PowerShell and try again.' }
+﻿if ($PSVersionTable.PSVersion -lt [version]'7.2') { throw 'PowerShell 7.2 or newer is required. Please upgrade PowerShell and try again.' }
 # Embedded local-only controller. Requests are supplied via stdin, not arguments.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -9,6 +9,8 @@ $taskName = 'Private PC - reviewed connection'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $exe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 $script:msg = 'The operation could not be completed. Check the installation and try again.'
+$script:msgPrivateBlocked = 'The private tunnel cannot start while the ChatGPT tunnel is running. Disconnect the ChatGPT tunnel first.'
+$script:msgChatGptBlocked = 'The ChatGPT tunnel cannot start while the private tunnel is running. Disconnect the private tunnel first.'
 function Fail([string]$message) { $script:msg = $message; throw [InvalidOperationException]::new('Manager operation refused.') }
 function IsInstallation([string]$path) {
     if (-not $path -or $path -notmatch '^[A-Za-z]:\\' -or -not [IO.Directory]::Exists($path)) { return $false }
@@ -94,11 +96,31 @@ function Register-Connection([bool]$startup) {
     if ($startup) { $options.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name }
     Register-ScheduledTask @options | Out-Null
 }
-function Remaining-Helpers {
+function Test-NamedMutexHeld([string]$name) {
+    $m = [Threading.Mutex]::new($false, $name)
+    try {
+        try { $free = $m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $free = $true }
+        if ($free) { try { $m.ReleaseMutex() } catch {}; return $false }
+        return $true
+    } finally { $m.Dispose() }
+}
+function Invoke-WithTunnelGate([scriptblock]$body) {
+    $gate = [Threading.Mutex]::new($false, "Local\PrivatePC-tunnel-gate-$hash")
+    $held = $false
+    try {
+        try { $held = $gate.WaitOne(8000) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { Fail 'Another tunnel startup is already in progress. Try again in a moment.' }
+        & $body
+    } finally {
+        if ($held) { try { $gate.ReleaseMutex() } catch {} }
+        $gate.Dispose()
+    }
+}
+function Remaining-Helpers([string]$role = 'host') {
     $hostPath = Join-Path $root '.runtime\PrivatePC-v2.exe'
     $procs = @(Get-Process -Name 'PrivatePC-v2' -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $hostPath })
     if (-not $procs.Count) { return @() }
-    # Ignore non-tunnel helper invocations (e.g., "public" ChatGPT console, "peer", or "guard-stream").
+    # Ignore unrelated helper invocations (e.g., "peer" or "guard-stream") and filter by role.
     # Cache immutable command lines by PID + StartTimeUtc.Ticks to avoid polling WMI every cycle.
     if ($null -eq $script:helperCmdCache) { $script:helperCmdCache = @{} }
     $liveKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -128,6 +150,8 @@ function Remaining-Helpers {
             }
         } catch {}
     }
+    $rolePattern = '(?i)^\s+' + [regex]::Escape($role) + '(?:\s|$)'
+    $fallbackPattern = '(?i)^(?:"[^"]*"|\S+)\s+' + [regex]::Escape($role) + '(?:\s|$)'
     @($procs | Where-Object {
         if ($_.PSObject.Properties['HasExited'] -and $_.HasExited) { return $false }
         $procId = $null
@@ -153,15 +177,66 @@ function Remaining-Helpers {
                 $null
             }
             if ($null -ne $exePrefix) {
-                $exePrefix -match '(?i)^\s+host(?:\s|$)'
+                $exePrefix -match $rolePattern
             } else {
-                $cmd -match '(?i)^(?:"[^"]*"|\S+)\s+host(?:\s|$)'
+                $cmd -match $fallbackPattern
             }
         } else {
-            # Preserve test mocks and uninspectable processes as conservative matches.
-            $true
+            # Preserve test mocks and uninspectable processes as conservative matches for host only.
+            $role -eq 'host'
         }
     })
+}
+function Test-PublicRunning {
+    if (Test-NamedMutexHeld "Local\PrivatePC-public-$hash") { return $true }
+    if (@(Remaining-Helpers 'public').Count -gt 0) { return $true }
+    $statePath = Join-Path $runtime 'public-console.dpapi'
+    if ([IO.File]::Exists($statePath) -and -not (([IO.File]::GetAttributes($statePath) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        try {
+            $cipher = [IO.File]::ReadAllText($statePath).Trim()
+            if ($cipher.Length -gt 0 -and $cipher.Length -le 16384) {
+                $secure = $cipher | ConvertTo-SecureString
+                try { $meta = ([Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json -ErrorAction Stop) } finally { $secure.Dispose() }
+                $nodePid = [int]$meta.pid
+                if ($nodePid -gt 0) {
+                    $proc = Get-Process -Id $nodePid -ErrorAction SilentlyContinue
+                    if ($proc -and -not $proc.HasExited -and $proc.ProcessName -ieq 'node') {
+                        $expectedNode = Get-RuntimeNodeExe
+                        if (-not $expectedNode -or -not $proc.Path -or $proc.Path -ieq $expectedNode) { return $true }
+                    }
+                }
+            }
+        } catch {}
+    }
+    return $false
+}
+function Test-PrivateRunning($task) {
+    if (Active-Task $task) { return $true }
+    if (Test-NamedMutexHeld "Local\PrivatePC-$hash") { return $true }
+    if (Test-NamedMutexHeld "Local\PrivatePC-host-$hash") { return $true }
+    return (@(Remaining-Helpers 'host').Count -gt 0)
+}
+$script:publicLinksCache = @{}
+function Get-HasPublicLinks {
+    $storePath = Join-Path $runtime 'chatgpt.dpapi'
+    $info = [IO.FileInfo]::new($storePath)
+    if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -eq 0 -or $info.Length -gt 16384) {
+        $script:publicLinksCache.Remove($storePath)
+        return $false
+    }
+    $stamp = "$($info.Length):$($info.LastWriteTimeUtc.Ticks)"
+    $hit = $script:publicLinksCache[$storePath]
+    if ($hit -and $hit.stamp -ceq $stamp) { return [bool]$hit.has }
+    $has = $false
+    try {
+        $secure = [IO.File]::ReadAllText($storePath).Trim() | ConvertTo-SecureString
+        try {
+            $arr = @(([Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json -ErrorAction Stop))
+            $has = $arr.Count -gt 0
+        } finally { $secure.Dispose() }
+    } catch { $has = $false }
+    $script:publicLinksCache[$storePath] = @{stamp=$stamp; has=$has}
+    return $has
 }
 function Wait-Helpers {
     $until = [DateTime]::UtcNow.AddSeconds(5)
@@ -199,21 +274,32 @@ function Stop-Connection {
     Wait-Helpers
 }
 function Start-Connection($preloaded = $null, [bool]$hasPreloaded = $false) {
-    Acquire-Launcher
-    $t = if ($hasPreloaded) { $preloaded } else { Get-OwnTask }
-    if (Active-Task $t) { Release-Launcher; return }
-    $p = Read-Profile
-    if (-not $p) { Fail 'Save a connection profile before connecting.' }
-    $p.key = $null
-    if (-not [IO.File]::Exists($idPath) -or [IO.File]::ReadAllText($idPath).Trim() -cne $p.tunnel) {
-        Fail 'The tunnel ID changed. Save the correct profile before connecting.'
+    $t = $null
+    # Fail immediately on conflict under the gate; only drain exiting host helpers outside the gate when unlocked.
+    Invoke-WithTunnelGate {
+        if (Test-PublicRunning) { Fail $script:msgPrivateBlocked }
     }
-    if (-not $t) { Register-Connection $false; $t = Get-OwnTask }
-    if (-not $t) { Fail 'Windows could not register the connection task.' }
-    if ($t.State -eq 'Disabled') { Fail 'The Windows task is disabled. Enable it in Task Scheduler.' }
-    Release-Launcher
-    Start-ScheduledTask -TaskName $taskName -TaskPath '\'
-    $script:started = $true
+    if (-not (Test-NamedMutexHeld "Local\PrivatePC-$hash")) {
+        Wait-Helpers
+    }
+    Invoke-WithTunnelGate {
+        if (Test-PublicRunning) { Fail $script:msgPrivateBlocked }
+        Acquire-Launcher
+        $t = if ($hasPreloaded) { $preloaded } else { Get-OwnTask }
+        if (Active-Task $t) { Release-Launcher; return }
+        $p = Read-Profile
+        if (-not $p) { Fail 'Save a connection profile before connecting.' }
+        $p.key = $null
+        if (-not [IO.File]::Exists($idPath) -or [IO.File]::ReadAllText($idPath).Trim() -cne $p.tunnel) {
+            Fail 'The tunnel ID changed. Save the correct profile before connecting.'
+        }
+        if (-not $t) { Register-Connection $false; $t = Get-OwnTask }
+        if (-not $t) { Fail 'Windows could not register the connection task.' }
+        if ($t.State -eq 'Disabled') { Fail 'The Windows task is disabled. Enable it in Task Scheduler.' }
+        Release-Launcher
+        Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+        $script:started = $true
+    }
 }
 function Read-Profile {
     if (-not [IO.File]::Exists($profilePath)) { return $null }
@@ -477,6 +563,7 @@ function Status($preloadedTask = $null, [bool]$hasPreloaded = $false, [bool]$inc
         saved=$saved; valid=$valid; mode=$mode; tunnel=$id; latestLog=$latestLog
         running=($running -or $taskRunning -or $remaining); managed=$taskRunning
         ready=$ready; failed=$failed; started=$script:started; autoConnect=(Get-AutoConnect); autoCloseChatGpt=(Get-AutoCloseChatGpt); detailedActivity=(Get-DetailedActivity)
+        publicRunning=(Test-PublicRunning); hasPublicLinks=(Get-HasPublicLinks)
         startup=($t -and @($t.Triggers | Where-Object { $null -ne $_ }).Count -eq 1)
         state=$state; detail=$detail
         version=$appVer
@@ -650,10 +737,17 @@ try {
         $t = $null
         $preloadedTask = $null
         $hasPreloaded = $false
-        if ($action -notin @('status','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay','autoCloseChatGpt','exportReport')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
+        if ($action -notin @('status','checkStartPublic','readDevices','saveDevices','pairDevice','addSsh','checkDevices','removeDevice','startSharing','sharingStatus','sharingNewCode','sharingRevoke','sharingStop','dismissUpdateNotice','activityDisplay','autoConnect','autoCloseChatGpt','exportReport')) { $t = Get-OwnTask $discoveredTask $hasDiscovered; if ($action -eq 'discover') { $preloadedTask = $t; $hasPreloaded = $true } }
         switch ($action) {
             'discover' {}
             'status' {}
+            'checkStartPublic' {
+                $ownTask = try { Get-OwnTask } catch { $null }
+                Invoke-WithTunnelGate {
+                    if (Test-PrivateRunning $ownTask) { Fail $script:msgChatGptBlocked }
+                }
+                $result = @{canStart=$true}
+            }
             'exportReport' {
                 $node = Get-RuntimeNodeExe
                 if (-not [IO.File]::Exists($node)) {
@@ -722,10 +816,20 @@ try {
                     $secure = ConvertTo-SecureString -String ($profile | ConvertTo-Json -Compress) -AsPlainText -Force
                     try { $cipher = $secure | ConvertFrom-SecureString } finally { $secure.Dispose() }
                 } finally { $profile.key = $null; $key = $null }
-                if ($request.reconnect -eq $true -and $request.replaceRunning -eq $true) { Stop-Connection }
+                if ($request.reconnect -eq $true -and $request.replaceRunning -eq $true) {
+                    Invoke-WithTunnelGate {
+                        if (Test-PublicRunning) { Fail $script:msgPrivateBlocked }
+                    }
+                    Stop-Connection
+                }
                 else {
                     Acquire-Launcher
                     if (Active-Task (Get-OwnTask)) { Fail 'A connection started while you were editing. Refresh before saving.' }
+                }
+                if ($request.reconnect -eq $true) {
+                    Invoke-WithTunnelGate {
+                        if (Test-PublicRunning) { Fail $script:msgPrivateBlocked }
+                    }
                 }
                 $previousId = if ([IO.File]::Exists($idPath)) { [IO.File]::ReadAllText($idPath) } else { $null }
                 $idChanged = $null -eq $previousId -or $previousId.Trim() -cne $id

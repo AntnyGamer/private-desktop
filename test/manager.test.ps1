@@ -63,7 +63,12 @@ function Set-ScheduledTask { throw 'Unexpected registration change.' }
 function Unregister-ScheduledTask { throw 'Unexpected removal.' }
 '@
     $controller = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
-    $controller = [regex]::Replace($controller, '(?s)function Read-Task\(\[string\]\$name\) \{.*?\r?\n\}\r?\n(?=function Get-OwnTask)', '')
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($controller, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) { throw "Manager.ps1 parse errors: $($parseErrors | Out-String)" }
+    $readTaskFn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-Task' }, $true)
+    if (-not $readTaskFn) { throw 'Read-Task function not found in Manager.ps1.' }
+    $controller = $controller.Remove($readTaskFn.Extent.StartOffset, $readTaskFn.Extent.EndOffset - $readTaskFn.Extent.StartOffset)
     [IO.File]::WriteAllText("$dir\Fixture.ps1",$fixture + [Environment]::NewLine + $controller)
     # Save while a different process holds the same lifetime mutex as a live host.
     $prior=[IO.File]::ReadAllText("$dir\settings.json")
@@ -94,9 +99,12 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
         $root = 'C:\Program Files\Private Desktop'
         $hostPath = Join-Path $root '.runtime\PrivatePC-v2.exe'
         $src = [IO.File]::ReadAllText("$base\windows\Manager.ps1")
-        $fn = [regex]::Match($src, '(?s)function Remaining-Helpers \{.*?\r?\n\}').Value
-        if (-not $fn) { throw 'Remaining-Helpers function not found.' }
-        Invoke-Expression $fn
+        $parseErrors = $null
+        $srcAst = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count -gt 0) { throw "Manager.ps1 parse errors: $($parseErrors | Out-String)" }
+        $remFn = $srcAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remaining-Helpers' }, $true)
+        if (-not $remFn) { throw 'Remaining-Helpers function not found.' }
+        Invoke-Expression $remFn.Extent.Text
         function Get-Process {
             param($Name, $ErrorAction)
             [pscustomobject]@{ Id = 1; Path = $hostPath; HasExited = $false }
@@ -122,10 +130,96 @@ function Unregister-ScheduledTask { throw 'Unexpected removal.' }
             [pscustomobject]@{ ProcessId = 8; CommandLine = "`"$hostPath`" host" }
             [pscustomobject]@{ ProcessId = 9; CommandLine = "$hostPath.bak host" }
         }
-        $got = @(Remaining-Helpers)
+        $got = @(Remaining-Helpers 'host')
         $ids = @($got | ForEach-Object { if ($_.PSObject.Properties['Id']) { [string]$_.Id } else { 'noid' } }) -join ','
-        if ($ids -ne '1,2,noid') { throw "Unexpected Remaining-Helpers match set: $ids" }
-        Write-Host 'Passed Remaining-Helpers command-line filtering checks.'
+        if ($ids -ne '1,2,noid') { throw "Unexpected Remaining-Helpers(host) match set: $ids" }
+        $gotPub = @(Remaining-Helpers 'public')
+        $pubIds = @($gotPub | ForEach-Object { if ($_.PSObject.Properties['Id']) { [string]$_.Id } else { 'noid' } }) -join ','
+        if ($pubIds -ne '3,4') { throw "Unexpected Remaining-Helpers(public) match set: $pubIds" }
+        Write-Host 'Passed Remaining-Helpers role filtering checks (AST-extracted).'
+    }
+    # Backend mutual-exclusion checks in Fixture.ps1 (Manager.ps1) and compiled Helper.cs.
+    $isAdminNow = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdminNow) {
+        $oldFix = $env:PRIVATE_MANAGER_FIXTURE
+        $env:PRIVATE_MANAGER_FIXTURE = $dir
+        try {
+            $idFile = Join-Path $dir '.runtime\tunnel.id'
+            $tid = 'tunnel_0123456789abcdef0123456789abcdef'
+            [IO.File]::WriteAllText($idFile, $tid)
+            $profileObj = @{ version=1; mode='review'; tunnel=$tid; key='disposable-local-test-value' }
+            $sec = ConvertTo-SecureString -String ($profileObj | ConvertTo-Json -Compress) -AsPlainText -Force
+            try { [IO.File]::WriteAllText((Join-Path $dir '.runtime\connection-profile.dpapi'), ($sec | ConvertFrom-SecureString)) } finally { $sec.Dispose() }
+            $pubMutex = [Threading.Mutex]::new($true, "Local\PrivatePC-public-$digest")
+            try {
+                # Starting private tunnel while ChatGPT mutex is held must fail with clear message.
+                $startBlocked = (@{action='start'; root=$dir} | ConvertTo-Json -Compress) | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+                if ($startBlocked.ok -or $startBlocked.error -ne $script:PrivateBlockedByChatGptMessage) {
+                    throw "Expected private tunnel refusal while ChatGPT running. Got: $($startBlocked | ConvertTo-Json -Compress)"
+                }
+                # Save & connect (reconnect=true) must fail cleanly without overwriting saved profile or tunnel.id.
+                $beforeProf = [IO.File]::ReadAllText((Join-Path $dir '.runtime\connection-profile.dpapi'))
+                $badReconnect = (@{action='saveProfile'; root=$dir; tunnel='tunnel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; mode='routine'; key='disposable-other-test-value'; reconnect=$true; replaceRunning=$false} | ConvertTo-Json -Compress) | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+                if ($badReconnect.ok -or $badReconnect.error -ne $script:PrivateBlockedByChatGptMessage) {
+                    throw "Expected saveProfile(reconnect=true) refusal while ChatGPT running. Got: $($badReconnect | ConvertTo-Json -Compress)"
+                }
+                if ([IO.File]::ReadAllText($idFile) -cne $tid -or [IO.File]::ReadAllText((Join-Path $dir '.runtime\connection-profile.dpapi')) -cne $beforeProf) {
+                    throw 'Refused saveProfile(reconnect=true) modified saved profile or tunnel.id!'
+                }
+                # Saving profile WITHOUT reconnect must still succeed while ChatGPT is running.
+                $saveOnly = (@{action='saveProfile'; root=$dir; tunnel=$tid; mode='routine'; key=''; reconnect=$false; replaceRunning=$false} | ConvertTo-Json -Compress) | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+                if (-not $saveOnly.ok -or -not $saveOnly.publicRunning) {
+                    throw "Expected saveProfile(reconnect=false) to succeed with publicRunning=true. Got: $($saveOnly | ConvertTo-Json -Compress)"
+                }
+                Write-Host 'Passed Manager.ps1 private-blocked-by-ChatGPT checks.'
+            } finally { $pubMutex.ReleaseMutex(); $pubMutex.Dispose() }
+
+            # Starting ChatGPT tunnel while private tunnel mutex is held must fail with clear message.
+            $privMutex = [Threading.Mutex]::new($true, "Local\PrivatePC-$digest")
+            try {
+                $pubBlocked = (@{action='checkStartPublic'; root=$dir} | ConvertTo-Json -Compress) | & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command "& '$dir\Fixture.ps1'" | ConvertFrom-Json
+                if ($pubBlocked.ok -or $pubBlocked.error -ne $script:ChatGptBlockedByPrivateMessage) {
+                    throw "Expected ChatGPT refusal while private tunnel running. Got: $($pubBlocked | ConvertTo-Json -Compress)"
+                }
+                Write-Host 'Passed Manager.ps1 ChatGPT-blocked-by-private checks.'
+            } finally { $privMutex.ReleaseMutex(); $privMutex.Dispose() }
+
+            # Compiled Helper.cs must enforce mutexes directly (exit codes 10 and 11).
+            $cscHelper = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            $helperExe = Join-Path $dir '.runtime\PrivatePC-v2.exe'
+            & $cscHelper /nologo /target:exe /platform:x64 /optimize+ /r:System.Security.dll "/out:$helperExe" "$base\windows\Helper.cs"
+            if ($LASTEXITCODE) { throw 'Helper.cs compilation failed during test.' }
+            $pubMutex2 = [Threading.Mutex]::new($true, "Local\PrivatePC-public-$digest")
+            try {
+                $psi = [Diagnostics.ProcessStartInfo]::new($helperExe, 'host')
+                $psi.UseShellExecute = $false; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+                $p = [Diagnostics.Process]::Start($psi)
+                try {
+                    $stderr = $p.StandardError.ReadToEnd()
+                    $p.WaitForExit(5000) | Out-Null
+                    if ($p.ExitCode -ne 11 -or $stderr.Trim() -ne $script:PrivateBlockedByChatGptMessage) {
+                        throw "Helper.cs host did not refuse cleanly (code=$($p.ExitCode), stderr=$stderr)"
+                    }
+                } finally { $p.Dispose() }
+            } finally { $pubMutex2.ReleaseMutex(); $pubMutex2.Dispose() }
+            $privMutex2 = [Threading.Mutex]::new($true, "Local\PrivatePC-$digest")
+            try {
+                $psi = [Diagnostics.ProcessStartInfo]::new($helperExe, 'public')
+                $psi.UseShellExecute = $false; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+                $p = [Diagnostics.Process]::Start($psi)
+                try {
+                    $stderr = $p.StandardError.ReadToEnd()
+                    $p.WaitForExit(5000) | Out-Null
+                    if ($p.ExitCode -ne 10 -or $stderr.Trim() -ne $script:ChatGptBlockedByPrivateMessage) {
+                        throw "Helper.cs public did not refuse cleanly (code=$($p.ExitCode), stderr=$stderr)"
+                    }
+                } finally { $p.Dispose() }
+            } finally { $privMutex2.ReleaseMutex(); $privMutex2.Dispose() }
+            Write-Host 'Passed Helper.cs direct mutual-exclusion exit-code checks.'
+            # Reset disposable profile and tunnel.id before running ManagerTests.cs UI suite.
+            Remove-Item -LiteralPath $idFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $dir '.runtime\connection-profile.dpapi') -Force -ErrorAction SilentlyContinue
+        } finally { $env:PRIVATE_MANAGER_FIXTURE = $oldFix }
     }
     $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $csc /nologo /target:exe /platform:x64 /main:ManagerTests /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll "/out:$dir\test.exe" "/resource:$dir\Fixture.ps1,Manager.ps1" "/resource:$base\src\peer-policy.ts,peer-policy.ts" "$base\windows\Manager.cs" "$PSScriptRoot\ManagerTests.cs"

@@ -38,7 +38,8 @@ function checkedUrl(value:string,unrestricted=false){
     if(u.protocol!=="http:"&&u.protocol!=="https:")reject("Browser sessions require an HTTP or HTTPS URL.");
     return u;
   }
-  if(u.protocol!=="https:"||u.username||u.password||u.port&&u.port!=="443"||isIP(u.hostname.replace(/^\[|\]$/g,""))||!u.hostname.includes(".")||/\.(?:local|localhost|internal|test|home|lan|invalid)$/i.test(u.hostname))
+  const cleanHost=u.hostname.replace(/\.+$/,"");
+  if(u.protocol!=="https:"||u.username||u.password||u.port&&u.port!=="443"||isIP(cleanHost.replace(/^\[|\]$/g,""))||cleanHost==="localhost"||!cleanHost.includes(".")||/\.(?:local|localhost|internal|test|home|home\.arpa|lan|invalid)$/i.test(cleanHost))
     reject("Browser sessions require an explicit public HTTPS hostname, without credentials or nonstandard ports.");
   return u;
 }
@@ -379,7 +380,7 @@ export class BrowserSessions{
     if(now>=e.maxExpires)return false;
     e.expires=Math.min(e.maxExpires,now+idleMs(!!e.attached));
     clearTimeout(e.timer);
-    e.timer=setTimeout(()=>{void this.close(e.id,false).catch(()=>{});},Math.max(0,e.expires-now));
+    e.timer=setTimeout(()=>{void this.close(e.id,true).catch(()=>{});},Math.max(0,e.expires-now));
     e.timer.unref();
     return true;
   }
@@ -403,7 +404,9 @@ export class BrowserSessions{
   }
   canShareScreenshot(id:string){
     const e=this.entry;
-    if(e&&e.id===id&&!e.manualSignIn&&(this.unrestricted||e.shareScreenshots)&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&(this.unrestricted||safeOrigin(e.page.url())===e.origin))return true;
+    if(e&&e.id===id){
+      return !e.manualSignIn&&(this.unrestricted||e.shareScreenshots)&&e.expires>Date.now()&&e.browser.isConnected()&&!e.page.isClosed()&&(this.unrestricted||safeOrigin(e.page.url())===e.origin);
+    }
     const saved=this.lastAttach;
     return !!saved&&saved.id===id&&!this.closing&&Date.now()<saved.maxExpires&&(this.unrestricted||saved.shareScreenshots);
   }
@@ -577,10 +580,10 @@ export class BrowserSessions{
     if(match==="origin")return safeOrigin(currentUrl)===primary.origin;
     const stripSlash=(value:string)=>value.length>1&&value.endsWith("/")?value.slice(0,-1):value;
     const actualAddr=displayUrl(currentUrl);
-    if(this.unrestricted&&(primary.search||primary.hash)){
+    if(this.unrestricted){
       let actual:URL;
       try{actual=new URL(currentUrl);}catch{return false;}
-      return stripSlash(actualAddr)===stripSlash(displayUrl(primary.href))&&actual.search===primary.search&&(!primary.hash||actual.hash===primary.hash);
+      return stripSlash(actualAddr)===stripSlash(displayUrl(primary.href))&&actual.search===primary.search&&actual.hash===primary.hash;
     }
     return stripSlash(actualAddr)===stripSlash(primary.href);
   }
@@ -685,7 +688,7 @@ export class BrowserSessions{
       const page=matches[0]!,context=page.context(),id=reuseId??randomUUID(),now=Date.now(),maxExpires=keepMaxExpires??(now+ATTACH_MAX_MS),expires=Math.min(maxExpires,now+idleMs(true));
       if(!browser.isConnected()||!matchesAddress(page)||this.closing)throw new BrowserFailure("attach","tab_changed","local_refusal","The chosen tab changed or the service is closing.");
       const origin=this.unrestricted?(safeOrigin(page.url())??primary.origin):primary.origin;
-      const timer=setTimeout(()=>{void this.close(id,false).catch(()=>{});},Math.max(0,expires-now));timer.unref();
+      const timer=setTimeout(()=>{void this.close(id,true).catch(()=>{});},Math.max(0,expires-now));timer.unref();
       const e:Entry={id,attached:true,engine,manualSignIn:false,shareScreenshots,generation:0,origin,allowed:new Set([origin]),browser,context,page,expires,maxExpires,timer,busy:false,mutation:false,targets:new Map(),consoleErrors:[],networkErrors:[]};
       this.lastAttach={id,engine,url:match==="origin"?primary.origin:(this.unrestricted?page.url():displayUrl(page.url())),match,origin,shareScreenshots,maxExpires};
       attachDiagnostics(e);

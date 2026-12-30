@@ -45,4 +45,6 @@ try {
     if($sheet){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet)}
     if($book){try{$book.Close($false)}finally{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($book)}}
     if($excel){try{$excel.Quit()}finally{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)}}
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
 }

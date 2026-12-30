@@ -18,6 +18,8 @@ def authorize(action, arg1, arg2, db_name, trigger_name):
     return sqlite3.SQLITE_OK if action in ALLOWED_ACTIONS else sqlite3.SQLITE_DENY
 
 def format_cell(val):
+    if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+        return str(val)
     if val is None or isinstance(val, (int, float, bool)):
         return val
     if isinstance(val, bytes):
@@ -107,7 +109,7 @@ def run(req):
 if __name__ == "__main__":
     try:
         payload = json.load(sys.stdin)
-        print(json.dumps(run(payload), ensure_ascii=True))
+        print(json.dumps(run(payload), ensure_ascii=True, allow_nan=False))
     except sqlite3.OperationalError as err:
         msg = str(err).strip()
         if "authorized" in msg.lower():

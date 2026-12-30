@@ -18,12 +18,14 @@ export async function publicUrl(url:string,bytes:number,signal:AbortSignal,unres
   signal.throwIfAborted();
   if(timeout.aborted)throw new Refusal("URL fetch timed out after 30 seconds.");
   if(response.overflow)throw new Refusal("URL response exceeded size limit.");
+  if(response.spawnError)reject("Python formats environment is missing or unavailable. Run scripts/Setup-Private-Desktop.ps1.");
   let result;
   try { result=JSON.parse(response.stdout); }
   catch { reject("URL unavailable, nonpublic, unsupported content, or timed out."); }
   if(response.code!==0||result.error)reject(typeof result.error==="string"&&result.error.length<=200?result.error:"URL refused or unavailable.");
   if(result.isImage&&typeof result.image==="string"&&result.image.length<=120000) {
     const {image,mimeType="image/jpeg",...meta}=result;
+    if(mimeType!=="image/jpeg"&&mimeType!=="image/png")reject("Unsupported image preview format.");
     return new ImageResult(meta,image,mimeType);
   }
   return result;

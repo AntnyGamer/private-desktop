@@ -43,8 +43,7 @@ test("read and search boundaries: UTF-8, stale hashes, large search caps and fin
   const searches=new Searches();
   t.after(()=>searches.close());
   const s=searches.start(folder,"needle",true);
-  let page=searches.page(s.search,0,1);
-  for(let i=0;i<100&&!page.done;i++){await pause(50);page=searches.page(s.search,0,1);}
+  const page=await searches.waitPage(s.search,0,1,5000,AbortSignal.timeout(10000),"done");
   assert.equal(page.done,true);
   assert.equal(page.truncated,true);
   assert.equal(page.available,10000);

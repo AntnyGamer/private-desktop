@@ -17,7 +17,7 @@ test("tunnel supervisor retries unexpected exits with capped backoff and no repl
     launch:()=>{launches++;return spawn(process.execPath,["-e","process.exit(7)"],{stdio:"ignore",windowsHide:true});},
     ready:async()=>false,
     signal:AbortSignal.timeout(10000),audit:e=>events.push(e),
-    maxFailures:3,sleep:async(_ms,_value,options)=>pause(10,undefined,options)
+    maxFailures:3,sleep:()=>new Promise<void>(r=>setImmediate(r))
   });
   assert.equal(ok,false);
   assert.equal(launches,3);
@@ -98,7 +98,7 @@ test("reconnect verifies executable integrity before relaunch and refuses change
     verify:async()=>{if(++verifications===2)throw new Error("Integrity failure");},
     launch:()=>{launches++;return spawn(process.execPath,["-e","process.exit(1)"],{stdio:"ignore",windowsHide:true});},
     ready:async()=>false,signal:AbortSignal.timeout(10000),audit:e=>events.push(e),
-    sleep:async(_ms,_value,options)=>pause(10,undefined,options)
+    sleep:()=>new Promise<void>(r=>setImmediate(r))
   });
   assert.equal(ok,false);
   assert.equal(launches,1);

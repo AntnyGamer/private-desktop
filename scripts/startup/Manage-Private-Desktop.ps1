@@ -41,14 +41,19 @@ if($Action -eq 'Status'){
     return
 }
 if(-not $task){throw 'No automatic startup task is registered. Use EnableStartup with an existing saved profile.'}
+if($Action -in @('Start','Restart') -and (Test-ChatGptTunnelActive $installRoot)){
+    throw $script:PrivateBlockedByChatGptMessage
+}
 if($Action -in @('Stop','Restart') -and $task.State -in @('Running','Queued')){
     if((Read-Host 'Type STOP to disconnect this task and stop its active work') -cne 'STOP'){return}
+    if($Action -eq 'Restart' -and (Test-ChatGptTunnelActive $installRoot)){throw $script:PrivateBlockedByChatGptMessage}
     Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
     $deadline=(Get-Date).AddSeconds(15)
     do {Start-Sleep -Milliseconds 250;$task=Get-ScheduledTask -TaskName $taskName -TaskPath '\'} while($task.State -in @('Running','Queued') -and (Get-Date) -lt $deadline)
     if($task.State -in @('Running','Queued')){throw 'Task is still running; no second launch attempted.'}
 }
 if($Action -in @('Start','Restart') -and $task.State -notin @('Running','Queued')){
+    if(Test-ChatGptTunnelActive $installRoot){throw $script:PrivateBlockedByChatGptMessage}
     Start-ScheduledTask -TaskName $taskName -TaskPath '\'
     Write-Host 'Start requested. Check tunnel readiness using ChatGPT.'
 }elseif($Action -eq 'Stop'){Write-Host 'Automatic connection task stopped; sign-in registration remains.'}

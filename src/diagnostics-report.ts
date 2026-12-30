@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import pkg from "../package.json" with { type: "json" };
 import { REQUIRED_NODE_DIR, formatsPythonPath, helperExePath, resolveRuntimeNodeRelative, ripgrepExePath, tunnelExePath } from "./runtime-config.ts";
-import { redact } from "./local.ts";
+import { redactText } from "./redact.ts";
 
 function readLogTail(filePath: string): string {
   const original = lstatSync(filePath);
@@ -113,7 +113,7 @@ export function buildDiagnosticsReport(appRoot: string): { reportPath: string; s
       .slice(0, 5);
     for (const s of sessions) {
       try {
-        logs.push({ name: `${s.name}.log`, content: redact(readLogTail(s.logFile)) });
+        logs.push({ name: `${s.name}.log`, content: redactText(readLogTail(s.logFile)) });
       } catch {}
     }
   } catch {}

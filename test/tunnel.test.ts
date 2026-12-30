@@ -33,6 +33,7 @@ test("tunnel-client doctor, local polling recovery, discovery and write/read wit
 
   let polls = 0;
   const replies: any[] = [];
+  let replyWaiter: (() => void) | undefined;
   const violations: string[] = [];
   let pending: object | null = null;
   const queue = createServer(async (req, res) => {
@@ -56,6 +57,7 @@ test("tunnel-client doctor, local polling recovery, discovery and write/read wit
       pending = null;
     } else if (path.endsWith("/response")) {
       replies.push(JSON.parse(body));
+      replyWaiter?.();
       res.end('{"status":"ok"}');
     } else {
       res.end(JSON.stringify({ id: testId, name: "local-only" }));
@@ -72,11 +74,21 @@ test("tunnel-client doctor, local polling recovery, discovery and write/read wit
 
   async function rpc(method: string, params: object) {
     const id = replies.length + 1;
+    const done = Promise.withResolvers<void>();
+    replyWaiter = () => { if (replies.length >= id) done.resolve(); };
+    const onExit = () => done.resolve();
+    running.once("exit", onExit);
     pending = { request_id: "local-" + id, channel: "main", command_type: "jsonrpc",
       shard_token: "local-only", created_at: new Date().toISOString(), response_timeout: "15s",
       jsonrpc: { jsonrpc: "2.0", method, params, id } };
-    const deadline = Date.now() + 12_000;
-    while (replies.length < id && running.exitCode === null && Date.now() < deadline) await pause(50);
+    const rpcTimer = new AbortController();
+    try {
+      await Promise.race([done.promise, pause(12_000, undefined, { signal: rpcTimer.signal })]);
+    } finally {
+      rpcTimer.abort();
+      replyWaiter = undefined;
+      running.off("exit", onExit);
+    }
     const r = replies[id - 1];
     assert.ok(r, "No reply for " + method + ", polls=" + polls + ", exit=" + running.exitCode);
     assert.equal(r.resp_code, 200, method + " " + JSON.stringify(events));

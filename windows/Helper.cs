@@ -427,6 +427,73 @@ class Helper {
         } catch {}
         return preferred;
     }
+    const string MsgChatGptBlocked = "The ChatGPT tunnel cannot start while the private tunnel is running. Disconnect the private tunnel first.";
+    const string MsgPrivateBlocked = "The private tunnel cannot start while the ChatGPT tunnel is running. Disconnect the ChatGPT tunnel first.";
+    static string ComputeInstallHash() {
+        string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..")).TrimEnd('\\');
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "");
+    }
+    static bool TryWaitMutex(System.Threading.Mutex mutex, int timeoutMs) {
+        try { return mutex.WaitOne(timeoutMs); }
+        catch (System.Threading.AbandonedMutexException) { return true; }
+    }
+    static bool IsMutexHeld(string name) {
+        using (var probe = new System.Threading.Mutex(false, name)) {
+            bool acquired = TryWaitMutex(probe, 0);
+            if (acquired) {
+                try { probe.ReleaseMutex(); } catch {}
+                return false;
+            }
+            return true;
+        }
+    }
+    // Atomically enforce mutual exclusion between the Private Tunnel ("host") and
+    // ChatGPT relay console ("public") using a short-lived coordination gate.
+    static int AcquireTunnelRole(string role, out System.Threading.Mutex held) {
+        held = null;
+        string hash = ComputeInstallHash();
+        using (var gate = new System.Threading.Mutex(false, @"Local\PrivatePC-tunnel-gate-" + hash)) {
+            bool gateHeld = TryWaitMutex(gate, 5000);
+            if (!gateHeld) {
+                Console.Error.WriteLine("Another tunnel startup is already in progress. Try again in a moment.");
+                return 1;
+            }
+            try {
+                if (role == "public") {
+                    if (IsMutexHeld(@"Local\PrivatePC-" + hash) || IsMutexHeld(@"Local\PrivatePC-host-" + hash)) {
+                        Console.Error.WriteLine(MsgChatGptBlocked);
+                        return 10;
+                    }
+                    var owned = new System.Threading.Mutex(false, @"Local\PrivatePC-public-" + hash);
+                    if (!TryWaitMutex(owned, 0)) {
+                        owned.Dispose();
+                        Console.Error.WriteLine("ChatGPT access console is already running for this installation.");
+                        return 0;
+                    }
+                    held = owned;
+                    return -1;
+                }
+                if (role == "host") {
+                    if (IsMutexHeld(@"Local\PrivatePC-public-" + hash)) {
+                        Console.Error.WriteLine(MsgPrivateBlocked);
+                        return 11;
+                    }
+                    var owned = new System.Threading.Mutex(false, @"Local\PrivatePC-host-" + hash);
+                    if (!TryWaitMutex(owned, 0)) {
+                        owned.Dispose();
+                        Console.Error.WriteLine("A previous Private Desktop host is still running. Close its launcher before reconnecting.");
+                        return 1;
+                    }
+                    held = owned;
+                    return -1;
+                }
+                return 2;
+            } finally {
+                try { gate.ReleaseMutex(); } catch {}
+            }
+        }
+    }
     static int Main(string[] args) {
         try {
             if (args.Length == 0) return 2;
@@ -438,8 +505,21 @@ class Helper {
             if (args[0] == "unprotect") return Protect(false);
             if (args[0] == "guard" || args[0] == "guard-stream") return Guard(args[0] == "guard-stream");
             if (args[0] == "peer") return Run(ResolveNodeExe(), "src/peer-host.ts", args);
-            if (args[0] == "host") return Run(ResolveNodeExe(), "src/start.ts --desktop", args);
-            if (args[0] == "public") return Run(ResolveNodeExe(), "src/public-host.ts --console", null, null, true);
+            if (args[0] == "host" || args[0] == "public") {
+                System.Threading.Mutex roleMutex = null;
+                int blockCode = AcquireTunnelRole(args[0], out roleMutex);
+                if (blockCode >= 0) return blockCode;
+                try {
+                    return args[0] == "host"
+                        ? Run(ResolveNodeExe(), "src/start.ts --desktop", args)
+                        : Run(ResolveNodeExe(), "src/public-host.ts --console", null, null, true);
+                } finally {
+                    if (roleMutex != null) {
+                        try { roleMutex.ReleaseMutex(); } catch {}
+                        roleMutex.Dispose();
+                    }
+                }
+            }
             if (args[0] == "ui") {
                 var app = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "Private Desktop.exe"));
                 return File.Exists(app) && LaunchDetached(app, "--keep-open") ? 0 : 1;

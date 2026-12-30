@@ -81,6 +81,7 @@ try {
     if (-not $held) { throw 'Disconnect Private Desktop and stop any peer launcher for this installation before running setup.' }
     try { $peerHeld = $peerMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $peerHeld = $true }
     if (-not $peerHeld) { throw 'Stop the Private Desktop peer launcher (or click Stop sharing in Devices) before running setup.' }
+    if (Test-ChatGptTunnelActive $installRoot) { throw 'Disconnect the ChatGPT tunnel before running setup.' }
     if (-not $ConfigureOnly) {
         $manager = Join-Path $installRoot 'Private Desktop.exe'
         if (Get-Process -Name 'Private Desktop' -ErrorAction SilentlyContinue | Where-Object Path -EQ $manager) {

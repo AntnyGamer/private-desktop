@@ -76,11 +76,18 @@ test("probeReady reports allowlisted reasons and supervisor ignores a single tra
     signal:stop.signal,audit:e=>events.push(e),sleep:async()=>{}
   });
   assert.equal(ok,true);
-  assert.deepEqual(events.filter(e=>e==="tunnel.waiting"||e==="tunnel.ready"||e.startsWith("tunnel.readiness_")),[
-    "tunnel.ready",
-    "tunnel.readiness_transient | reason=http_503",
-    "tunnel.readiness_transient | reason=timeout",
-    "tunnel.waiting",
-    "tunnel.readiness_reason | reason=timeout"
+  const readinessEvents = events
+    .filter(e=>e==="tunnel.waiting"||e==="tunnel.ready"||e.startsWith("tunnel.readiness_"))
+    .map(e=>{
+      const [name] = e.split(" | ");
+      const reason = /\breason=([a-z0-9_]+)/.exec(e)?.[1];
+      return reason ? { name, reason } : { name };
+    });
+  assert.deepEqual(readinessEvents,[
+    { name: "tunnel.ready" },
+    { name: "tunnel.readiness_transient", reason: "http_503" },
+    { name: "tunnel.readiness_transient", reason: "timeout" },
+    { name: "tunnel.waiting" },
+    { name: "tunnel.readiness_reason", reason: "timeout" }
   ]);
 });

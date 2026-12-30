@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { setTimeout as pause } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { startBridge, localHeader } from "../src/bridge.ts";
@@ -37,15 +36,13 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   assert.equal((await call("read_files",{paths:[path("one.txt"),path("two.txt")],continue_on_error:true})).length,2);
   assert.equal((await client.callTool({name:"read_file",arguments:{path:"../settings.json"}})).isError,true);
   assert.equal((await client.callTool({name:"transfer_file",arguments:{mode:"copy",path:path("one.txt"),destination:path("two.txt")}})).isError,true);
-  const search=await call("start_search",{path:name,query:"unique marker",in_content:true});
-  let result:any;
-  for(let i=0;i<50;i++){
-    result=await call("get_more_search_results",{search:search.search,offset:0,limit:1});
-    if(result.done)break;
-    await pause(100);
-  }
-  assert.equal(result.done,true);
-  assert.equal(result.available,2);
+  const beforeReadFile=(await call("get_config",{include_stats:true})).stats.counts.read_file??0;
+  await call("read_file",{path:path("one.txt")});
+  assert.equal((await call("get_config",{include_stats:true})).stats.counts.read_file,beforeReadFile+1);
+  const search=await call("start_search",{path:name,query:"unique marker",in_content:true,wait_for:"done",wait_ms:5000});
+  assert.equal(search.done,true);
+  assert.equal(search.available,2);
+  const result=await call("get_more_search_results",{search:search.search,offset:0,limit:1});
   assert.equal(result.results.length,1);
   const second=await call("get_more_search_results",{search:search.search,offset:1,limit:1});
   assert.notEqual(second.results[0].path,result.results[0].path);
@@ -72,7 +69,7 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A1:B2"})).rows,[["A","B"],[2,3]]);
   await call("edit_spreadsheet",{path:path("sample.xlsx"),sheet:"Data",range:"B2:B2",rows:[[9]],sha256:excel.sha256});
   assert.deepEqual((await call("read_file",{path:path("sample.xlsx"),sheet:"Data",range:"A2:B2"})).rows,[[2,9]]);
-  // Image and delete require local dialogs in the live MCP path. Exercise their underlying functions without dialogs.
+  // Image and delete require ChatGPT reviews in the live MCP path. Exercise their underlying functions directly.
   await writeFile(join(dir,"pixel.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII=","base64"));
   const image=await formatOp(path("pixel.png"),"image","read",{},AbortSignal.timeout(10000));
   assert.equal((image as any).metadata.width,1);
@@ -84,7 +81,6 @@ test("expanded desktop MCP: discovery, file operations, documents, persistent se
   assert.match(output,/private-pc-test-ok/);
   assert.equal(state.done,true);
   assert.equal(state.exit,0);
-  assert.ok((await call("get_config",{include_stats:true})).stats.counts.read_file>=4);
   assert.equal((await call("list_devices")).devices.length,1);
   assert.match((await call("get_local_help",{topic:"devices"})).help,/device_call/);
   assert.equal((await readFile(join(dir,"one.txt"),"utf8")),"unique marker\nhello");

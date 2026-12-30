@@ -186,12 +186,14 @@ function connect(link: Link) {
     if (consoleMode) consoleLogger.warn(`${link.email} skipped: workspace or relay changed. Revoke and re-link on the ChatGPT tab.`);
     return;
   }
+  active.get(link.id)?.abort();
   const control = new AbortController();
   active.set(link.id, control);
   if (consoleMode) consoleLogger.status(`Connecting ${link.email}...`);
   void maintainLink(ORIGIN, link, control.signal, async (req, signal) => {
     try { return await invokeDesktop(link, req, signal); } finally { closeGuardPool(); }
   }, connected => {
+    if (active.get(link.id) !== control) return;
     const changed = connected ? !online.has(link.id) : online.has(link.id);
     if (!changed) return;
     if (connected) online.add(link.id); else online.delete(link.id);
@@ -252,7 +254,11 @@ async function purge() {
 let waiting: Awaited<ReturnType<typeof login>> | undefined;
 let signingIn = false;
 function signIn() {
-  if (signingIn || waiting) return;
+  if (signingIn) return;
+  if (waiting) {
+    send({ confirm: waiting.email });
+    return;
+  }
   signingIn = true;
   void login(ORIGIN, ISSUER, WINDOWS_CLIENT, url => send({ open: url })).then(user => {
     if (links.some(link => link.account === user.account && !link.revoked)) {
@@ -336,7 +342,14 @@ async function action(line: string) {
   if (line === "approve") {
     const user = waiting;
     waiting = undefined;
-    if (!user || links.length >= 12) throw new Error();
+    if (!user) {
+      send({ error: "The sign-in confirmation expired. Click Link account to try again." });
+      return;
+    }
+    if (links.length >= 12) {
+      send({ error: "Maximum linked ChatGPT accounts reached (12). Revoke an account first." });
+      return;
+    }
     const computerName = hostname().replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 63) || "Windows-PC";
     const response = await fetch(ORIGIN + "/pair", {
       method: "POST", redirect: "error", signal: netSignal(12000),

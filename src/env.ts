@@ -39,7 +39,7 @@ export function repairPathExt(value?: string): string {
 }
 
 function normalizedDriveRoot(systemRoot: string, source: NodeJS.ProcessEnv): string {
-  const fromEnv = source.SystemDrive?.trim();
+  const fromEnv = readEnvCI(source, "SystemDrive")?.trim();
   if (fromEnv && /^[A-Za-z]:$/.test(fromEnv)) return fromEnv;
   const parsed = parse(systemRoot).root;
   if (/^[A-Za-z]:[\\/]?$/.test(parsed)) return parsed.slice(0, 2);
@@ -173,17 +173,18 @@ export function resolveCmd(source: NodeJS.ProcessEnv = process.env): string {
   return systemCmd;
 }
 
-let cachedCorePaths: { systemRoot: string; programFiles: string; pwsh: string; ssh: string } | undefined;
+let cachedCorePaths: { key: string; systemRoot: string; programFiles: string; pwsh: string; ssh: string } | undefined;
 
 function getCorePaths(source: NodeJS.ProcessEnv = process.env) {
   const systemRoot = readEnvCI(source, "SystemRoot") || readEnvCI(source, "WINDIR") || "C:\\Windows";
   const systemDrive = normalizedDriveRoot(systemRoot, source);
   const programFiles = readEnvCI(source, "ProgramFiles") || readEnvCI(source, "ProgramW6432") || join(systemDrive + "\\", "Program Files");
   const programFilesX86 = readEnvCI(source, "ProgramFiles(x86)") || join(systemDrive + "\\", "Program Files (x86)");
-  if (cachedCorePaths && cachedCorePaths.systemRoot.toLowerCase() === systemRoot.toLowerCase() && cachedCorePaths.programFiles.toLowerCase() === programFiles.toLowerCase()) {
+  const searchPath = readEnvCI(source, "PATH") ?? readEnvCI(process.env, "PATH");
+  const cacheKey = `${systemRoot}|${programFiles}|${programFilesX86}|${searchPath ?? ""}`.toLowerCase();
+  if (cachedCorePaths && cachedCorePaths.key === cacheKey) {
     return cachedCorePaths;
   }
-  const searchPath = readEnvCI(source, "PATH") ?? readEnvCI(process.env, "PATH");
   const preferredPwsh = join(programFiles, "PowerShell", "7", "pwsh.exe");
   const pwsh = isExecutableCandidate(preferredPwsh)
     ? preferredPwsh
@@ -198,7 +199,7 @@ function getCorePaths(source: NodeJS.ProcessEnv = process.env) {
         path: searchPath,
         fallbacks: [join(programFiles, "OpenSSH", "ssh.exe")]
       }) ?? preferredSsh;
-  cachedCorePaths = { systemRoot, programFiles, pwsh, ssh };
+  cachedCorePaths = { key: cacheKey, systemRoot, programFiles, pwsh, ssh };
   return cachedCorePaths;
 }
 
@@ -317,6 +318,7 @@ function queryRegKeyAsync(regExe: string, keyPath: string): Promise<Map<string, 
       else resolve(parseRegOutput(stdout));
     });
     child.unref();
+    for (const s of [child.stdout, child.stderr]) (s as { unref?: () => void } | null)?.unref?.();
   });
 }
 

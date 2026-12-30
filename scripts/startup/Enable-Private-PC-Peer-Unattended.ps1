@@ -8,6 +8,7 @@ if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){throw '
 if (Get-ScheduledTask -TaskName 'Private PC - reviewed connection' -ErrorAction SilentlyContinue){throw 'Disable the main connector task on this peer first.'}
 if ((Read-Host 'Type ENABLE to launch the loopback peer after sign-in, requiring approval in ChatGPT for each action') -cne 'ENABLE'){return}
 $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'PowerShell 7.2 or newer must be installed under Program Files\PowerShell\7.'}
 $script=Join-Path $installRoot 'Start-Private-PC-Peer.ps1'
 $action=New-ScheduledTaskAction -Execute $exe -Argument ('-NoLogo -NoProfile -File "'+$script+'" -Unattended') -WorkingDirectory $installRoot
 $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity.Name

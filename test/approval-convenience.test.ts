@@ -145,11 +145,16 @@ test("routine mode allows non-dangerous binary/tab-list/diagnostic operations wh
   assert.equal(events.some(e=>e.includes("approval.waiting")),false);
 
   // Dangerous, destructive, authenticated-session, and opt-out calls must still wait for review.
+  const savedAutoDelete=policy.autoDeleteVerifiedFiles;
+  const savedWritable=policy.writable;
+  policy.writable=true;
+  policy.autoDeleteVerifiedFiles=false;
+  t.after(()=>{policy.writable=savedWritable;policy.autoDeleteVerifiedFiles=savedAutoDelete;});
   for(const [name,args] of [
     ["write_binary",{path:basename(dir)+"/prog.exe",base64:payload}],
     ["write_binary",{path:basename(dir)+"/disguised.bin",base64:Buffer.from([0x4d,0x5a,0x90,0x00]).toString("base64")}],
     ["write_binary",{path:basename(dir)+"/run.ps1",base64:Buffer.from("echo hi").toString("base64")}],
-    ...(policy.writable&&policy.autoDeleteVerifiedFiles?[]:[["delete_file",{path:rel,sha256:body(written).sha256}] as const]),
+    ["delete_file",{path:rel,sha256:body(written).sha256}],
     ["kill_process",{pid:process.pid,name:"node",started:"2026-01-01T00:00:00.000Z"}],
     ["set_config_value",{key:"maxSessions",value:16}],
     ["shutdown",{}],
@@ -227,9 +232,9 @@ test("unrestricted mode bypasses approvals, path/hidden/redaction blocks, and HT
 
   const savedWritable=policy.writable;
   const savedBlocked=policy.blockedTerms;
+  t.after(async()=>{policy.writable=savedWritable;policy.blockedTerms=savedBlocked;await rm(dir,{recursive:true,force:true});});
   policy.writable=false;
   policy.blockedTerms=["FORBIDDEN_TOKEN"];
-  t.after(async()=>{policy.writable=savedWritable;policy.blockedTerms=savedBlocked;await rm(dir,{recursive:true,force:true});});
 
   const events:string[]=[];
   const mockBrowser={contexts:()=>[],close:async()=>{},isConnected:()=>true} as any;
