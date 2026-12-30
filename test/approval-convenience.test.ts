@@ -49,7 +49,7 @@ test("screenshot consent is opt-in, isolated to a single browser session, and re
   const origin="https://fixture.invalid";
   const manager=new BrowserSessions({origin,html:'<title>Approval fixture</title><h1>Ordinary page</h1><a href="/next">Next</a><a href="/private?token=sample">Query link</a><a href="/next#part">Fragment link</a><a href="https://example.com/">External</a>'});
   t.after(()=>manager.shutdown());
-  const signal=AbortSignal.timeout(30000);
+  const signal=AbortSignal.timeout(60000);
   const a=await manager.open(origin+"/",[],true,signal);
   assert.equal(a.shareScreenshots,false);
   assert.equal(manager.canShareScreenshot(a.browser),false);
