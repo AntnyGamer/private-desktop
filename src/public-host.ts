@@ -19,7 +19,6 @@ import { login } from "./public-login.ts";
 import { parsePublicLogAction, parsePublicModeAction, type PublicLogLevel, type PublicMode, type RelayRequest } from "./public-tools.ts";
 
 const consoleMode = process.argv.includes("--console");
-const legacyConsolePidFile = join(base, ".runtime", "public-console.json");
 const consoleStateFile = join(base, ".runtime", "public-console.dpapi");
 
 const config = z.object({
@@ -416,8 +415,7 @@ function shutdown() {
   const pipeCleanup = consoleMode
     ? Promise.all([
         controlPipe?.close().catch(() => {}),
-        unlink(consoleStateFile).catch(() => {}),
-        unlink(legacyConsolePidFile).catch(() => {})
+        unlink(consoleStateFile).catch(() => {})
       ])
     : Promise.resolve();
   void Promise.all([queue, pipeCleanup]).finally(async () => {
@@ -440,7 +438,6 @@ if (consoleMode) {
   }
   const descriptor = await protect(JSON.stringify({ pid: process.pid, pipe: pipeName, token: controlPipe.token }), AbortSignal.timeout(5000));
   await atomicWriteText(consoleStateFile, descriptor);
-  await unlink(legacyConsolePidFile).catch(() => {});
   process.stdout.write(`Private Desktop: ChatGPT access (v${pkg.version})\n`);
   process.stdout.write(`Relay: ${ORIGIN} | Mode: ${publicMode} | Activity display: ${publicLogLevel === "detailed" ? "detailed" : "compact"} | ChatGPT > Console activity | Workspace: ${root} | Press Ctrl+C or close this window to disconnect.\n`);
   if (process.stdin.isTTY) {

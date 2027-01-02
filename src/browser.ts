@@ -1293,7 +1293,7 @@ export class BrowserSessions{
     if(explicit&&this.lastAttach?.id===id)this.lastAttach=undefined;
     if(this.closeTask&&this.closingId===id)return this.closeTask;
     const e=this.entry;
-    if(!e||e.id!==id)return {closed:explicit&&false};
+    if(!e||e.id!==id)return {closed:false};
     this.entry=undefined;clearTimeout(e.timer);
     const task=(async()=>{
       try{

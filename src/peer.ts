@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { join } from "node:path";
-import { isDirectPeer, parsePeers, parseSshTarget, type Peer, type SshPeer } from "./peer-policy.ts";
+import { isDirectPeer, isSafeInstallPath, parsePeers, parseSshTarget, type Peer, type SshPeer } from "./peer-policy.ts";
 import { classifyDirectError, exchangeDirectPeer } from "./peer-direct.ts";
 import { base, env, helper, reject, redact, renameWithRetry } from "./local.ts";
 import { resolveOpenSsh } from "./env.ts";
@@ -32,7 +32,7 @@ function CheckInstall($p){
   if(-not [IO.File]::Exists($node)){
     $rt=[IO.Path]::Combine($p,'.runtime')
     if([IO.Directory]::Exists($rt)){
-      $found=Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-v*'|Where-Object{$_.Name -match '^node-v\d+\.\d+\.\d+$'}|Sort-Object {[version]($_.Name.Substring(6))} -Descending|ForEach-Object{[IO.Path]::Combine($_.FullName,'node.exe')}|Where-Object{[IO.File]::Exists($_)}|Select-Object -First 1
+      $found=Get-ChildItem -LiteralPath $rt -Directory -Filter 'node-v*'|Where-Object{$_.Name -match '^node-v\\d+\\.\\d+\\.\\d+$'}|Sort-Object {[version]($_.Name.Substring(6))} -Descending|ForEach-Object{[IO.Path]::Combine($_.FullName,'node.exe')}|Where-Object{[IO.File]::Exists($_)}|Select-Object -First 1
       if($found){$node=$found}else{return $null}
     }else{return $null}
   }
@@ -360,9 +360,7 @@ export async function detectRemoteInstall(
   if (!info || info.notFound || typeof info.install !== "string" || typeof info.node !== "string") {
     reject("Connected over SSH to " + parsed.displayHost + ", but Private Desktop wasn't found in common locations. Enter its installation folder manually or run Setup on that PC.");
   }
-  const safePath = /^[A-Za-z]:\/[A-Za-z0-9._ ()+@,\u00C0-\u024F/-]+$/;
-  const hasTraversal = (p: string) => p.split("/").includes("..");
-  if (!safePath.test(info.install) || !safePath.test(info.node) || hasTraversal(info.install) || hasTraversal(info.node)) {
+  if (!isSafeInstallPath(info.install) || !isSafeInstallPath(info.node)) {
     reject("Detected remote Private Desktop path on " + parsed.displayHost + " contains unsupported characters. Enter the folder manually.");
   }
   const result = {

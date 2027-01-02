@@ -99,17 +99,18 @@ export function isValidEndpoint(raw: string): boolean {
   return parseEndpoint(raw) !== null;
 }
 
+export function isSafeInstallPath(v: string): boolean {
+  if (v.length > 260) return false;
+  if (!/^[A-Za-z]:\/[A-Za-z0-9._ ()+@,\u00C0-\u024F/-]+$/.test(v)) return false;
+  const parts = v.slice(3).split("/");
+  return parts.every(part => part.length > 0 && part !== "." && part !== ".." && !/[. ]$/.test(part));
+}
+
 const installSchema = z.string().transform(v => {
   const trimmed = v.trim().replaceAll("\\", "/").replace(/\/+$/, "");
   return trimmed;
 }).pipe(
-  z.string().refine(v => {
-    if (v === "") return true;
-    if (v.length > 260) return false;
-    if (!/^[A-Za-z]:\/[A-Za-z0-9._ ()+@,\u00C0-\u024F/-]+$/.test(v)) return false;
-    const parts = v.slice(3).split("/");
-    return parts.every(part => part.length > 0 && part !== "." && part !== ".." && !/[. ]$/.test(part));
-  }, "Invalid Windows installation folder.")
+  z.string().refine(v => v === "" || isSafeInstallPath(v), "Invalid Windows installation folder.")
 );
 
 const sshPeerSchema = z.strictObject({

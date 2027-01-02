@@ -186,3 +186,108 @@ test("DOCX table text pagination keeps each selected cell accessible",async t=>{
   assert.equal(next.blocks[0].rows[2][2].length,table.cellTextLimit);
   assert.equal(next.blocks[0].nextTextOffset,table.cellTextLimit*2);
 });
+test("DOCX handoff pagination, explicit limits/offsets, checksum reuse and transfer_file rename",async t=>{
+  const {dir,path}=await fixture(t);
+  const bridge=await startBridge(()=>{},"routine");
+  const client=new Client({name:"docx-handoff-test",version:"1"});
+  t.after(async()=>{await client.close();await bridge.stop();});
+  await client.connect(new StreamableHTTPClientTransport(bridge.url,{requestInit:{headers:{[localHeader]:bridge.secret}}}));
+  async function call(name:string,args:Record<string,unknown>){
+    const res=await client.callTool({name,arguments:args});
+    assert.ok(!res.isError,name+": "+JSON.stringify(res.content));
+    return JSON.parse((res.content as {text:string}[])[0]!.text);
+  }
+  async function readAllDocx(docPath:string,documentLimit?:number){
+    const blocks:any[]=[],offsets:number[]=[],sizes:number[]=[];
+    let offset=0;
+    for(let guard=0;guard<20;guard++){
+      const page=await call("read_file",{path:docPath,...(offset?{document_offset:offset}:{}),...(documentLimit!==undefined?{document_limit:documentLimit}:{})});
+      offsets.push(page.offset);sizes.push(page.blocks.length);blocks.push(...page.blocks);
+      if(page.next===null)return {blocks,offsets,sizes,total:page.total};
+      offset=page.next;
+    }
+    assert.fail("DOCX pagination did not terminate");
+  }
+  const instructions=client.getInstructions()??"";
+  assert.match(instructions,/document_offset/);
+  assert.match(instructions,/document_limit/);
+  assert.match(instructions,/sha256/i);
+  const readTool=(await client.listTools()).tools.find(tool=>tool.name==="read_file")!;
+  const props=readTool.inputSchema.properties as Record<string,any>;
+  assert.equal(props.document_offset.default,0);
+  assert.equal(props.document_limit.default,2);
+  assert.match(props.document_offset.description,/next/);
+  assert.match(props.document_limit.description,/default 2/);
+  assert.match(readTool.description??"",/document_offset/);
+
+  // Handoff fixture: heading, blank paragraph, third-block marker, two list items.
+  const handoffPath=path("handoff.docx");
+  const marker="Handoff marker in the third block";
+  await call("write_file",{path:handoffPath,mode:"create",content:`# Handoff Fixture\n\n${marker}\n- First item\n- Second item`});
+  const firstPage=await call("read_file",{path:handoffPath});
+  assert.equal(firstPage.offset,0);
+  assert.equal(firstPage.total,5);
+  assert.equal(firstPage.blocks.length,2);
+  assert.equal(firstPage.blocks[0].text,"Handoff Fixture");
+  assert.equal(firstPage.blocks[1].text,"");
+  assert.equal(firstPage.blocks.some((b:any)=>b.text.includes(marker)),false);
+  assert.equal(firstPage.next,2);
+  assert.match(firstPage.note,/3 after this page; total 5.*document_offset=2/);
+
+  const secondPage=await call("read_file",{path:handoffPath,document_offset:2});
+  assert.equal(secondPage.offset,2);
+  assert.equal(secondPage.blocks.length,2);
+  assert.equal(secondPage.blocks[0].index,2);
+  assert.equal(secondPage.blocks[0].text,marker);
+  assert.equal(secondPage.blocks[1].index,3);
+  assert.equal(secondPage.blocks[1].text,"First item");
+  assert.equal(secondPage.next,4);
+  assert.match(secondPage.note,/1 after this page; total 5.*document_offset=4/);
+
+  const fiveBlockPage=await call("read_file",{path:handoffPath,document_limit:5});
+  assert.equal(fiveBlockPage.total,5);
+  assert.equal(fiveBlockPage.blocks.length,5);
+  assert.equal(fiveBlockPage.next,null);
+  assert.equal(fiveBlockPage.note,undefined);
+  assert.equal(fiveBlockPage.blocks[2].text,marker);
+
+  const wholeHandoff=await readAllDocx(handoffPath);
+  assert.deepEqual(wholeHandoff.offsets,[0,2,4]);
+  assert.deepEqual(wholeHandoff.sizes,[2,2,1]);
+  assert.deepEqual(wholeHandoff.blocks.map(b=>b.text),["Handoff Fixture","",marker,"First item","Second item"]);
+
+  // Multi-page fixture spanning more than the max single-call page size (10).
+  const longPath=path("long.docx");
+  const expectedLines=Array.from({length:13},(_,i)=>`Block ${i}`);
+  await call("write_file",{path:longPath,mode:"create",content:expectedLines.join("\n")});
+  const byThree=await readAllDocx(longPath,3);
+  assert.deepEqual(byThree.offsets,[0,3,6,9,12]);
+  assert.deepEqual(byThree.sizes,[3,3,3,3,1]);
+  assert.deepEqual(byThree.blocks.map(b=>b.index),Array.from({length:13},(_,i)=>i));
+  assert.deepEqual(byThree.blocks.map(b=>b.text),expectedLines);
+  const byTen=await readAllDocx(longPath,10);
+  assert.deepEqual(byTen.offsets,[0,10]);
+  assert.deepEqual(byTen.sizes,[10,3]);
+  assert.deepEqual(byTen.blocks.map(b=>b.text),expectedLines);
+  const pastEnd=await call("read_file",{path:longPath,document_offset:99,document_limit:5});
+  assert.deepEqual(pastEnd.blocks,[]);
+  assert.equal(pastEnd.offset,99);
+  assert.equal(pastEnd.total,13);
+  assert.equal(pastEnd.next,null);
+  assert.equal(pastEnd.note,undefined);
+
+  // Checksum reuse from read_file, stale checksum rejection, and native rename via transfer_file.
+  const notePath=path("note.txt");
+  await call("write_file",{path:notePath,mode:"create",content:"alpha\nbeta\n"});
+  const initialRead=await call("read_file",{path:notePath});
+  const edited=await call("edit_files",{apply:true,files:[{path:notePath,sha256:initialRead.sha256,edits:[{old_text:"alpha",new_text:"ALPHA"}]}]});
+  assert.equal(edited.status,"completed");
+  const staleEdit=await client.callTool({name:"edit_files",arguments:{apply:true,files:[{path:notePath,sha256:initialRead.sha256,edits:[{old_text:"ALPHA",new_text:"OLD"}]}]}});
+  assert.equal(staleEdit.isError,true);
+  assert.equal(await readFile(join(dir,"note.txt"),"utf8"),"ALPHA\nbeta\n");
+
+  const renamedPath=path("note-renamed.txt");
+  await call("transfer_file",{mode:"move",path:notePath,destination:renamedPath});
+  await assert.rejects(()=>stat(join(dir,"note.txt")),{code:"ENOENT"});
+  assert.equal(await readFile(join(dir,"note-renamed.txt"),"utf8"),"ALPHA\nbeta\n");
+});

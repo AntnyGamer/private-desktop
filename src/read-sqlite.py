@@ -38,7 +38,8 @@ def run(req):
     if not path or not os.path.isfile(path):
         raise ValueError("Database file not found.")
     norm = os.path.abspath(path).replace("\\", "/")
-    uri = "file:///" + quote(norm.lstrip("/"), safe="/:") + "?mode=ro"
+    prefix = "file://" if norm.startswith("//") else "file:///"
+    uri = prefix + quote(norm.lstrip("/"), safe="/:") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=3.0)
     try:
         conn.execute("PRAGMA query_only = ON;")
@@ -97,6 +98,8 @@ def run(req):
                 row = [format_cell(v) for v in raw_row]
                 cost = len(json.dumps(row)) + 2
                 if used + cost > MAX_RESULT_BYTES:
+                    if not rows:
+                        raise ValueError("Query row exceeds response budget.")
                     truncated = True
                     break
                 used += cost
@@ -110,7 +113,7 @@ if __name__ == "__main__":
     try:
         payload = json.load(sys.stdin)
         print(json.dumps(run(payload), ensure_ascii=True, allow_nan=False))
-    except sqlite3.OperationalError as err:
+    except sqlite3.DatabaseError as err:
         msg = str(err).strip()
         if "authorized" in msg.lower():
             print(json.dumps({"error": "Refused non-read-only SQL operation."}))
@@ -118,9 +121,6 @@ if __name__ == "__main__":
             print(json.dumps({"error": "SQLite query timed out after 3 seconds."}))
         else:
             print(json.dumps({"error": "SQLite error: " + msg[:240]}))
-        sys.exit(1)
-    except sqlite3.ProgrammingError as err:
-        print(json.dumps({"error": "SQLite error: " + str(err).strip()[:240]}))
         sys.exit(1)
     except ValueError as err:
         print(json.dumps({"error": str(err).strip()[:240]}))

@@ -19,9 +19,10 @@ try {
     if ($rangeText -cmatch '^[A-Za-z]{1,2}[1-9][0-9]{0,4}$') { $rangeText = "$rangeText`:$rangeText" }
     if ($rangeText -cnotmatch '^[A-Za-z]{1,2}[1-9][0-9]{0,4}:[A-Za-z]{1,2}[1-9][0-9]{0,4}$') {throw 'Expected a bounded A1 range.'}
     $range=$sheet.Range($rangeText)
-    if ($range.Rows.Count -ne $inputData.rows.Count -or $range.Cells.Count -gt 10000) {throw 'Range and rows differ.'}
+    if (($range.Row + $range.Rows.Count - 1) -gt 65536 -or ($range.Column + $range.Columns.Count - 1) -gt 256 -or $range.Cells.Count -gt 10000) {throw 'Range exceeds legacy XLS limits.'}
+    if ($inputData.rows.Count -gt $range.Rows.Count) {throw 'Content overflows range rows.'}
     for($y=0;$y -lt $inputData.rows.Count;$y++) {
-        if ($inputData.rows[$y].Count -ne $range.Columns.Count) {throw 'Range and columns differ.'}
+        if ($inputData.rows[$y].Count -gt $range.Columns.Count) {throw 'Content overflows range columns.'}
         for($x=0;$x -lt $inputData.rows[$y].Count;$x++) {
             $cell=$range.Cells.Item($y+1,$x+1)
             try {

@@ -5,18 +5,10 @@ $installRoot = [IO.Path]::GetFullPath((Split-Path -Parent (Split-Path -Parent $P
 $taskName='Private PC - reviewed connection'
 $exe=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 $keyPath=Join-Path $installRoot '.runtime\unattended-key.dpapi'
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
+$identity=Assert-StandardUser
 $task=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if($task){
-    $check=Test-OwnTaskStrict $task $installRoot $identity $exe
-    switch($check.Status){
-        'unknown_owner' { throw 'Cannot confirm task ownership; not removed.' }
-        'other_user' { throw 'Task belongs to a different user; not removed.' }
-        'other_live' { throw "Task belongs to another live installation ($($check.OtherDir)); not removed." }
-        'other_stale' { throw "Task points to a missing installation folder ($($check.OtherDir)). Rerun Setup-Private-Desktop.ps1 -Repair to remove the stale task." }
-        'invalid' { throw 'Task belongs to another installation; not removed.' }
-    }
+    Assert-OwnTaskStrict (Test-OwnTaskStrict $task $installRoot $identity $exe) 'Rerun Setup-Private-Desktop.ps1 -Repair to remove the stale task.'
 }
 if((Read-Host 'Type DISABLE to stop and remove this startup task and its encrypted runtime key') -cne 'DISABLE'){return}
 if($task){Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue;Unregister-ScheduledTask -TaskName $taskName -Confirm:$false}

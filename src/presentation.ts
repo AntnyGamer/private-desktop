@@ -140,11 +140,12 @@ export function activityRequest(name: string, a: Record<string, unknown>): strin
   }
 }
 
-const activityResultTools = new Set(["start_process", "send_input", "read_process_output", "start_search", "get_more_search_results", "edit_files", "replace_in_files", "read_files", "read_file_lines", "file_info", "list_directory", "transfer_file", "delete_file", "read_sqlite", "device_status"]);
+const processTools = new Set(["start_process", "send_input", "read_process_output"]);
+const activityResultTools = new Set([...processTools, "start_search", "get_more_search_results", "edit_files", "replace_in_files", "read_files", "read_file_lines", "file_info", "list_directory", "transfer_file", "delete_file", "read_sqlite", "device_status"]);
 
 function activityResultData(name: string, d: any): string {
   if (!activityResultTools.has(name) || !d || typeof d !== "object") return "";
-  if (name === "start_process" || name === "send_input" || name === "read_process_output") {
+  if (processTools.has(name)) {
     const exit = typeof d.exit === "number" && Number.isSafeInteger(d.exit) ? d.exit : undefined;
     const state = d.done === true ? (exit === undefined ? "process ended" : "process exited " + exit) : d.possiblePrompt === true ? "prompt detected; process still running" : "process still running";
     return state + "; " + quantity(typeof d.output === "string" ? d.output.length : 0, "character") + (d.more === true ? "; more output available" : "");
@@ -199,9 +200,8 @@ export type LogLevel = "standard" | "detailed";
 export function parseLogLevel(raw: string | undefined | null): LogLevel | null {
   const value = (raw ?? "").trim();
   if (value === "detailed") return "detailed";
-  // Map legacy "compact" and "off" values to concise "standard" output so the
-  // two-state Console activity checkbox always reflects actual console behavior.
-  if (value === "standard" || value === "compact" || value === "off") return "standard";
+  // Both ChatGPT ("standard") and Private Tunnel ("compact") map to concise output.
+  if (value === "standard" || value === "compact") return "standard";
   return null;
 }
 
@@ -553,7 +553,7 @@ type ProcessOutcome = {
 };
 
 function parseProcessOutcomeData(tool: string, data: any): ProcessOutcome | undefined {
-  if ((tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output") || !data || typeof data !== "object" || typeof data.done !== "boolean") {
+  if (!processTools.has(tool) || !data || typeof data !== "object" || typeof data.done !== "boolean") {
     return undefined;
   }
   const exitCode = typeof data.exit === "number" && Number.isSafeInteger(data.exit) ? data.exit : undefined;
@@ -574,7 +574,7 @@ function parseProcessOutcomeData(tool: string, data: any): ProcessOutcome | unde
 }
 
 function parseProcessOutcome(tool: string, text: string | undefined): ProcessOutcome | undefined {
-  if (!text || (tool !== "start_process" && tool !== "send_input" && tool !== "read_process_output")) return undefined;
+  if (!text || !processTools.has(tool)) return undefined;
   try { return parseProcessOutcomeData(tool, JSON.parse(text)); } catch { return undefined; }
 }
 
@@ -612,7 +612,7 @@ function formatResultDetails(
 
   const target = effectiveCall(tool, args);
   if (tool === "device_call") {
-    const isProcessTarget = target.tool === "start_process" || target.tool === "send_input" || target.tool === "read_process_output";
+    const isProcessTarget = processTools.has(target.tool);
     if (!isProcessTarget && (suppressSensitiveOutput || hasSensitiveTargetPath(tool, args, data))) {
       return { lines: ["[output hidden: possible sensitive value]"], outcome: "ok" };
     }
@@ -621,7 +621,7 @@ function formatResultDetails(
     }
   }
 
-  if (tool === "start_process" || tool === "send_input" || tool === "read_process_output") {
+  if (processTools.has(tool)) {
     const proc = parseProcessOutcomeData(tool, data);
     if (!proc) return { lines: [] };
     const outcome: ResultOutcome = proc.launchFailed ? "error"
@@ -1135,7 +1135,6 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}) {
           return;
         }
 
-        // Standard mode: concise single outcome line
         const proc = parseProcessOutcome(event.tool, event.text);
         if (proc?.sessionId && t.sensitiveCommand) rememberSession(proc.sessionId, true);
         let statusText: string;

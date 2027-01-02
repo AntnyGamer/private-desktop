@@ -644,7 +644,7 @@
   function retryPending(check){
     if(pendingCandidate&&ready&&!verifyingProof&&!finished&&!busy&&recheck.hidden&&check())verifyAndReveal(pendingCandidate);
   }
-  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.0.2"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  rpc("ui/initialize",{appInfo:{name:"Private Desktop",version:"2.0.3"},appCapabilities:{},protocolVersion:"2026-01-26"})
     .then(init=>{
       ready=true;
       applyHostContext(init?.hostContext);

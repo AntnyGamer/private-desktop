@@ -308,10 +308,7 @@ function Get-NodeDepsState([string]$markerPath, [string]$lockHash) {
     $raw = if ([IO.File]::Exists($markerPath) -and -not (Test-ReparsePath $markerPath)) { [IO.File]::ReadAllText($markerPath).Trim() } else { '' }
     $hashMatches = $false
     $recordedDev = $null
-    if ($raw -ceq $lockHash) {
-        $hashMatches = $true
-        $recordedDev = 'legacy'
-    } elseif ($raw -ceq "$lockHash|dev=0") {
+    if ($raw -ceq "$lockHash|dev=0") {
         $hashMatches = $true
         $recordedDev = $false
     } elseif ($raw -ceq "$lockHash|dev=1") {
@@ -331,21 +328,17 @@ function Sync-NodeDependencies([string]$installRoot, [string]$nodeExe, [string]$
     $hasRuntimeTypes = [IO.File]::Exists((Join-Path $nodeModules 'playwright-core\types\types.d.ts')) -and
         [IO.File]::Exists((Join-Path $nodeModules 'zod\index.d.cts'))
 
-    if (-not $Repair -and $state.HashMatches -and (
-        (($state.RecordedDev -is [bool]) -and ($state.RecordedDev -eq $includeDev)) -or
-        ($includeDev -and ('legacy' -ceq $state.RecordedDev))
-    )) {
+    if (-not $Repair -and $state.HashMatches -and ($state.RecordedDev -is [bool]) -and ($state.RecordedDev -eq $includeDev)) {
         & $nodeExe $npmCli ls --depth=0 --offline $modeFlag *> $null
         if ($LASTEXITCODE -eq 0 -and (-not $includeDev -or $hasRuntimeTypes)) {
             Optimize-NodeModules $installRoot -OmitTypes:(-not $includeDev)
-            if ('legacy' -ceq $state.RecordedDev) { [IO.File]::WriteAllText($marker, $markerValue) }
             Write-Host 'Reusing installed Node dependencies for this lockfile.'
             return
         }
     }
 
     $synced = $false
-    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ((($state.RecordedDev -is [bool]) -and $state.RecordedDev) -or ('legacy' -ceq $state.RecordedDev)) -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+    if (-not $Repair -and -not $includeDev -and $state.HashMatches -and ($state.RecordedDev -is [bool]) -and $state.RecordedDev -and (Test-Path -LiteralPath $nodeModules -PathType Container)) {
         Write-Host 'Pruning TypeScript dev dependencies from runtime installation...'
         & $nodeExe $npmCli prune --omit=dev --offline --ignore-scripts --no-fund --no-audit
         if ($LASTEXITCODE -eq 0) {

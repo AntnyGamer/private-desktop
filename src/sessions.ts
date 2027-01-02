@@ -375,30 +375,27 @@ export class Sessions {
     const requestedCursor=cursor;
     const candidate=()=>{
       if(s.done||s.stopReason)return undefined;
-      if(requireFreshPrompt||waitFor==="prompt"){
+      const isFresh=requireFreshPrompt||waitFor==="prompt";
+      let freshSlice="";
+      if(isFresh){
         const freshStart=Math.max(0,requestedCursor-s.dropped);
         if(freshStart>=s.text.length)return undefined;
-        const freshSlice=s.text.slice(Math.max(freshStart,s.text.length-2048));
+        freshSlice=s.text.slice(Math.max(freshStart,s.text.length-2048));
         const direct=detectPrompt(freshSlice);
         if(direct)return direct;
         if(freshSlice.trim().length===0)return undefined;
-        const maxTurn=Math.max(s.streams.stdout.turn,s.streams.stderr.turn);
-        for(const st of [s.streams.stdout,s.streams.stderr]){
-          if(st.turn===maxTurn&&st.text){
-            const k=detectPrompt(st.text);
-            const tail=st.text.slice(-Math.min(st.text.length,32)).trim();
-            if(k&&tail&&freshSlice.includes(tail))return k;
-          }
-        }
-        return undefined;
+      }else{
+        const direct=detectPrompt(s.text);
+        if(direct)return direct;
       }
-      const direct=detectPrompt(s.text);
-      if(direct)return direct;
       const maxTurn=Math.max(s.streams.stdout.turn,s.streams.stderr.turn);
       for(const st of [s.streams.stdout,s.streams.stderr]){
         if(st.turn===maxTurn&&st.text){
           const k=detectPrompt(st.text);
-          if(k)return k;
+          if(!k)continue;
+          if(!isFresh)return k;
+          const tail=st.text.slice(-Math.min(st.text.length,32)).trim();
+          if(tail&&freshSlice.includes(tail))return k;
         }
       }
       return undefined;

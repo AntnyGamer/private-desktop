@@ -1,6 +1,6 @@
 """Read only explicitly requested public HTTPS text, without proxy or credentials."""
 import base64, http.client, io, ipaddress, json, socket, ssl, sys, zlib
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import urlsplit, urljoin, urldefrag
 
 def allowed_ip(value):
     address = ipaddress.ip_address(value)
@@ -105,14 +105,17 @@ def handle_response(url, response, max_bytes):
                 else:
                     rgb = img.convert("RGB")
                 rgb.thumbnail((1200, 1200))
-                pw, ph = rgb.size
-                for q in (75, 50, 30):
-                    buf = io.BytesIO()
-                    rgb.save(buf, format="JPEG", quality=q, optimize=True)
-                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                    if len(b64) <= 115000:
-                        return {"url": url, "status": response.status, "contentType": content_type, "isImage": True, "mimeType": "image/jpeg", "width": orig_w, "height": orig_h, "previewWidth": pw, "previewHeight": ph, "image": b64}
-                raise ValueError("Image preview exceeds limit.")
+                while True:
+                    pw, ph = rgb.size
+                    for q in (75, 50, 30):
+                        buf = io.BytesIO()
+                        rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                        if len(b64) <= 115000:
+                            return {"url": url, "status": response.status, "contentType": content_type, "isImage": True, "mimeType": "image/jpeg", "width": orig_w, "height": orig_h, "previewWidth": pw, "previewHeight": ph, "image": b64}
+                    if max(rgb.size) <= 256:
+                        raise ValueError("Image preview exceeds limit.")
+                    rgb.thumbnail((max(256, int(max(rgb.size) * 0.75)),) * 2)
     raise ValueError("Only text, JSON, XML, PDF, and image responses are supported.")
 
 def fetch_once(conn, url, parsed, max_bytes, accept, unrestricted):
@@ -123,7 +126,7 @@ def fetch_once(conn, url, parsed, max_bytes, accept, unrestricted):
             if response.status in (301,302,303,307,308):
                 location=response.getheader("Location")
                 if not location: raise ValueError("Invalid redirect")
-                return urljoin(url,location), None
+                return urldefrag(urljoin(url,location))[0], None
             if unrestricted:
                 content_type=response.getheader("Content-Type","").split(";")[0].lower().strip()
                 encoding=response.getheader("Content-Encoding","").lower().strip()

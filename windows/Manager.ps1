@@ -21,22 +21,20 @@ function IsInstallation([string]$path) {
 }
 $script:scheduleService = $null
 function Read-Task([string]$name) {
-    if ($null -eq $script:scheduleService) {
-        $svc = New-Object -ComObject Schedule.Service
-        $svc.Connect()
-        $script:scheduleService = $svc
-    }
-    try { $task = $script:scheduleService.GetFolder('\').GetTask($name) }
-    catch [Runtime.InteropServices.COMException] {
-        if ($_.Exception.HResult -in @(-2147024894, -2147024893)) { return $null } # FILE/PATH_NOT_FOUND
-        $script:scheduleService = $null
-        $svc = New-Object -ComObject Schedule.Service
-        $svc.Connect()
-        $script:scheduleService = $svc
-        try { $task = $script:scheduleService.GetFolder('\').GetTask($name) }
-        catch [Runtime.InteropServices.COMException] {
-            if ($_.Exception.HResult -in @(-2147024894, -2147024893)) { return $null }
-            throw
+    $task = $null
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if ($null -eq $script:scheduleService) {
+            $svc = New-Object -ComObject Schedule.Service
+            $svc.Connect()
+            $script:scheduleService = $svc
+        }
+        try {
+            $task = $script:scheduleService.GetFolder('\').GetTask($name)
+            break
+        } catch [Runtime.InteropServices.COMException] {
+            if ($_.Exception.HResult -in @(-2147024894, -2147024893)) { return $null } # FILE/PATH_NOT_FOUND
+            if ($attempt -eq 1) { throw }
+            $script:scheduleService = $null
         }
     }
     $state = switch ([int]$task.State) { 1 {'Disabled'} 2 {'Queued'} 3 {'Ready'} 4 {'Running'} default {'Unknown'} }

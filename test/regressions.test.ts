@@ -396,10 +396,10 @@ test("forwardToBridge maps mid-body abort/timeout to PeerRpcError peer_timeout (
   );
 });
 
-test("read-sqlite.py handles non-finite floats and public-url.py enforces IPv6 2000::/3 and RGBA white compositing", () => {
+test("read-sqlite.py handles non-finite floats, EXPLAIN write denial, and public-url.py enforces IPv6/RGBA/downscaling", () => {
   const py = formatsPythonPath(base);
   const res = spawnSync(py, ["-I", "-c", `
-import importlib.util, io, json, sys
+import base64, importlib.util, io, json, os, sqlite3, subprocess, sys, tempfile
 from PIL import Image
 
 sspec = importlib.util.spec_from_file_location("read_sqlite", sys.argv[1])
@@ -407,6 +407,19 @@ sm = importlib.util.module_from_spec(sspec)
 sspec.loader.exec_module(sm)
 assert json.dumps(sm.format_cell(float("inf")), allow_nan=False) == '"inf"'
 assert json.dumps(sm.format_cell(float("nan")), allow_nan=False) == '"nan"'
+
+with tempfile.TemporaryDirectory() as td:
+    db = os.path.join(td, "t.sqlite")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x TEXT)")
+    con.execute("INSERT INTO t VALUES (?)", ("a" * 4000,))
+    con.commit()
+    con.close()
+    denied = subprocess.run([sys.executable, "-I", sys.argv[1]], input=json.dumps({
+        "path": db, "action": "query", "query": "EXPLAIN INSERT INTO t VALUES ('x')"
+    }), text=True, capture_output=True)
+    assert denied.returncode == 1
+    assert "Refused non-read-only SQL operation." in denied.stdout
 
 pspec = importlib.util.spec_from_file_location("public_url", sys.argv[2])
 pm = importlib.util.module_from_spec(pspec)
@@ -424,12 +437,30 @@ class Resp:
         return self._b.read(n)
     def __init__(self, b): self._b = io.BytesIO(b)
 out = pm.handle_response("https://example.com/t.png", Resp(buf.getvalue()), 1024)
-import base64
 rendered = Image.open(io.BytesIO(base64.b64decode(out["image"])))
 r, g, b = rendered.getpixel((4, 4))
 assert r > 240 and g > 240 and b > 240, f"Expected white canvas, got {(r, g, b)}"
+
+# Noisy 1200x1200 image must downscale to fit preview budget rather than failing.
+noisy = Image.frombytes("RGB", (1200, 1200), os.urandom(1200 * 1200 * 3))
+nbuf = io.BytesIO()
+noisy.save(nbuf, format="PNG")
+nout = pm.handle_response("https://example.com/noisy.png", Resp(nbuf.getvalue()), 1024)
+assert nout["isImage"] is True and len(nout["image"]) <= 115000 and nout["previewWidth"] < 1200
 print("py-reg-ok")
 `, join(base, "src", "read-sqlite.py"), join(base, "src", "public-url.py")], { encoding: "utf8", windowsHide: true });
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout.trim(), "py-reg-ok");
+});
+
+test("sanitizeConsoleUrl keeps [redacted] unencoded and needsOutputReview respects peerApproved for read_binary", async () => {
+  const { sanitizeConsoleUrl } = await import("../src/redact.ts");
+  const { needsOutputReview } = await import("../src/desktop.ts");
+  assert.equal(sanitizeConsoleUrl("https://example.com/p?next=sk-123456789012"), "https://example.com/p?next=[redacted]");
+  assert.equal(sanitizeConsoleUrl("https://example.com/p?next=Bearer+sk-123456789012"), "https://example.com/p?next=Bearer%20[redacted]");
+  assert.equal(needsOutputReview({
+    name: "read_binary", trusted: false, external: false, reviewOutput: true,
+    combined: false, sharedSession: false, outputGrant: false, publicFetchCombined: false,
+    image: false, screenshotGrant: false, peerApproved: true
+  }), false);
 });

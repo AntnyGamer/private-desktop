@@ -96,6 +96,8 @@ test("OAuth, full 60-tool routing (single & multi PC), image/resource forwarding
     await c.connect(new StreamableHTTPClientTransport(new URL(audience), {
       requestInit: { headers: { Authorization: "Bearer " + await jwt(sub) } }
     }));
+    assert.match(c.getInstructions() ?? "", /document_offset/);
+    assert.match(c.getInstructions() ?? "", /sha256/i);
     const { tools } = await c.listTools();
     assert.deepEqual(tools.map(x => x.name).sort(), expectedToolNames);
     assert.ok(tools.every(x => x._meta.securitySchemes[0].type === "oauth2"));
@@ -208,7 +210,7 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
           : { DEVICE_KEY: env.DEVICE_KEY };
         return route(request, {
           ...env, ACCOUNTS: wrap, ...keyEnv, ORIGIN: new URL(request.url).origin, ISSUER: "${issuer}",
-          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc", MAX_DAILY_CALLS: request.headers.get("X-Daily-Cap") || "500",
+          CHAT_CLIENT: "chat", WINDOWS_CLIENT: "pc",
           RATE_LIMIT_DEVICE: devLimit, RATE_LIMIT_ACCOUNT: acctLimit, RATE_LIMIT_PAIR: pairLimit
         }, keys);
       } };` },
@@ -289,7 +291,7 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   const capTok = await jwt("cap");
   const capCall = () => fetch(origin + "/mcp", {
     method: "POST",
-    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json", "X-Daily-Cap": "2" },
+    headers: { Authorization: "Bearer " + capTok, "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "list_directory", arguments: {} } })
   }).then(r => r.json());
   for (let i = 0; i < 8; i++) assert.equal((await capCall()).result?.isError, undefined);
@@ -314,7 +316,6 @@ test("Hardening: HMAC gate, rate limits, 512 KB/1 MiB bounds, per-PC cap 8, SSE 
   assert.equal(sseRes.headers.get("content-type"), "text/event-stream");
   await sseRes.body.cancel();
 
-  // HTTP-date Retry-After helper.
   assert.equal(parseRetryAfter(" 12 "), 12000);
   const httpDateMs = parseRetryAfter(new Date(Date.now() + 30000).toUTCString());
   assert.ok(httpDateMs >= 25000 && httpDateMs <= 35000);

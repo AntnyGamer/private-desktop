@@ -170,6 +170,10 @@ export async function formatOp(path:string,format:string,op:string,args:object,s
         cost+=JSON.stringify(items[i]).length+1;
         if(i>0&&cost>90000){items.length=i;result.next=result.offset+i;break;}
       }
+      if(result.next!==null&&result.next!==undefined&&typeof result.total==="number"&&result.next<result.total){
+        const unit=format==="docx"?"blocks":"pages";
+        result.note=`More ${unit} remain (${result.total-result.next} after this page; total ${result.total}). Call read_file with document_offset=${result.next} to continue (or raise document_limit up to 10).`;
+      }
     }
   }
   return {path,sha256:sha,...result};
@@ -543,7 +547,7 @@ export async function setLocalLimit(key:"outputKiB"|"editMiB"|"maxSessions"|"ses
   try {
     const st=await lstat(p);
     if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1)reject("Protected settings path.");
-    const config=JSON.parse(await readFile(p,"utf8"));
+    const config=JSON.parse((await readFile(p,"utf8")).replace(/^\uFEFF/,""));
     config[key]=value;
     await writeFile(temp,JSON.stringify(config,null,2)+"\n",{flag:"wx"});
     const now=await lstat(p);

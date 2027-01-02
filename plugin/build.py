@@ -20,7 +20,11 @@ host = origin[8:]
 included_host = host.endswith(".workers.dev")
 if included_host and not re.fullmatch(r"private-desktop\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev", host):
     sys.exit("Use the permanent https://private-desktop.<account>.workers.dev origin, not a preview URL.")
-if not draft and (".invalid" in str(cfg) or "replace-" in str(cfg) or "Pending verification" in str(cfg)):
+if not draft and (
+    any(".invalid" in str(cfg.get(k, "")) for k in ("ORIGIN", "ISSUER", "email"))
+    or any(str(cfg.get(k, "")).startswith("replace-") for k in ("CHAT_CLIENT", "WINDOWS_CLIENT"))
+    or "Pending verification" in str(cfg.get("publisher", ""))
+):
     sys.exit("Complete the deployment settings first.")
 clients = [cfg[k] for k in ("CHAT_CLIENT", "WINDOWS_CLIENT")]
 if clients[0] == clients[1] or not all(re.fullmatch(r"[a-zA-Z0-9_-]+", c) for c in clients):

@@ -32,7 +32,7 @@ export function parsePublicModeAction(line: string): { mode: PublicMode; seq?: n
   return parsed ? (parsed.seq !== undefined ? { mode: parsed.value, seq: parsed.seq } : { mode: parsed.value }) : null;
 }
 
-const logActionRe = /^log:(off|compact|standard|detailed)(?::([1-9][0-9]{0,8}))?$/;
+const logActionRe = /^log:(compact|standard|detailed)(?::([1-9][0-9]{0,8}))?$/;
 export function parsePublicLogAction(line: string): { level: PublicLogLevel; seq?: number } | null {
   const parsed = parseSequencedAction<string>(line, logActionRe);
   if (!parsed) return null;

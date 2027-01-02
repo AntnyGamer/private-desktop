@@ -412,7 +412,7 @@ function Invoke-ConditionalBuildAndDeps {
     try {
         $marker = Join-Path $installRoot 'node_modules\.private-desktop-lock'
         $existingMarker = if ([IO.File]::Exists($marker) -and -not (Test-ReparsePath $marker)) { [IO.File]::ReadAllText($marker).Trim() } else { '' }
-        # Preserve explicit -IncludeDev installations; upgrade legacy bare-hash or runtime-only installs to omit devDeps.
+        # Preserve explicit -IncludeDev installations; default to runtime-only (omitting devDeps).
         $preserveDev = $existingMarker.EndsWith('|dev=1', [StringComparison]::Ordinal)
         Sync-NodeDependencies $installRoot $node $npm $preserveDev
 
@@ -496,11 +496,30 @@ try {
     if ($ApplyStaged -or $Apply) {
         $manifest = $null
         if ($ApplyStaged) {
-            if (-not [IO.File]::Exists($stagedManifestPath)) { throw 'No staged update found. Check for updates again.' }
+            if (-not [IO.File]::Exists($stagedManifestPath) -or (Test-ReparsePath $stagedManifestPath)) { throw 'No staged update found. Check for updates again.' }
             $manifest = [IO.File]::ReadAllText($stagedManifestPath) | ConvertFrom-Json
-            if (-not $manifest.packageRoot -or -not [IO.Directory]::Exists($manifest.packageRoot)) {
+            if (-not $manifest.stageDir -or -not $manifest.packageRoot -or -not [IO.Directory]::Exists($manifest.stageDir) -or -not [IO.Directory]::Exists($manifest.packageRoot)) {
                 throw 'Staged update files are missing. Check for updates and retry.'
             }
+            $rtTrim = [IO.Path]::GetFullPath($runtime).TrimEnd('\')
+            $rtFull = $rtTrim + '\'
+            $stageFull = [IO.Path]::GetFullPath([string]$manifest.stageDir).TrimEnd('\')
+            $stageLeaf = [IO.Path]::GetFileName($stageFull)
+            if (-not $stageFull.StartsWith($rtFull, [StringComparison]::OrdinalIgnoreCase) -or ([IO.Path]::GetDirectoryName($stageFull).TrimEnd('\') -ine $rtTrim) -or ($stageLeaf -notlike 'update-stage-*')) {
+                throw 'Staged update directory is invalid. Check for updates and retry.'
+            }
+            $pkgFull = [IO.Path]::GetFullPath([string]$manifest.packageRoot).TrimEnd('\')
+            if (($pkgFull -ine $stageFull) -and (-not $pkgFull.StartsWith($stageFull + '\', [StringComparison]::OrdinalIgnoreCase))) {
+                throw 'Staged update path is outside the staging directory. Check for updates and retry.'
+            }
+            $curPath = $pkgFull
+            while ($curPath -and ($curPath -ine $rtTrim)) {
+                if (Test-ReparsePath $curPath) {
+                    throw 'Staged update path is linked. Check for updates and retry.'
+                }
+                $curPath = [IO.Path]::GetDirectoryName($curPath).TrimEnd('\')
+            }
+            $manifest.packageRoot = $pkgFull
         } else {
             $info = if ($SourceArchive) { $null } else { Get-UpdateInfo (-not $Force) }
             if (-not $SourceArchive -and -not $info.updateAvailable -and -not $Force) {
