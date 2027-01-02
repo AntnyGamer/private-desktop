@@ -217,7 +217,7 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         return path;
     }
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 524288, RecursionLimit = 32 };
-    private readonly Label state = new Label(), detail = new Label(), version = new Label(), notice = new Label();
+    private readonly Label state = new Label(), detail = new Label(), notice = new Label();
     private readonly Label overviewChatGptState = new Label(), overviewChatGptDetail = new Label();
     private readonly Label overviewTunnelState = new Label(), overviewTunnelDetail = new Label(), overviewAppMeta = new Label();
     private readonly Label publicStatusState = new Label(), publicEmptyLabel = new Label(), publicSharedPathLabel = new Label();
@@ -429,29 +429,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
     private const string PublicSetupHint = "Go to the ChatGPT tab to link your ChatGPT account and get started.";
     private const string PublicPipePrefix = @"\\.\pipe\PrivatePD-Public-";
 
-    private void StopLegacyPublicConsole()
-    {
-        if (string.IsNullOrEmpty(root)) return;
-        string pidPath = Path.Combine(root, ".runtime", "public-console.json");
-        if (!File.Exists(pidPath)) return;
-        try {
-            var data = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(pidPath, Encoding.UTF8));
-            int pid;
-            if (data != null && data.ContainsKey("pid") && int.TryParse(TextValue(data, "pid"), out pid) && pid > 0) {
-                try {
-                    using (var p = Process.GetProcessById(pid)) {
-                        if (string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase) &&
-                            !string.IsNullOrEmpty(publicNodePath) &&
-                            string.Equals(p.MainModule.FileName, publicNodePath, StringComparison.OrdinalIgnoreCase)) {
-                            p.Kill();
-                            p.WaitForExit(1500);
-                        }
-                    }
-                } catch {}
-            }
-        } catch {}
-        try { File.Delete(pidPath); } catch {}
-    }
     private bool TryReadPublicConsoleDescriptor(out int pid, out string pipeName, out string token)
     {
         pid = 0; pipeName = ""; token = "";
@@ -1019,10 +996,8 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         UpdateModeVisibility();
         UpdateButtons();
         Task.Run(async () => {
-            // Attach seamlessly to an already-running ChatGPT console before checking/launching a new one.
             if (!skipInitialAttach && await ConnectAndListenPublicPipeAsync(gen, 2000, true) == 1) return;
             if (controllerDisposed || gen != publicPipeGen) return;
-            // Backend mutual-exclusion check before spawning the ChatGPT console.
             try {
                 await Call(Request("checkStartPublic"));
             } catch (Exception ex) {
@@ -1037,7 +1012,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
                 return;
             }
             if (controllerDisposed || gen != publicPipeGen) return;
-            StopLegacyPublicConsole();
             Process launched = LaunchPublicConsole();
             if (launched == null) {
                 if (gen == publicPipeGen && !controllerDisposed && IsHandleCreated) {
@@ -1963,7 +1937,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         var subtitle = new Label { Text = "Manage ChatGPT access to this Windows PC.", AutoSize = true, Font = UiFont(9f), ForeColor = Muted, BackColor = Color.Transparent, Margin = new Padding(0, 1, 0, 0) };
         header.Controls.Add(title, 1, 0);
         header.Controls.Add(subtitle, 1, 1);
-        version.Text = "Local manager"; version.Visible = false;
         versionPill.SetStyle("Local manager", Color.FromArgb(226, 232, 240), Muted, CardBorder);
         versionPill.Anchor = AnchorStyles.Right;
         versionPill.Margin = new Padding(10, 4, 0, 0);
@@ -2858,7 +2831,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
         string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
             ? "v" + ver + " (v" + latestVersion + " available)"
             : "v" + ver;
-        SetText(version, verLabel);
         if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
         else versionPill.SetStyle(verLabel, Color.FromArgb(226, 232, 240), Muted, CardBorder);
         SetText(updateLabel, updateAvailable && !string.IsNullOrEmpty(latestVersion)
@@ -3138,7 +3110,6 @@ internal sealed class PrivateDesktopManager : Form, IMessageFilter
             string verLabel = updateAvailable && !string.IsNullOrEmpty(latestVersion)
                 ? "v" + curVer + " (v" + latestVersion + " available)"
                 : "v" + curVer;
-            version.Text = verLabel;
             if (updateAvailable && !string.IsNullOrEmpty(latestVersion)) versionPill.SetStyle(verLabel, AccentSoft, Accent, Color.FromArgb(191, 219, 254));
             else versionPill.SetStyle(verLabel, Color.FromArgb(226, 232, 240), Muted, CardBorder);
             updateLabel.Text = updateAvailable && !string.IsNullOrEmpty(latestVersion)

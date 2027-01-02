@@ -115,7 +115,7 @@ export function sanitizeConsoleUrl(rawUrl: string): string {
     for (const [key, val] of u.searchParams.entries()) {
       const safeKey = encodeURIComponent(key);
       if (sensitiveUrlParamRe.test(key)) params.push(`${safeKey}=[redacted]`);
-      else params.push(`${safeKey}=${encodeURIComponent(redactConsoleText(val))}`);
+      else params.push(`${safeKey}=${encodeURIComponent(redactConsoleText(val)).replaceAll("%5Bredacted%5D", "[redacted]")}`);
     }
     const query = params.length ? `?${params.join("&")}` : "";
     const hash = u.hash ? (isSensitiveText(u.hash) ? "#[redacted]" : redactConsoleText(u.hash)) : "";

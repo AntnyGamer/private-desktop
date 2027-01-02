@@ -425,16 +425,8 @@ class Helper {
         } catch {}
         return preferred;
     }
-    const string MsgChatGptBlocked = PrivateDesktopShared.MsgChatGptBlocked;
-    const string MsgPrivateBlocked = PrivateDesktopShared.MsgPrivateBlocked;
     static string ComputeInstallHash() {
         return PrivateDesktopShared.InstallHashHex(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
-    }
-    static bool TryWaitMutex(System.Threading.Mutex mutex, int timeoutMs) {
-        return PrivateDesktopShared.TryWaitMutex(mutex, timeoutMs);
-    }
-    static bool IsMutexHeld(string name) {
-        return PrivateDesktopShared.IsMutexHeld(name);
     }
     // Atomically enforce mutual exclusion between the Private Tunnel ("host") and
     // ChatGPT relay console ("public") using a short-lived coordination gate.
@@ -442,19 +434,19 @@ class Helper {
         held = null;
         string hash = ComputeInstallHash();
         using (var gate = new System.Threading.Mutex(false, @"Local\PrivatePC-tunnel-gate-" + hash)) {
-            bool gateHeld = TryWaitMutex(gate, 5000);
+            bool gateHeld = PrivateDesktopShared.TryWaitMutex(gate, 5000);
             if (!gateHeld) {
                 Console.Error.WriteLine("Another tunnel startup is already in progress. Try again in a moment.");
                 return 1;
             }
             try {
                 if (role == "public") {
-                    if (IsMutexHeld(@"Local\PrivatePC-" + hash) || IsMutexHeld(@"Local\PrivatePC-host-" + hash)) {
-                        Console.Error.WriteLine(MsgChatGptBlocked);
+                    if (PrivateDesktopShared.IsMutexHeld(@"Local\PrivatePC-" + hash) || PrivateDesktopShared.IsMutexHeld(@"Local\PrivatePC-host-" + hash)) {
+                        Console.Error.WriteLine(PrivateDesktopShared.MsgChatGptBlocked);
                         return 10;
                     }
                     var owned = new System.Threading.Mutex(false, @"Local\PrivatePC-public-" + hash);
-                    if (!TryWaitMutex(owned, 0)) {
+                    if (!PrivateDesktopShared.TryWaitMutex(owned, 0)) {
                         owned.Dispose();
                         Console.Error.WriteLine("ChatGPT access console is already running for this installation.");
                         return 0;
@@ -463,12 +455,12 @@ class Helper {
                     return -1;
                 }
                 if (role == "host") {
-                    if (IsMutexHeld(@"Local\PrivatePC-public-" + hash)) {
-                        Console.Error.WriteLine(MsgPrivateBlocked);
+                    if (PrivateDesktopShared.IsMutexHeld(@"Local\PrivatePC-public-" + hash)) {
+                        Console.Error.WriteLine(PrivateDesktopShared.MsgPrivateBlocked);
                         return 11;
                     }
                     var owned = new System.Threading.Mutex(false, @"Local\PrivatePC-host-" + hash);
-                    if (!TryWaitMutex(owned, 0)) {
+                    if (!PrivateDesktopShared.TryWaitMutex(owned, 0)) {
                         owned.Dispose();
                         Console.Error.WriteLine("A previous Private Desktop host is still running. Close its launcher before reconnecting.");
                         return 1;

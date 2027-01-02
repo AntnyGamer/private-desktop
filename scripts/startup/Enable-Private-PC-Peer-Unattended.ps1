@@ -1,8 +1,8 @@
 #Requires -Version 7.2
 $ErrorActionPreference='Stop'
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'lib\Common.ps1')
 $installRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run as a standard user.'}
+$identity=Assert-StandardUser
 $taskName='Private PC - reviewed peer'
 if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){throw 'Peer startup task already exists.'}
 if (Get-ScheduledTask -TaskName 'Private PC - reviewed connection' -ErrorAction SilentlyContinue){throw 'Disable the main connector task on this peer first.'}

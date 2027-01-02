@@ -247,6 +247,24 @@ function validComponent(part:string){
   return !!part && (!blocked.test(part)||ordinaryDotFiles.has(part.toLowerCase())||ordinaryHiddenDirectory(part)) && !/[<>:"|?*~\x00-\x1f]|[ .]$/.test(part) &&
     !/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.|$)/i.test(part);
 }
+function assertValidSegments(parts:string[],skipFirst=false){
+  for(const [i,part] of parts.entries()){
+    if(i===0&&skipFirst)continue;
+    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
+  }
+}
+function expandDriveAlias(target:string,checkDrive:boolean){
+  const driveAlias=/^@ordinary-([a-z])(?:[\\/]|$)/i.exec(target);
+  if(!driveAlias)return target;
+  const drive=driveAlias[1]!.toUpperCase();
+  if(checkDrive&&!driveSet.has(drive))reject("Drive not authorized in local settings.");
+  return drive+":\\"+target.slice(driveAlias[0].length);
+}
+function expandHome(target:string){
+  if(target!=="~"&&!/^~[\\/]/.test(target))return target;
+  if(!process.env.USERPROFILE)reject("Windows home folder unavailable.");
+  return process.env.USERPROFILE+(target.length>1?"\\"+target.slice(2):"");
+}
 function ordinaryAbsolute(name:string,directory:boolean){
   const drive=name[0]!.toUpperCase();
   if(!driveSet.has(drive))reject("Drive not authorized in local settings.");
@@ -260,10 +278,7 @@ function ordinaryAbsolute(name:string,directory:boolean){
   const inDefault=lower===root.toLowerCase()||lower.startsWith(root.toLowerCase()+"\\");
   if(!inDefault && (lower===app||lower.startsWith(app+"\\")))reject("Plugin installation is protected.");
   const profilePath=parts[0]?.toLowerCase()==="users";
-  for(const [i,part] of parts.entries()){
-    if(i===0 && profilePath && full.slice(0,2).toLowerCase()===systemDrive)continue;
-    if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
-  }
+  assertValidSegments(parts,profilePath && full.slice(0,2).toLowerCase()===systemDrive);
   if(profilePath){
     if(full.slice(0,2).toLowerCase()!==systemDrive)reject("Other profile locations are protected.");
     if(parts.length===1 && directory)return full;
@@ -290,13 +305,7 @@ export function file(name: string, directory = false) {
   if(name.length>8192)reject("Path exceeds 8192 characters. Use a shorter folder alias.");
   if(isUnrestricted()){
     if(!name||/[\x00-\x1f<>\"|?*]/.test(name))reject("Invalid path.");
-    let target=name;
-    const driveAlias=/^@ordinary-([a-z])(?:[\\/]|$)/i.exec(target);
-    if(driveAlias)target=driveAlias[1]!.toUpperCase()+":\\"+target.slice(driveAlias[0].length);
-    if(target==="~"||/^~[\\/]/.test(target)){
-      if(!process.env.USERPROFILE)reject("Windows home folder unavailable.");
-      target=process.env.USERPROFILE+(target.length>1?"\\"+target.slice(2):"");
-    }
+    let target=expandHome(expandDriveAlias(name,false));
     const alias=/^@([a-z][a-z0-9_-]{0,31})(?:[\\/]|$)/.exec(target);
     if(alias){
       const basePath=roots.get(alias[1]!)??reject("Unknown authorized folder alias.");
@@ -310,12 +319,7 @@ export function file(name: string, directory = false) {
   // Accept common Windows path spellings without accepting UNC/device paths,
   // drive-relative paths or parent traversal. Validate every remaining segment.
   if(/^[\\/]/.test(name))reject("Use an authorized drive, workspace or folder alias.");
-  const driveAlias=/^@ordinary-([a-z])(?:[\\/]|$)/i.exec(name);
-  if(driveAlias){
-    const drive=driveAlias[1]!.toUpperCase();
-    if(!driveSet.has(drive))reject("Drive not authorized in local settings.");
-    name=drive+":\\"+name.slice(driveAlias[0].length);
-  }
+  name=expandDriveAlias(name,true);
   const prefix=/^[a-z]:[\\/]/i.exec(name)?.[0];
   const body=prefix?name.slice(prefix.length):name;
   const pieces=body.split(/[\\/]+/);
@@ -324,10 +328,7 @@ export function file(name: string, directory = false) {
   name=(prefix?prefix.slice(0,2)+"\\":"")+pieces.filter(p=>p&&p!==".").join("\\");
   if(!name)name=".";
   if(trailing&&!directory&&!name.endsWith("\\"))reject("Expected a file path without a trailing separator.");
-  if(name==="~"||/^~[\\/]/.test(name)){
-    if(!process.env.USERPROFILE)reject("Windows home folder unavailable.");
-    name=process.env.USERPROFILE+(name.length>1?"\\"+name.slice(2):"");
-  }
+  name=expandHome(name);
   if(directory && !/^[a-z]:[\\/]$/i.test(name))name=name.replace(/[\\/]+$/,"");
   if(/^[a-z]:[\\/]/i.test(name)){
     // Explicitly configured roots also accept their absolute paths, even when
@@ -347,7 +348,7 @@ export function file(name: string, directory = false) {
   if(alias){selected=roots.get(alias[1]!)??reject("Unknown authorized folder alias.");name=name.slice(alias[0].length)||".";}
   if (directory && name === ".") return selected;
   const parts = name.split(/[\\/]/);
-  for (const [i,part] of parts.entries()) if(!validComponent(part)||systemNames.test(part)||(part.startsWith(".")&&!ordinaryHiddenDirectory(part)&&i<parts.length-1))reject("Invalid or protected path.");
+  assertValidSegments(parts);
   const full = resolve(selected, ...parts);
   if (!full.startsWith(selected + "\\") || dirname(full) === full) reject("Outside workspace.");
   return full;

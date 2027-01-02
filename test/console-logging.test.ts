@@ -23,15 +23,14 @@ function makeRecorder(level: "standard" | "detailed", color = false) {
   return { lines, logger, text: () => lines.join("\n") };
 }
 
-test("parsePublicLogAction and parseLogLevel enforce two-state model with legacy migration and detailed default", async () => {
-  assert.deepEqual(parsePublicLogAction("log:off"), { level: "standard" });
+test("parsePublicLogAction and parseLogLevel enforce two-state model with detailed default", async () => {
   assert.deepEqual(parsePublicLogAction("log:compact"), { level: "standard" });
   assert.deepEqual(parsePublicLogAction("log:standard"), { level: "standard" });
   assert.deepEqual(parsePublicLogAction("log:detailed:12"), { level: "detailed", seq: 12 });
-  for (const bad of ["log:verbose", "log:off:0", "log:off:-1", "log:detailed:1:2", ""]) {
+  for (const bad of ["log:off", "log:verbose", "log:compact:0", "log:compact:-1", "log:detailed:1:2", ""]) {
     assert.equal(parsePublicLogAction(bad), null, bad);
   }
-  assert.equal(parseLogLevel("off"), "standard");
+  assert.equal(parseLogLevel("off"), null);
   assert.equal(parseLogLevel("compact"), "standard");
   assert.equal(parseLogLevel("standard"), "standard");
   assert.equal(parseLogLevel("detailed"), "detailed");
@@ -44,7 +43,7 @@ test("parsePublicLogAction and parseLogLevel enforce two-state model with legacy
     await writeFile(valid, "compact\n", "utf8");
     assert.equal(readLogLevelPreference(valid), "standard");
     await writeFile(valid, "off\n", "utf8");
-    assert.equal(readLogLevelPreference(valid), "standard");
+    assert.equal(readLogLevelPreference(valid), "detailed");
     await writeFile(valid, "detailed\n", "utf8");
     assert.equal(readLogLevelPreference(valid), "detailed");
     await writeFile(valid, "bogus", "utf8");

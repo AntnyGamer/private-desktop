@@ -70,7 +70,7 @@ async function bytes(p: string, offset: number, size: number, whole = false, pri
     if(after.size!==now.size || after.mtimeNs!==now.mtimeNs || after.ctimeNs!==now.ctimeNs ||
         (!isUnrestricted() && after.nlink!==1n) || bytesRead!==b.length || (whole && (bytesRead!==n || n>size)))
       reject("File changed during read.");
-    return { b: b.subarray(0,bytesRead), start, n, stamp: [now.dev,now.ino,now.size,now.mtimeNs,now.ctimeNs].join("-"), encoding, textStart };
+    return { b: b.subarray(0,bytesRead), start, n, stamp: stampOf(now), encoding, textStart };
   } finally { await h.close(); }
 }
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

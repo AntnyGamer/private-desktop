@@ -1,13 +1,13 @@
 // Local-only Windows named pipe IPC between the persistent ChatGPT console and Private Desktop Manager.
 // Authenticated by a random 256-bit secret stored DPAPI-encrypted for the current Windows user.
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import { safeEqual } from "./runtime-config.ts";
+import { safeEqual, sha256Hex } from "./runtime-config.ts";
 
 export function publicConsolePipeName(appRoot: string): string {
-  const hash = createHash("sha256").update(resolve(appRoot).toLowerCase()).digest("hex").slice(0, 32);
+  const hash = sha256Hex(resolve(appRoot).toLowerCase()).slice(0, 32);
   return `\\\\.\\pipe\\PrivatePD-Public-${hash}`;
 }
 
